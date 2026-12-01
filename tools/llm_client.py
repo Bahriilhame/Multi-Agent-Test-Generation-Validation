@@ -1,4 +1,5 @@
 import os
+import asyncio
 import logging
 import httpx
 from dotenv import load_dotenv
@@ -22,23 +23,47 @@ MAX_OUTPUT_TOKENS = int(os.getenv("OLLAMA_NUM_PREDICT", "512"))
 logger = logging.getLogger(__name__)
 
 
-def get_llm(timeout_seconds: float | None = None):
+def get_llm(timeout_seconds: float | None = None, max_output_tokens: int | None = None):
     """Initialise le modèle IA local avec Ollama."""
 
+    request_timeout = timeout_seconds or REQUEST_TIMEOUT_SECONDS
     return ChatOllama(
         model=MODEL_NAME,
         base_url=BASE_URL,
         temperature=0,
-        num_predict=MAX_OUTPUT_TOKENS,
-        client_kwargs={"timeout": timeout_seconds or REQUEST_TIMEOUT_SECONDS},
+        num_predict=max_output_tokens or MAX_OUTPUT_TOKENS,
+        client_kwargs={"timeout": request_timeout},
+        async_client_kwargs={"timeout": request_timeout},
     )
 
 
-def ask_llm(prompt: str) -> str:
+def ask_llm(
+    prompt: str,
+    *,
+    timeout_seconds: float | None = None,
+    max_retries: int | None = None,
+    wall_timeout_seconds: float | None = None,
+    max_output_tokens: int | None = None,
+) -> str:
     """Envoie un prompt au modèle et retourne sa réponse."""
 
-    timeouts = [REQUEST_TIMEOUT_SECONDS]
-    timeouts.extend([RETRY_TIMEOUT_SECONDS] * MAX_RETRIES)
+    if wall_timeout_seconds is not None:
+        async def invoke_with_deadline() -> str:
+            llm = get_llm(timeout_seconds=timeout_seconds, max_output_tokens=max_output_tokens)
+            response = await asyncio.wait_for(llm.ainvoke(prompt), timeout=wall_timeout_seconds)
+            return response.content
+
+        try:
+            return asyncio.run(invoke_with_deadline())
+        except asyncio.TimeoutError as error:
+            raise TimeoutError(
+                f"L'appel Ollama a dépassé la limite totale de {wall_timeout_seconds:g} secondes."
+            ) from error
+
+    first_timeout = REQUEST_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
+    retry_count = MAX_RETRIES if max_retries is None else max_retries
+    timeouts = [first_timeout]
+    timeouts.extend([RETRY_TIMEOUT_SECONDS] * retry_count)
     last_error = None
 
     for attempt, timeout_seconds in enumerate(timeouts, start=1):

@@ -11,7 +11,7 @@ python platform_cli.py inspect chemin\vers\projet
 python platform_cli.py inspect chemin\vers\projet --output report.json
 ```
 
-L'API d'adaptateur commune se trouve dans `adapters/`. Python est l'unique adaptateur d'exécution implémenté; JavaScript/TypeScript et Java sont détectés à titre informatif et ne sont pas déclarés supportés. Le flux historique `python main.py` reste une démonstration `checkout`; le flux générique ci-dessous est le point d'entrée pour d'autres projets Python.
+L'API d'adaptateur commune se trouve dans `adapters/`. Python est l'unique adaptateur d'exécution implémenté; JavaScript/TypeScript et Java sont détectés à titre informatif et ne sont pas déclarés supportés. `python main.py` lance le benchmark `checkout` avec le même workflow collaboratif générique; `platform_cli.py` et Streamlit acceptent d'autres entrées Python.
 
 ## Workflow générique Python
 
@@ -21,13 +21,18 @@ Un pipeline générique (LangGraph, boucle bornée, Ollama, copie temporaire et 
 python platform_cli.py run .\chemin\vers\projet --iterations 2
 python platform_cli.py run .\projet.zip --model qwen2.5-coder:7b
 python platform_cli.py run https://github.com/organisation/projet.git
+python platform_cli.py run .\chemin\vers\projet --mutation-testing --max-mutants 20
 ```
 
 Sans option supplémentaire, SmartTest-AI construit une image Docker Python propre au projet. Il lit les fichiers `requirements*.txt`, les dépendances standard de `pyproject.toml` et les imports applicatifs manquants; l'image est mise en cache à partir de cette liste. L'installation se fait pendant le build avec l'utilisateur non privilégié `tester`. Le build reçoit uniquement les manifests de dépendances détectés ou générés, pas le dépôt complet. Un gestionnaire ou une dépendance locale non reconnu peut encore demander une adaptation explicite. `--docker-image IMAGE` reste disponible pour fournir une image préconstruite.
 
-La boucle générique recalcule les lignes et branches non couvertes après chaque itération, demande un gain mesurable avant d’accepter l’objectif de couverture, conserve la meilleure itération et répare les tests échoués sans supprimer ceux qui passent. Si les tests de référence passent déjà avec 100 % des lignes et branches mesurées, le run s’arrête avec `coverage_complete` : aucune augmentation n’est possible.
+Les résultats, tests générés et journaux vont dans `experiments/projects/<projet>/<run_id>/`. Le rapport expose un statut explicite : `ACCEPTED` (preuves suffisantes et seuil atteint), `REJECTED` (revue sémantique présente mais critères non satisfaits), `PARTIAL` (évaluation incomplète, par exemple revue sémantique indisponible), `ERROR` ou `TIMEOUT`. Le score du critique combine une revue sémantique Ollama avec des éléments déterministes AST et pytest; si Ollama est indisponible, le run ne peut pas être accepté. Docker fournit une isolation utile, sans constituer une garantie contre les vulnérabilités du noyau ou du daemon. Les dépendances d'un projet peuvent exécuter du code lors de leur installation; l'image de test reste dédiée au projet et les tests eux-mêmes s'exécutent hors réseau dans le conteneur contraint.
 
-Les résultats, tests générés et journaux vont dans `experiments/projects/<projet>/<run_id>/`. Le score du critique combine une revue sémantique Ollama avec AST et résultat pytest; si Ollama est indisponible, il conserve un score heuristique mais ne marque pas le run accepté. Docker fournit une isolation utile, sans constituer une garantie contre les vulnérabilités du noyau ou du daemon. Les dépendances d'un projet peuvent exécuter du code lors de leur installation; l'image de test reste dédiée au projet et les tests eux-mêmes s'exécutent hors réseau dans le conteneur contraint.
+Le graphe réanalyse la couverture après chaque exécution, envoie les erreurs de pytest au critique même lorsqu'aucun test n'a été collecté, puis transmet ses cibles de réparation au générateur pour un nombre borné de cycles (--repair-attempts, valeur par défaut 2). Les problèmes sémantiques ne sont fermés qu’après un nouveau passage du critique sans cette alerte et un test passé. Les prompts réels, les handoffs d'agents et l'historique des itérations sont conservés dans le run. Voir [docs/AGENT_COLLABORATION.md](docs/AGENT_COLLABORATION.md) pour les rôles, contrats structurés et limites d'évaluation.
+
+Le rapport de cette validation, les traces Ollama/Docker réelles et les points encore ouverts sont consignés dans [docs/VALIDATION_REPORT_2026-11-25.md](docs/VALIDATION_REPORT_2026-11-25.md).
+
+`--mutation-testing` lance jusqu'à 20 mutations AST sur des copies isolées du projet; `--max-mutants` ajuste cette borne. Il nécessite une suite de référence propre et multiplie les exécutions Docker. Les mutants survivants sont inclus dans les preuves envoyées au critique. Cette option ne constitue pas un outil de comparaison baseline / Single-Agent / Multi-Agent; cette comparaison contrôlée reste à implémenter.
 
 Pour forcer une image personnalisée, fournis son nom à la CLI :
 
@@ -48,7 +53,7 @@ python -m pip install -r requirements-ui.txt
 streamlit run ui/app.py
 ```
 
-L'interface prend un chemin local, un dossier sélectionné, une archive ZIP ou une URL Git, permet de choisir Ollama, le nombre d'itérations, le timeout et le seuil de pertinence, puis affiche les résultats et rapports.
+L'interface prend un chemin local, un dossier sélectionné, une archive ZIP ou une URL Git, permet de choisir Ollama, le nombre d'itérations, les délais Docker/Ollama et le seuil de pertinence, puis affiche les résultats et rapports. Le délai Docker s'applique aux tests; le délai Ollama s'applique séparément à chaque génération/revue. Le conteneur est conservé brièvement après la commande pour exporter les rapports depuis un tmpfs de 256 MiB, puis supprimé explicitement (y compris après timeout). Seuls JUnit XML, coverage JSON, `.coverage` et un journal borné sont lus avec une liste de fichiers autorisés et copiés vers le run. La découverte signale aussi les lockfiles et gestionnaires courants (uv, Poetry, Pipenv, PDM et Conda); leur présence n'implique pas que leur résolution complète soit prise en charge par l'image automatique.
 
 ## SWE-bench Lite
 
@@ -73,6 +78,30 @@ python -m experiments.swebench official-eval --predictions predictions.jsonl --i
 - Ollama disponible à l’adresse configurée dans `.env` pour le mode multi-agent
 - Image Docker construite par `experiments/run_baseline.py` ou par `docker build -t smarttest-runner:latest -f sandbox/runner/Dockerfile .`
 
+### Installation et lancement sous Windows PowerShell
+
+Depuis la racine du dépôt :
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt -r requirements-ui.txt
+ollama pull qwen2.5-coder:7b
+docker version
+python platform_cli.py inspect .
+python -m streamlit run ui/app.py
+```
+
+Dans une seconde fenêtre PowerShell, inspecter puis exécuter un nouveau dépôt GitHub public :
+
+```powershell
+python platform_cli.py inspect https://github.com/organisation/projet
+python platform_cli.py run https://github.com/organisation/projet.git --model qwen2.5-coder:7b --iterations 2 --timeout 120 --llm-timeout 600 --min-quality 70
+```
+
+Pour un dépôt privé, configure les identifiants Git dans l’environnement de la session avant le lancement; ne place pas de jeton dans l’URL. Les projets s’exécutent dans Docker. L’auto-installation de dépendances couvre les manifests `requirements*.txt`, les dépendances courantes de `pyproject.toml` et les imports tiers détectables; Pipenv, Conda, dépendances natives et projets installables localement peuvent nécessiter une image préparée et transmise avec `--docker-image`.
+
 ## Comparer baseline et multi-agent
 
 1. Baseline : tests écrits à la main, sans appel au LLM.
@@ -81,7 +110,7 @@ python -m experiments.swebench official-eval --predictions predictions.jsonl --i
    python -m experiments.run_baseline
    ```
 
-2. Multi-agent : couverture initiale, génération, validation Docker et critique.
+2. Multi-agent : plan ciblé, génération/correction itérative, validation Docker et critique.
 
    ```powershell
    python main.py

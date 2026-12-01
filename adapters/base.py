@@ -84,7 +84,7 @@ def detect_project(root: str | Path) -> ProjectInfo:
             lang = ext_language[p.suffix]
             counts[lang] = counts.get(lang, 0) + 1
     languages = sorted(counts, key=lambda x: (-counts[x], x))
-    config_filenames = {"pyproject.toml", "pytest.ini", "setup.py", "setup.cfg", "requirements.txt", "package.json", "pom.xml", "build.gradle", "build.gradle.kts", "jest.config.js", "vitest.config.ts", "tox.ini", "Makefile", "Dockerfile", "go.mod", "Cargo.toml", "Gemfile", "composer.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"}
+    config_filenames = {"pyproject.toml", "pytest.ini", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "Pipfile.lock", "poetry.lock", "uv.lock", "pdm.lock", "pixi.lock", "environment.yml", "environment.yaml", "package.json", "pom.xml", "build.gradle", "build.gradle.kts", "jest.config.js", "vitest.config.ts", "tox.ini", "Makefile", "Dockerfile", "go.mod", "Cargo.toml", "Gemfile", "composer.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"}
     configs = [p for p in files if p.name in config_filenames]
     tests = [p for p in files if p.name.startswith(("test_",)) or ".test." in p.name or ".spec." in p.name or "tests" in p.parts or "test" in p.parts]
     sources = [p for p in files if p.suffix in ext_language and p not in tests]
@@ -92,10 +92,22 @@ def detect_project(root: str | Path) -> ProjectInfo:
     managers: set[str] = set()
     config_names = {p.name for p in configs}
     if "requirements.txt" in config_names or "setup.py" in config_names: managers.add("pip")
+    if config_names.intersection({"Pipfile", "Pipfile.lock"}): managers.add("Pipenv")
+    if "poetry.lock" in config_names: managers.add("Poetry")
+    if "uv.lock" in config_names: managers.add("uv")
+    if "pdm.lock" in config_names: managers.add("PDM")
+    if config_names.intersection({"environment.yml", "environment.yaml"}): managers.add("Conda")
     if "pyproject.toml" in config_names:
         pyproject = next(p for p in configs if p.name == "pyproject.toml")
         pytext = pyproject.read_text(encoding="utf-8", errors="ignore").lower()
-        managers.add("Poetry" if "[tool.poetry]" in pytext else "uv" if "[tool.uv" in pytext else "pip")
+        if "[tool.poetry]" in pytext:
+            managers.add("Poetry")
+        elif "[tool.uv" in pytext:
+            managers.add("uv")
+        elif "[tool.pdm" in pytext:
+            managers.add("PDM")
+        else:
+            managers.add("pip")
     if "package.json" in config_names: managers.add("npm")
     if "pnpm-lock.yaml" in config_names: managers.add("pnpm")
     if "yarn.lock" in config_names: managers.add("Yarn")

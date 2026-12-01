@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from config.settings import BASE_DIR
+from agents.critic_agent import CRITIC_VERSION, analyze_test_execution, review_generated_tests
 from experiments.tracking import new_run, save_json
 from tools.llm_client import MAX_OUTPUT_TOKENS, ask_llm
 from agents.test_generator_agent import extract_python_code, validate_generated_code
@@ -175,6 +176,8 @@ def run(args: argparse.Namespace) -> int:
         "dataset_sha256": dataset_hash,
         "selected_task_ids": [task["task_id"] for task in selected],
         "selection_seed": args.seed,
+        "critic_mode": args.critic_mode,
+        "critic_version": CRITIC_VERSION if args.critic_mode == "llm" else "deterministic-ast-exec-v1",
         "evaluation_protocol": "reference tests vs reference + generated unit tests; not official pass@k",
     }
     save_json(run_dir / "metadata.json", metadata)
@@ -215,11 +218,27 @@ def run(args: argparse.Namespace) -> int:
                     executable_tests = "import pytest\n" + generated
                 app_dir, results_dir = _prepare_case(task_dir / "multiagent", source, reference_tests, executable_tests)
                 after = _run_pytest(app_dir, results_dir, task_dir / "logs" / "pytest_multiagent.txt")
+                objective_critic = analyze_test_execution(source, generated, after, len(test_names))
+                heuristic_critic = _critic_summary(generated, after, baseline.get("coverage"), after.get("coverage")) | objective_critic
+                if args.critic_mode == "llm":
+                    try:
+                        critic = review_generated_tests(
+                            task.get("prompt", task_id), source, reference_tests, generated,
+                            after, len(test_names), task_dir / "critic_response.txt",
+                        )
+                        critic["heuristic_score"] = heuristic_critic["score"]
+                    except Exception as critic_error:
+                        critic = heuristic_critic | {
+                            "status": "llm_error_fallback_heuristic",
+                            "semantic_review_error": f"{type(critic_error).__name__}: {critic_error}",
+                        }
+                else:
+                    critic = heuristic_critic
                 task_result["multiagent"] = {
                     "status": after["status"],
                     "execution": after,
                     "generated_test_count": len(test_names),
-                    "critic": _critic_summary(generated, after, baseline.get("coverage"), after.get("coverage")),
+                    "critic": critic,
                 }
                 task_result["coverage_delta_percentage_points"] = round(
                     (after.get("coverage") or {}).get("percent_covered", 0)
@@ -258,6 +277,8 @@ def run(args: argparse.Namespace) -> int:
             "completed" if len(multi_results) == len(selected) else "partial"
         ),
         "protocol": metadata["evaluation_protocol"],
+        "critic_mode": args.critic_mode,
+        "critic_version": metadata["critic_version"],
         "tasks_requested": len(selected),
         "baseline_tasks_passed": completed,
         "multiagent_tasks_passed": sum(1 for r in multi_results if r["execution"]["status"] == "passed"),
@@ -270,6 +291,10 @@ def run(args: argparse.Namespace) -> int:
         "branch_coverage_before": _mean([(r["baseline"].get("coverage") or {}).get("percent_branches_covered") for r in task_results]),
         "branch_coverage_after": _mean([((r.get("multiagent") or {}).get("execution", {}).get("coverage") or {}).get("percent_branches_covered") for r in task_results]),
         "mean_critic_score": _mean([((r.get("multiagent") or {}).get("critic") or {}).get("score") for r in task_results]),
+        "mean_critic_semantic_score": _mean([((r.get("multiagent") or {}).get("critic") or {}).get("semantic_score") for r in task_results]),
+        "mean_critic_execution_pass_rate": _mean([((r.get("multiagent") or {}).get("critic") or {}).get("execution_pass_rate_percent") for r in task_results]),
+        "mean_critic_issue_evidence_rate": _mean([((r.get("multiagent") or {}).get("critic") or {}).get("issue_evidence_rate_percent") for r in task_results]),
+        "mean_critic_failure_acknowledgement_rate": _mean([((r.get("multiagent") or {}).get("critic") or {}).get("failure_acknowledgement_rate_percent") for r in task_results]),
         "tasks": task_results,
     }
     save_json(run_dir / "benchmark_results.json", summary)
@@ -299,8 +324,11 @@ def _write_report(path: Path, results: dict[str, Any]) -> None:
         "", "| Mesure moyenne par tâche | Baseline | Multi-agent | Écart |",
         "|---|---:|---:|---:|",
         f"| Couverture lignes (%) | {shown(results.get('mean_coverage_before'))} | {shown(results.get('mean_coverage_after'))} | {shown(results.get('mean_coverage_delta_percentage_points'))} |",
-        f"| Critique heuristique (/100) | — | {shown(results.get('mean_critic_score'))} | — |",
-        "", f"> Protocole : {results['protocol']}. Le score de critique est une heuristique déterministe, pas un score LLM.",
+        f"| Critique {('sémantique + pytest' if results.get('critic_mode') == 'llm' else 'heuristique')} (/100) | — | {shown(results.get('mean_critic_score'))} | — |",
+        f"| Score sémantique Ollama (/100) | — | {shown(results.get('mean_critic_semantic_score'))} | — |",
+        f"| Réussite des tests générés (%) | — | {shown(results.get('mean_critic_execution_pass_rate'))} | — |",
+        f"| Échecs pytest reconnus par le critique (%) | — | {shown(results.get('mean_critic_failure_acknowledgement_rate'))} | — |",
+        "", f"> Protocole : {results['protocol']}. Méthode du critique : {results.get('critic_version', 'historique')}.",
         "", "## Résultats par tâche", "",
         "| Task ID | Baseline | Multi-agent | Couverture baseline | Couverture après | Delta | Tests générés | Critique |",
         "|---|---|---|---:|---:|---:|---:|---:|",
@@ -316,6 +344,14 @@ def _write_report(path: Path, results: dict[str, Any]) -> None:
             f"{shown(task.get('coverage_delta_percentage_points'))} | {shown(multi.get('generated_test_count'))} | "
             f"{shown((multi.get('critic') or {}).get('score'))} |"
         )
+    lines.extend(["", "## Constats vérifiables du critique", ""])
+    for task in results["tasks"]:
+        critic = ((task.get("multiagent") or {}).get("critic") or {})
+        findings = critic.get("objective_findings", [])
+        if findings:
+            lines.append(f"- **{task['task_id']}** : " + "; ".join(item.get("reason", "") for item in findings))
+        elif critic:
+            lines.append(f"- **{task['task_id']}** : aucun défaut objectif relevé; score sémantique {shown(critic.get('semantic_score'))}/100.")
     lines.extend(["", "HumanEval fournit des tâches et des tests de référence; ce protocole mesure l'ajout de tests unitaires à une solution de référence. Il ne calcule pas le score officiel de génération de solutions pass@k.", ""])
     path.write_text("\n".join(lines), encoding="utf-8")
 
@@ -325,6 +361,7 @@ def main() -> int:
     parser.add_argument("--limit", type=int, default=3, help="Nombre de tâches (défaut : 3).")
     parser.add_argument("--seed", type=int, default=42, help="Graine de sélection déterministe.")
     parser.add_argument("--baseline-only", action="store_true", help="Valide le téléchargement et l'exécuteur sans appel LLM.")
+    parser.add_argument("--critic-mode", choices=("llm", "heuristic"), default="llm", help="Revue sémantique Ollama (défaut) ou score heuristique sans second appel.")
     args = parser.parse_args()
     if args.limit < 1:
         parser.error("--limit doit être supérieur ou égal à 1")

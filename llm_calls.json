@@ -1,0 +1,1575 @@
+{
+  "total": 314,
+  "calls": [
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T00:55:11.704074+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T00:55:11.723464+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T00:55:11.737397+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T00:55:13.461095+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T00:55:13.484333+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T00:55:13.505442+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T00:57:19.028041+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T00:57:19.051232+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T00:57:19.217042+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T00:57:19.239993+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T00:57:19.265482+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T00:58:11.535336+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T00:58:11.548448+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T00:58:11.669542+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T00:58:11.682520+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T00:58:11.699636+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T01:20:46.586181+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T01:20:46.603294+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T01:20:46.780231+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T01:20:46.795138+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T01:20:46.806243+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T01:21:00.480954+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T01:21:00.493077+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T01:21:00.624193+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T01:21:00.639168+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T01:21:00.651973+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T13:55:16.330105+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T13:55:16.353202+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T13:55:16.711528+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T13:55:16.739808+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T13:55:16.763305+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T13:57:42.731799+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T13:57:43.689223+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T13:57:43.826067+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T13:57:43.841768+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T13:57:43.855517+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T13:57:58.691874+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T13:58:00.282187+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T13:58:00.648353+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T13:58:00.670851+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T13:58:00.687636+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T13:58:18.001051+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T13:58:18.167243+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T13:58:18.663461+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T13:58:18.692945+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T13:58:18.728218+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T15:12:28.036600+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T15:12:28.047677+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T15:12:28.189716+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T15:12:28.202842+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T15:12:28.215875+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T15:12:42.446808+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T15:12:42.463398+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T15:12:42.620016+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T15:12:42.634459+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T15:12:42.648858+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T15:14:59.823557+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T15:14:59.838315+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T15:14:59.976390+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T15:14:59.990759+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T15:15:00.006184+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T15:15:12.250692+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T15:15:12.263941+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T15:15:12.386674+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T15:15:12.400298+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T15:15:12.413059+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T15:16:03.397743+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T15:16:03.411925+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T15:16:03.556107+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T15:16:03.568297+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T15:16:03.582316+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T15:59:58.206935+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T15:59:58.280040+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T15:59:58.436228+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T15:59:58.448604+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T15:59:58.464730+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T16:00:26.208225+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T16:00:26.250111+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T16:00:26.398395+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T16:00:26.412143+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T16:00:26.426088+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T16:01:59.189279+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T16:01:59.227095+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T16:01:59.392361+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T16:01:59.406524+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T16:01:59.422083+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T17:12:50.111327+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T17:12:51.075704+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T17:12:51.222636+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T17:12:51.236960+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T17:12:51.253061+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T17:13:06.838128+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T17:13:06.875062+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T17:13:07.009836+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T17:13:07.024371+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T17:13:07.039894+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T22:46:02.252883+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T22:46:02.270320+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T22:46:02.287901+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T22:46:44.300960+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T22:46:45.159656+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T22:46:45.296006+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T22:46:45.312707+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T22:46:45.327525+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T22:47:10.202324+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T22:47:10.260553+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T22:47:11.217451+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T22:47:11.234207+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T22:47:11.251693+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T22:47:33.538915+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T22:47:33.622276+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T22:47:33.851574+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T22:47:33.871319+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T22:47:33.894491+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T22:54:15.681328+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T22:54:15.953007+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T22:54:16.885822+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T22:54:16.952230+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T22:54:17.085886+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T22:58:31.768837+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T22:58:32.132567+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T22:58:33.350855+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T22:58:33.408864+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T22:58:33.549000+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T23:10:04.583429+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T23:10:04.973679+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T23:10:06.559714+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T23:10:06.642026+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T23:10:06.723387+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T23:14:02.432562+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T23:14:02.578257+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T23:14:03.107335+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T23:14:03.157866+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T23:14:03.210324+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T23:15:05.220681+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T23:15:05.835085+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T23:15:07.337985+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T23:15:07.585932+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T23:15:07.736785+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T23:17:34.113535+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T23:17:34.256003+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T23:17:34.715585+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T23:17:34.751932+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-20T23:17:34.789149+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:10:16.667134+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:10:18.567359+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:10:19.310098+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:10:19.397648+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:10:19.459830+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:10:40.928370+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:10:41.016051+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:10:41.226374+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:10:41.248845+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:10:41.266537+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:10:51.858395+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:10:51.922681+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:10:52.098662+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:10:52.117076+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:10:52.136713+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:12:12.121911+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:12:12.202940+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:12:12.360642+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:12:12.375201+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:12:12.389136+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:12:20.972170+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:12:21.040017+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:12:21.195439+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:12:21.208770+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:12:21.220676+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:13:23.883752+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:13:23.950673+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:13:24.100617+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:13:24.117214+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:13:24.130653+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:14:27.344827+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:14:27.415901+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:14:27.562064+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:14:27.576677+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:14:27.589601+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:49:31.377393+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:49:31.576040+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:49:32.115134+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:49:32.158100+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:49:32.202144+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:50:48.835534+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:50:49.042690+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:50:49.560318+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:50:49.595928+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T02:50:49.637919+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:18:02.118329+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:18:02.338492+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:18:02.967903+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:18:03.038581+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:18:03.114161+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:19:00.279708+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:19:00.473800+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:19:00.988919+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:19:01.021177+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:19:01.058750+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:19:41.035088+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:19:41.319098+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:19:41.789407+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:19:41.819919+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:19:41.867736+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:20:15.597600+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:20:15.876517+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:20:16.414238+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:20:16.456679+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:20:16.500427+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:20:51.196491+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:20:51.389529+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:20:51.992837+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:20:52.034872+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:20:52.078041+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:21:26.642301+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:21:26.835624+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:21:27.327898+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:21:27.361468+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:21:27.407408+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:22:07.738078+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:22:07.925436+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:22:08.393664+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:22:08.442537+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:22:08.484523+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:22:45.812665+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:22:46.075905+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:22:46.562266+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:22:46.605648+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:22:46.649149+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:55:59.792943+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:55:59.947004+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:56:00.449751+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:56:00.483886+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T03:56:00.522820+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:02:39.185875+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:02:39.268762+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:02:39.442803+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:02:39.461756+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:02:39.477636+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:06:35.890349+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:06:36.009176+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:06:36.203360+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:06:36.214781+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:06:36.237094+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:06:51.040143+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:06:51.122609+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:06:51.294598+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:06:51.315049+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:06:51.329570+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:07:23.932233+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:07:24.011885+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:07:24.178165+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:07:24.192806+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:07:24.210528+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:07:44.634959+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:07:44.739231+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:07:44.989743+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:07:45.005120+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:07:45.032045+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:08:03.807589+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:08:03.941260+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:08:04.131957+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:08:04.163618+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:08:04.178895+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:08:21.796435+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:08:21.981932+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:08:22.243835+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:08:22.265370+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:08:22.282319+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:08:47.139929+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:08:47.283314+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:08:47.493584+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:08:47.511014+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:08:47.535376+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:09:09.162676+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:09:09.301785+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:09:09.520527+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:09:09.541103+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:09:09.561165+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:09:55.809902+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:09:55.945429+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:09:56.163202+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:09:56.177499+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:09:56.198424+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:10:51.638306+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:10:51.768571+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:10:52.019577+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:10:52.056525+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:10:52.075327+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:11:09.992305+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:11:10.075214+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:11:10.295582+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:11:10.313512+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-25T04:11:10.335760+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-26T20:47:19.018180+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-26T20:47:19.099349+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-26T20:47:19.288073+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-26T20:47:19.306991+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-26T20:47:19.320614+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-26T21:12:54.450793+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-26T21:12:55.394465+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-26T21:12:55.626107+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-26T21:12:55.643716+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-26T21:12:55.662569+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-26T21:14:19.799016+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-26T21:14:19.881664+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-26T21:14:20.061937+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-26T21:14:20.079288+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-26T21:14:20.093641+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-26T21:15:08.590904+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-26T21:15:08.672505+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-26T21:15:08.852327+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-26T21:15:08.869993+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-11-26T21:15:08.888977+00:00"
+    }
+  ]
+}

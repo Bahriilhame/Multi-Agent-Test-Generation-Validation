@@ -1,0 +1,68 @@
+{
+  "status": "completed",
+  "mutants_generated": 3,
+  "mutants_executed": 3,
+  "killed": 3,
+  "survived": 0,
+  "timeouts": 0,
+  "mutation_score": 100.0,
+  "mutants": [
+    {
+      "id": "M001",
+      "file": "src\\math_service\\core.py",
+      "mutation": [
+        "Add",
+        3,
+        "operator"
+      ],
+      "status": "killed",
+      "failed_tests": [
+        "test_divide_by_zero",
+        "test_divide_negative_values",
+        "test_divide_positive_values",
+        "test_require_non_negative_negative_value",
+        "test_require_non_negative_positive_value"
+      ],
+      "failure_details": "================ ERRORS ================\n____________________ ERROR at setup of test_divide_by_zero _____________________\nfile /app/tests/smarttest_generated/test_smarttest_ai_ad5550fa33.py, line 4\n  def test_divide_by_zero(calculator):\nE       fixture 'calculator' not found\n>       available fixtures: capfd, capfdbinary, caplog, capsys, capsysbinary, capteesys, cov, doctest_namespace, monkeypatch, no_cover, pytestconfig, record_property, record_testsuite_property, record_xml_attribute, recwarn, subtests, tmp_path, tmp_path_factory, tmpdir, tmpdir_factory\n>       use 'pytest --fixtures [testpath]' for help on them.\n\n/app/tests/smarttest_generated/test_smarttest_ai_ad5550fa33.py:4\n__________ ERROR at setup of test_require_non_negative_positive_value __________\nfile /app/tests/smarttest_generated/test_smarttest_ai_ad5550fa33.py, line 8\n  def test_require_non_negative_positive_value(calculator):\nE       fixture 'calculator' not found\n>       available fixtures: capfd, capfdbinary, caplog, capsys, capsysbinary, capteesys, cov, doctest_namespace, monkeypatch, no_cover, pytestconfig, record_property, record_testsuite_property, record_xml_attribute, recwarn, subtests, tmp_path, tmp_path_f",
+      "execution_status": null
+    },
+    {
+      "id": "M002",
+      "file": "src\\math_service\\core.py",
+      "mutation": [
+        "Eq",
+        6,
+        "compare:0"
+      ],
+      "status": "killed",
+      "failed_tests": [
+        "test_divide_by_zero",
+        "test_divide_negative_values",
+        "test_divide_positive_values",
+        "test_require_non_negative_negative_value",
+        "test_require_non_negative_positive_value"
+      ],
+      "failure_details": "================ ERRORS ================\n____________________ ERROR at setup of test_divide_by_zero _____________________\nfile /app/tests/smarttest_generated/test_smarttest_ai_50862f5e62.py, line 4\n  def test_divide_by_zero(calculator):\nE       fixture 'calculator' not found\n>       available fixtures: capfd, capfdbinary, caplog, capsys, capsysbinary, capteesys, cov, doctest_namespace, monkeypatch, no_cover, pytestconfig, record_property, record_testsuite_property, record_xml_attribute, recwarn, subtests, tmp_path, tmp_path_factory, tmpdir, tmpdir_factory\n>       use 'pytest --fixtures [testpath]' for help on them.\n\n/app/tests/smarttest_generated/test_smarttest_ai_50862f5e62.py:4\n__________ ERROR at setup of test_require_non_negative_positive_value __________\nfile /app/tests/smarttest_generated/test_smarttest_ai_50862f5e62.py, line 8\n  def test_require_non_negative_positive_value(calculator):\nE       fixture 'calculator' not found\n>       available fixtures: capfd, capfdbinary, caplog, capsys, capsysbinary, capteesys, cov, doctest_namespace, monkeypatch, no_cover, pytestconfig, record_property, record_testsuite_property, record_xml_attribute, recwarn, subtests, tmp_path, tmp_path_f",
+      "execution_status": null
+    },
+    {
+      "id": "M003",
+      "file": "src\\math_service\\core.py",
+      "mutation": [
+        "Div",
+        8,
+        "operator"
+      ],
+      "status": "killed",
+      "failed_tests": [
+        "test_divide_by_zero",
+        "test_divide_negative_values",
+        "test_divide_positive_values",
+        "test_require_non_negative_negative_value",
+        "test_require_non_negative_positive_value"
+      ],
+      "failure_details": "================ ERRORS ================\n____________________ ERROR at setup of test_divide_by_zero _____________________\nfile /app/tests/smarttest_generated/test_smarttest_ai_9ab44d0e5c.py, line 4\n  def test_divide_by_zero(calculator):\nE       fixture 'calculator' not found\n>       available fixtures: capfd, capfdbinary, caplog, capsys, capsysbinary, capteesys, cov, doctest_namespace, monkeypatch, no_cover, pytestconfig, record_property, record_testsuite_property, record_xml_attribute, recwarn, subtests, tmp_path, tmp_path_factory, tmpdir, tmpdir_factory\n>       use 'pytest --fixtures [testpath]' for help on them.\n\n/app/tests/smarttest_generated/test_smarttest_ai_9ab44d0e5c.py:4\n__________ ERROR at setup of test_require_non_negative_positive_value __________\nfile /app/tests/smarttest_generated/test_smarttest_ai_9ab44d0e5c.py, line 8\n  def test_require_non_negative_positive_value(calculator):\nE       fixture 'calculator' not found\n>       available fixtures: capfd, capfdbinary, caplog, capsys, capsysbinary, capteesys, cov, doctest_namespace, monkeypatch, no_cover, pytestconfig, record_property, record_testsuite_property, record_xml_attribute, recwarn, subtests, tmp_path, tmp_path_f",
+      "execution_status": null
+    }
+  ]
+}

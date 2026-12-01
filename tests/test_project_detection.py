@@ -56,3 +56,16 @@ def test_detects_frameworks_from_source_and_java_build_metadata(tmp_path):
     assert "JUnit" in java_info.frameworks
     assert "Maven" in java_info.package_managers
     assert java_info.supported is False
+
+
+def test_detects_python_lockfiles_and_package_managers(tmp_path):
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='sample'\n", encoding="utf-8")
+    (tmp_path / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    (tmp_path / "Pipfile.lock").write_text("{}\n", encoding="utf-8")
+    (tmp_path / "app.py").write_text("def run(): return 1\n", encoding="utf-8")
+
+    report = detect_project(tmp_path)
+
+    assert {"uv.lock", "Pipfile.lock", "pyproject.toml"}.issubset(report.config_files)
+    assert "uv" in report.package_managers
+    assert "Pipenv" in report.package_managers

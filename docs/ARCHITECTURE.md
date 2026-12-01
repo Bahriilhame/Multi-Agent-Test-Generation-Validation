@@ -24,16 +24,14 @@ The Python runner stages a disposable source copy and a separately generated tes
 
 1. **Coverage analyst:** project discovery, existing-test discovery, baseline pytest/coverage in Docker, missing lines/branches/functions and a priority ordering.
 2. **Test generator:** Ollama prompt using source, uncovered details, existing tests, task context and prior critique; validates Python syntax, pytest functions and disallowed imports/process calls before saving into a unique run directory.
-3. **Validation executor:** constrained Docker runner, offline network, read-only root and project mount, dropped Linux capabilities, `no-new-privileges`, non-root UID, process/memory/CPU limits, timeout, temporary output mount and container cleanup.
-4. **Relevance critic:** deterministic assertion/execution/coverage checks combined with an Ollama semantic review. It rejects failed tests, a quality score under threshold, missing semantic review or a coverage regression. The loop has a configurable iteration cap.
+3. **Validation executor:** constrained Docker runner, offline network, read-only root and project mount, dropped Linux capabilities except `SETUID`/`SETGID` needed to drop to the unprivileged `tester` account, `no-new-privileges`, process/memory/CPU limits, timeout, 256 MiB noexec result tmpfs, bounded allow-listed file export and container cleanup. A minimal root supervisor keeps the tmpfs alive only long enough to read reports; generated tests run as `tester`.
+4. **Relevance critic:** deterministic assertion/execution/coverage checks combined with an Ollama semantic review. It rejects failed tests, a quality score under threshold, missing semantic review or a coverage regression. The graph retries named critic findings through a configurable same-iteration repair bound (--repair-attempts, default 2, maximum 5) and a configurable outer iteration cap. Pytest passing alone does not clear a semantic finding; the critic must also stop reporting it.
 
-After each validation, the workflow recomputes uncovered lines and branches. If coverage is measurable and below saturation, automatic acceptance requires a real line or branch coverage gain from passing generated tests. The workflow retains the best candidate across its bounded iterations. If the passing baseline already covers 100% of measured lines and branches, the graph reports `coverage_complete` without making purposeless generation calls.
-
-The critic score is a review aid, not a proof of assertion strength. Mutation testing remains available for the checkout demonstration; generic mutation analysis is future work.
+The critic score is a review aid, not a proof of assertion strength. Optional generic mutation analysis is available with `--mutation-testing --max-mutants N`; it runs bounded AST operator/literal changes on disposable project copies and sends survivor details to the critic. The checkout mutmut experiment remains a separate protocol.
 
 ## Isolation boundary
 
-Project dependencies are installed into a dedicated Docker image during image construction; package build hooks may execute code as the unprivileged image user, so dependencies should still be treated as project-controlled code. Project Python and generated tests execute only inside Docker. The host process reads source text and invokes Docker CLI, but does not import or run project modules. The test container receives no network, Docker socket, host environment variables or writable project mount. Docker still relies on its daemon and host kernel; a Docker escape remains a platform risk.
+Project dependencies are installed into a dedicated Docker image during image construction; this build currently needs network access and has no explicit CPU/memory caps, and package hooks execute code as the unprivileged image user. This is a remaining hardening gap. Project Python and generated tests execute only inside Docker. The host process reads source text and invokes Docker CLI, but does not import or run project modules. The test container receives no network, Docker socket, host environment variables or writable project mount. Its results are held in a size-bounded tmpfs and only allow-listed regular files are exported. Docker still relies on its daemon and host kernel; a Docker escape remains a platform risk.
 
 ZIP extraction checks for traversal, symlinks, file-count limits and a 1 GB uncompressed size cap. Git sources are cloned without submodules; their files are staged with the same link and secret exclusions.
 
@@ -42,5 +40,7 @@ ZIP extraction checks for traversal, symlinks, file-count limits and a 1 GB unco
 - **HumanEval:** official task data, generated pytest tests on reference solutions; this is not official solution-generation pass@k.
 - **MBPP:** sanitized test split and reference tests; run artifacts explicitly label the protocol and are not conflated with HumanEval.
 - **SWE-bench Lite:** task prep excludes gold patches from prompts. `run-tests` evaluates generated tests on the base revision. `official-eval` delegates real patch predictions to the upstream harness and reports the official resolution protocol separately. A test-generation score is never labeled as an SWE-bench resolved score.
+
+The adapters are not a controlled baseline / single-agent / multi-agent comparison. HumanEval and MBPP baseline-only modes validate reference suites; their multi-agent modes measure generated tests under a different protocol. Do not compare those scores as if they shared generation budgets or execution conditions.
 
 Benchmark datasets and artifacts remain reproducible per-run, with task IDs, seeds, versions/hashes when supplied by the adapter, model configuration, test output and coverage reports.

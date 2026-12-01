@@ -50,11 +50,13 @@ class TestingState(TypedDict, total=False):
     source_context: str
     existing_test_files: list[str]
     existing_test_names: list[str]
+    existing_fixture_names: list[str]
     existing_tests_context: str
     baseline_results: dict[str, Any]
     execution_result: dict[str, Any]
     critic_feedback: str
     critic_repair_targets: list[str]
+    critic_uncertain: bool
     accepted: bool
     min_quality_score: float
     run_error: str
@@ -66,8 +68,42 @@ class TestingState(TypedDict, total=False):
     source_kind: str
     docker_image: str
     timeout_seconds: int
+    llm_timeout_seconds: int
+    workflow_timeout_seconds: int
     coverage_available: bool
     coverage_saturated: bool
     coverage_status: str
     coverage_goal_met: bool
     best_candidate: dict[str, Any]
+    candidate_fingerprints: list[str]
+    stagnated: bool
+    # Structured agent collaboration state for the generic workflow.
+    analysis_plan: dict[str, Any]
+    agent_traces: list[dict[str, Any]]
+    iteration_history: list[dict[str, Any]]
+    critic_feedback_structured: dict[str, Any]
+    generation_mode: str
+    llm_calls: int
+    max_llm_calls: int
+    workflow_started_at: str
+    final_test_suite: str
+    # Explicit, human-readable collaboration aliases used in reports/UI.
+    project_context: str
+    project_structure: dict[str, Any]
+    source_analysis: dict[str, Any]
+    test_plan: list[dict[str, Any]]
+    existing_tests: str
+    execution_results: dict[str, Any]
+    detailed_failures: list[dict[str, Any]]
+    coverage_metrics: dict[str, Any]
+    mutation_results: dict[str, Any]
+    generator_feedback: list[str]
+    analyst_feedback: list[str]
+    unresolved_issues: list[str]
+    current_iteration: int
+    maximum_iterations: int
+    # Stable, auditable problem tasks routed between agent nodes.
+    problem_ledger: list[dict[str, Any]]
+    actionable_generator_targets: list[str]
+    repair_attempt: int
+    max_repair_attempts: int

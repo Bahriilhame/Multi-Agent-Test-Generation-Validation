@@ -8,25 +8,37 @@ from adapters.base import ProjectInfo
 from adapters.input_sources import materialize_source
 from agents.generic_pipeline import (
     _coverage_is_saturated,
+    _all_pytest_failure_context,
+    _candidate_fingerprint,
+    _build_existing_test_context,
     _extract_code,
     _failure_repair_context,
+    _focused_source_context,
+    _project_configuration_context,
     _merge_retry_tests,
+    _undefined_test_names,
     analyze_node,
     critic_node,
+    execute_node,
     finalize_node,
+    generate_node,
+    plan_node,
 )
 from experiments.review_project_run import review as review_project_run
 from graph import generic_workflow
 from sandbox.dependency_image import build_project_image
 from sandbox.generic_runner import (
     _failure_details,
+    _pytest_test_failures,
     _summary_count,
     run_in_docker,
     summarize_failure_details,
 )
 from tools import ollama_json
-from tools.critic_schema import validate_critic_response
+from tools.critic_schema import deterministic_independence_score, validate_critic_response
 from tools.prompt_templates import build_generic_generation_prompt
+from tools.prompt_templates import build_analyst_prompt
+from tools.problem_ledger import build_problem_ledger
 from ui.live_status import read_events, summarize_events
 
 
@@ -40,6 +52,58 @@ def test_generated_test_code_requires_assertive_pytest_function():
     )
     assert "def test_existing" not in filtered
     assert "def test_new" in filtered
+    auto_imported = _extract_code("def test_raises():\n    with pytest.raises(ValueError):\n        int('x')\n")
+    assert auto_imported.startswith("import pytest\n")
+
+
+def test_pytest_same_method_name_in_distinct_test_classes_is_valid():
+    code = (
+        "class TestFirst:\n    def test_result(self): assert 1 == 1\n\n"
+        "class TestSecond:\n    def test_result(self): assert 2 == 2\n"
+    )
+    assert "class TestSecond" in _extract_code(code)
+
+
+def test_generated_name_validation_handles_context_manager_locals_and_test_methods(tmp_path):
+    code = (
+        "import io\n"
+        "class TestStream:\n"
+        "    def test_context_binding(self):\n"
+        "        with io.StringIO('ok') as user:\n"
+        "            assert user.read() == 'ok'\n"
+    )
+    normalized = _extract_code(code, project_root=tmp_path)
+    assert "as user" in normalized
+
+
+def test_generated_name_validation_still_rejects_unresolved_globals(tmp_path):
+    with pytest.raises(ValueError, match="undefined name.*unknown_helper"):
+        _extract_code("def test_value(): assert unknown_helper() == 1", project_root=tmp_path)
+
+
+def test_generated_import_validation_rejects_missing_symbols_from_project_modules(tmp_path):
+    (tmp_path / "calculator.py").write_text("def average(values): return sum(values) / len(values)\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="imports reference missing project symbols.*add"):
+        _extract_code("from calculator import add\ndef test_add(): assert add(1, 2) == 3", project_root=tmp_path)
+
+
+def test_analyst_context_includes_safe_test_and_dependency_manifests(tmp_path):
+    (tmp_path / "pyproject.toml").write_text("[tool.pytest.ini_options]\ntestpaths=['tests']\n", encoding="utf-8")
+    (tmp_path / "requirements.txt").write_text("pytest\n", encoding="utf-8")
+    (tmp_path / ".env").write_text("SECRET=do-not-read\n", encoding="utf-8")
+    context = _project_configuration_context(tmp_path, ["pyproject.toml", "requirements.txt", ".env"])
+    assert "testpaths" in context
+    assert "pytest" in context
+    assert "SECRET" not in context
+
+
+def test_retry_replaces_failed_method_inside_existing_test_class():
+    previous = "class TestAccount:\n    def test_create(self): assert create() == 1\n    def test_read(self): assert read() is not None\n"
+    replacement = "class TestAccount:\n    def test_create(self): assert create() == 2\n"
+    merged = _merge_retry_tests(previous, replacement, ["test_create"])
+    assert "assert create() == 2" in merged
+    assert "def test_read" in merged
+    assert "assert create() == 1" not in merged
 
 
 def test_generated_test_code_adds_import_for_project_symbol_used_in_fixture(tmp_path):
@@ -53,6 +117,93 @@ def test_generated_test_code_adds_import_for_project_symbol_used_in_fixture(tmp_
         project_root=tmp_path,
     )
     assert "from config import TestConfig" in code
+
+
+def test_generated_suite_reuses_project_fixtures_instead_of_shadowing_them():
+    normalized = _extract_code(
+        "import pytest\n@pytest.fixture\ndef app(): return object()\ndef test_page(app): assert app is not None",
+        existing_fixture_names=["app"],
+    )
+    assert "def app" not in normalized
+    assert "def test_page(app)" in normalized
+
+
+def test_source_context_prioritizes_uncovered_module_over_alphabetical_prefix(tmp_path):
+    (tmp_path / "a.py").write_text("# unrelated first file\n" + "value = 1\n" * 3000, encoding="utf-8")
+    target = "def verify_token(value):\n    if value == 'valid':\n        return True\n    return False\n"
+    (tmp_path / "z.py").write_text(target, encoding="utf-8")
+    context = _focused_source_context(
+        tmp_path, {"source_files": ["a.py", "z.py"]},
+        [{"file": "z.py", "missing_lines": [3], "missing_branches": [[2, 3]]}],
+        limit=1800,
+    )
+    assert "# Source: z.py" in context
+    assert "verify_token" in context
+    assert "# Source: a.py" not in context
+
+
+def test_existing_test_context_includes_relevant_fixtures_and_auth_patterns(tmp_path):
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    conftest = tests / "conftest.py"
+    auth = tests / "test_auth.py"
+    conftest.write_text("import pytest\n@pytest.fixture\ndef client(): return app.test_client()\n", encoding="utf-8")
+    auth.write_text("def test_login(client):\n    assert client.post('/login').status_code == 400\n", encoding="utf-8")
+    context = _build_existing_test_context(
+        tmp_path, [conftest, auth], [{"file": "src/routes/auth.py"}], [], limit=3000,
+    )
+    assert "def client" in context
+    assert "client.post('/login')" in context
+    assert context.index("conftest.py") < context.index("test_auth.py")
+
+
+def test_initial_generation_uses_plan_and_does_not_repair_baseline_failures(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setattr(
+        "agents.generic_pipeline.ask_llm",
+        lambda *_args, **_kwargs: "def test_generated_case(authenticated):\n    assert authenticated is not None",
+    )
+    result = generate_node({
+        "project_path": str(project), "project_name": "demo", "run_dir": str(tmp_path / "run"),
+        "source_context": "def value(): return 1", "baseline_results": {"test_failures": [{
+            "classname": "tests.test_auth", "name": "test_login", "detail": "TypeError: dependency call failed",
+        }]},
+        "existing_test_names": ["test_login"], "existing_fixture_names": ["authenticated", "app"],
+        "existing_tests_context": "conftest.py: reusable pytest fixtures: authenticated, app",
+        "analysis_plan": {"test_plan": [{"description": "Check configured app behavior"}]},
+        "llm_calls": 0, "max_llm_calls": 8, "llm_timeout_seconds": 20,
+        "iteration": 0, "max_iterations": 2,
+    })
+    prompt = (tmp_path / "run" / "prompts" / "generator_iteration-0.txt").read_text(encoding="utf-8")
+    assert result["generation_mode"] == "INITIAL_GENERATION"
+    assert "mode=INITIAL_GENERATION" in prompt
+    assert "authenticated, app" in prompt
+    assert "diagnostic only" in prompt
+    assert "complete corrected replacement" not in prompt
+
+
+def test_baseline_critic_feedback_is_not_sent_as_generated_test_repair(tmp_path, monkeypatch):
+    response = json.dumps({
+        "score": 20,
+        "dimensions": {"contract": 5, "assertions": 5, "edge_cases": 5, "independence": 5},
+        "issues": [{
+            "test_name": "test_existing_login", "severity": "major", "category": "source_defect",
+            "evidence": "TypeError: dependency call failed", "reason": "Baseline source path failed.",
+            "suggestion": "Do not route this to the generated-test writer.",
+        }],
+        "feedback_for_generator": ["Rewrite the existing login test."],
+        "feedback_for_analyst": [], "next_iteration_strategy": "Target an independent uncovered function.",
+    })
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", lambda *_args, **_kwargs: response)
+    result = critic_node({
+        "run_dir": str(tmp_path), "generated_tests": "def test_new_case():\n    assert 2 + 2 == 4\n",
+        "execution_result": {"exit_code": 1, "failed": 1, "errors": 0, "generated_failed": 0,
+                             "failure_details": "TypeError: dependency call failed"},
+        "existing_test_names": ["test_existing_login"], "coverage_available": False,
+        "min_quality_score": 70, "max_llm_calls": 8,
+    })
+    assert "Rewrite the existing login test." not in result["critic_feedback"]
 
 
 def test_generation_prompt_stays_within_small_model_context_budget():
@@ -72,27 +223,440 @@ def test_generation_prompt_stays_within_small_model_context_budget():
         feedback="NameError: TestConfig is not defined\n" + "feedback " * 1000,
         task_context="context " * 1000,
     )
-    assert len(prompt) < 7_000
+    assert len(prompt) < 12_000
     assert "module_0.py" in prompt
     assert "test_existing" in prompt
     assert "NameError: TestConfig is not defined" in prompt
 
 
-def test_critic_skips_llm_when_pytest_already_failed(monkeypatch):
-    def unexpected_llm_call(*_args, **_kwargs):
-        raise AssertionError("Semantic review should be skipped after objective failures")
+def test_critic_still_reviews_and_routes_pytest_failures(monkeypatch):
+    calls = []
+    def unavailable_llm(*args, **_kwargs):
+        calls.append(args[0])
+        raise RuntimeError("simulated Ollama outage")
 
-    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", unexpected_llm_call)
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", unavailable_llm)
     result = critic_node({
         "generated_tests": "def test_bad():\n    assert 1 == 2\n",
         "execution_result": {"exit_code": 1, "failed": 1, "errors": 0, "generated_failed": 1, "failure_details": "assertion failed"},
         "coverage_before": 10,
         "coverage_after": 10,
     })
+    assert calls
+    assert "assertion failed" in calls[0]
     assert result["accepted"] is False
     assert result["critic_result"]["heuristic_score"] <= 49
     assert result["critic_result"]["raw_heuristic_score"] > 49
-    assert "Skipped semantic review" in result["critic_result"]["method"]
+    assert "critic unavailable" in result["critic_result"]["method"]
+    assert "assertion failed" in result["critic_feedback"]
+
+
+def test_critic_retries_once_when_model_returns_invalid_json(tmp_path, monkeypatch):
+    valid = json.dumps({
+        "score": 80,
+        "dimensions": {"contract": 20, "assertions": 20, "edge_cases": 20, "independence": 20},
+        "issues": [], "summary": "Sound test.", "feedback_for_generator": [],
+        "feedback_for_analyst": [], "next_iteration_strategy": "Continue with uncovered branches.",
+    })
+    answers = iter(["{invalid JSON", valid])
+    prompts = []
+
+    def fake_review(prompt, **_kwargs):
+        prompts.append(prompt)
+        return next(answers)
+
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", fake_review)
+    result = critic_node({
+        "run_dir": str(tmp_path), "generated_tests": "def test_value():\n    assert 2 + 2 == 4\n",
+        "execution_result": {"execution_status": "passed", "exit_code": 0, "passed": 1, "failed": 0,
+                             "generated_passed": 1, "generated_failed": 0},
+        "coverage_available": False, "min_quality_score": 70,
+        "llm_calls": 0, "max_llm_calls": 8, "iteration": 0,
+    })
+    assert len(prompts) == 2
+    assert "Correct your previous critic response" in prompts[1]
+    assert '"dimensions":{"contract":0,"assertions":0,"edge_cases":0,"independence":0}' in prompts[1]
+    assert '"feedback_for_generator":[]' in prompts[1]
+    assert "EXECUTION AND BASELINE EVIDENCE" in prompts[1]
+    assert "critic_prompt[-5_000:]" not in prompts[1]
+    assert result["critic_result"]["semantic_score"] == 85
+    assert "Critic response" in result["critic_result"]["critic_retry_error"]
+    assert result["llm_calls"] == 2
+
+
+def test_problem_ledger_routes_baseline_reproductions_away_from_generator():
+    baseline = {"test_failures": [{"name": "test_existing", "detail": "TypeError: library call failed"}]}
+    execution = {
+        "generated_failed_tests": ["test_source_reproducer", "test_bad_assertion"],
+        "generated_passed_tests": [],
+        "test_failures": [
+            {"classname": "smarttest_generated.test_generated", "name": "test_source_reproducer", "detail": "TypeError: library call failed"},
+            {"classname": "smarttest_generated.test_generated", "name": "test_bad_assertion", "detail": "AssertionError: assert 1 == 2"},
+        ],
+    }
+    tasks, baseline_names = build_problem_ledger(execution=execution, baseline=baseline, iteration=0)
+    source_task = next(task for task in tasks if task["test"] == "test_source_reproducer")
+    assertion_task = next(task for task in tasks if task["test"] == "test_bad_assertion")
+    assert baseline_names == ["test_source_reproducer"]
+    assert source_task["category"] == "SOURCE_DEFECT"
+    assert source_task["owner"] == "critic"
+    assert source_task["status"] == "BLOCKED"
+    assert assertion_task["owner"] == "generator"
+    assert assertion_task["status"] == "ASSIGNED"
+
+
+def test_critic_sends_only_actionable_generated_failures_to_generator(tmp_path, monkeypatch):
+    review = {
+        "score": 60, "dimensions": {"contract": 15, "assertions": 15, "edge_cases": 15, "independence": 15},
+        "issues": [
+            {"test_name": "test_source_reproducer", "severity": "major", "category": "test_defect",
+             "evidence": "TypeError: library call failed", "reason": "The observed source call fails.",
+             "suggestion": "Classify the source issue."},
+            {"test_name": "test_bad_assertion", "severity": "major", "category": "test_defect",
+             "evidence": "assert 1 == 2", "reason": "The expected value contradicts the assertion.",
+             "suggestion": "Correct the expected value from the source contract."},
+        ],
+        "summary": "One test defect and one baseline source issue.", "feedback_for_generator": ["unscoped text"],
+        "feedback_for_analyst": [], "next_iteration_strategy": "repair",
+    }
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", lambda *_args, **_kwargs: json.dumps(review))
+    generated = "def test_source_reproducer():\n    call_source()\n\ndef test_bad_assertion():\n    assert 1 == 2\n"
+    execution = {
+        "execution_status": "completed_with_failures", "exit_code": 1,
+        "passed": 0, "failed": 2, "errors": 0, "generated_passed": 0, "generated_failed": 2,
+        "generated_failed_tests": ["test_source_reproducer", "test_bad_assertion"],
+        "test_failures": [
+            {"classname": "smarttest_generated.test_generated", "name": "test_source_reproducer", "detail": "TypeError: library call failed"},
+            {"classname": "smarttest_generated.test_generated", "name": "test_bad_assertion", "detail": "AssertionError: assert 1 == 2"},
+        ],
+    }
+    result = critic_node({
+        "run_dir": str(tmp_path), "iteration": 0, "generated_tests": generated,
+        "execution_result": execution,
+        "baseline_results": {"test_failures": [{"name": "test_existing", "detail": "TypeError: library call failed"}]},
+        "coverage_available": False, "llm_calls": 0, "max_llm_calls": 8,
+    })
+    assert result["critic_repair_targets"] == ["test_bad_assertion"]
+    assert result["generator_feedback"]
+    assert all("test_source_reproducer" not in message for message in result["generator_feedback"])
+    source_task = next(task for task in result["problem_ledger"] if task["test"] == "test_source_reproducer")
+    assert source_task["status"] == "BLOCKED"
+    assert (tmp_path / "problem_ledger.json").is_file()
+
+
+def test_problem_ledger_verifies_a_repaired_test_only_after_pytest_passes():
+    previous, _ = build_problem_ledger(
+        execution={"generated_failed_tests": ["test_repaired"], "test_failures": [
+            {"classname": "smarttest_generated", "name": "test_repaired", "detail": "AssertionError: assert 1 == 2"}
+        ]},
+        iteration=0,
+    )
+    resolved, _ = build_problem_ledger(
+        execution={"generated_passed_tests": ["test_repaired"], "generated_failed_tests": [], "test_failures": []},
+        previous=previous, iteration=1,
+    )
+    task = next(task for task in resolved if task["test"] == "test_repaired")
+    assert task["status"] == "VERIFIED"
+    assert "passed" in task["verification"]
+
+
+def test_problem_ledger_keeps_critic_issue_open_while_it_repeats():
+    previous = []
+    issue = {"test_name": "test_value", "category": "TEST_DEFECT", "reason": "bad expectation",
+             "suggestion": "check expected value", "evidence": "assert result == 4"}
+    # Derive the stable ID from the same finding, then rerun with it in history.
+    first, _ = build_problem_ledger(
+        execution={"generated_passed_tests": ["test_value"]}, critic_issues=[issue], iteration=0,
+    )
+    previous.append(first[0])
+    current, _ = build_problem_ledger(
+        execution={"generated_passed_tests": ["test_value"]}, critic_issues=[issue], previous=previous, iteration=1,
+    )
+    task = next(task for task in current if task["test"] == "test_value")
+    assert task["status"] == "IN_PROGRESS"
+    assert task["verification"] == "not yet verified"
+
+
+def test_problem_ledger_verifies_critic_issue_only_after_later_clearance():
+    issue = {"test_name": "test_value", "category": "TEST_DEFECT", "reason": "bad expectation",
+             "suggestion": "check expected value", "evidence": "assert result == 4"}
+    previous, _ = build_problem_ledger(
+        execution={"generated_passed_tests": ["test_value"]}, critic_issues=[issue], iteration=0,
+    )
+    current, _ = build_problem_ledger(
+        execution={"generated_passed_tests": ["test_value"]}, previous=previous, iteration=1,
+    )
+    task = next(task for task in current if task["id"] == previous[0]["id"])
+    assert task["status"] == "VERIFIED"
+    assert "critic no longer reports" in task["verification"]
+
+
+def test_critic_node_records_semantic_issues_as_critic_owned(tmp_path, monkeypatch):
+    response = {
+        "score": 80, "dimensions": {"contract": 20, "assertions": 20, "edge_cases": 20, "independence": 20},
+        "issues": [{"test_name": "test_value", "severity": "major", "category": "test_defect",
+                    "evidence": "assert value() == 3", "reason": "expected value conflicts with source behavior",
+                    "suggestion": "check the source contract"}],
+        "summary": "Review finding", "feedback_for_generator": [], "feedback_for_analyst": [],
+        "next_iteration_strategy": "repair",
+    }
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", lambda *_a, **_k: json.dumps(response))
+    result = critic_node({
+        "run_dir": str(tmp_path), "iteration": 0,
+        "generated_tests": "def test_value():\n    assert value() == 3\n",
+        "source_context": "def value(): return 4",
+        "execution_result": {"exit_code": 0, "execution_status": "completed", "generated_passed": 1,
+                             "generated_failed": 0, "generated_passed_tests": ["test_value"]},
+        "coverage_available": False, "llm_calls": 0, "max_llm_calls": 8,
+    })
+    task = next(item for item in result["problem_ledger"] if item["test"] == "test_value")
+    assert task["source"] == "critic"
+    assert task["status"] == "IN_PROGRESS"
+    assert task["verification"] == "not yet verified"
+
+
+def test_problem_ledger_closes_critic_finding_only_after_critic_clears_it():
+    previous = [{
+        "id": "old-critic-finding", "category": "TEST_DEFECT", "priority": "MAJOR",
+        "owner": "generator", "file": "", "test": "test_value", "diagnosis": "old concern",
+        "context": "", "tools": [], "expected_action": "review", "action_result": "",
+        "status": "IN_PROGRESS", "attempts": 1, "first_iteration": 0, "last_iteration": 0,
+        "verification": "not yet verified", "source": "critic",
+    }]
+    current, _ = build_problem_ledger(
+        execution={"generated_passed_tests": ["test_value"], "generated_failed_tests": [], "test_failures": []},
+        previous=previous, iteration=1,
+    )
+    task = next(task for task in current if task["id"] == "old-critic-finding")
+    assert task["status"] == "VERIFIED"
+    assert "critic no longer reports" in task["verification"]
+
+
+def test_repeated_candidate_stops_after_no_objective_improvement(monkeypatch):
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("critic unavailable")))
+    source = "def test_bad():\n    assert 1 == 2\n"
+    state = {
+        "generated_tests": source,
+        "execution_result": {
+            "exit_code": 1, "failed": 1, "generated_failed": 1,
+            "generated_failed_tests": ["test_bad"], "failure_details": "assertion failed",
+        },
+        "coverage_before": 10, "coverage_after": 10,
+    }
+    first = critic_node(state)
+    second = critic_node({**state, **first})
+
+    assert _candidate_fingerprint("def test_x(): assert 1 == 2") == _candidate_fingerprint("def test_x():\n    assert 1 == 2\n")
+    assert first["stagnated"] is False
+    assert second["stagnated"] is True
+    assert generic_workflow._retry_or_finish({"stagnated": True, "iteration": 1, "max_iterations": 5}) == "finalize"
+    assert generic_workflow._retry_or_finish({"llm_calls": 8, "max_llm_calls": 8, "iteration": 1, "max_iterations": 5}) == "finalize"
+
+
+def test_global_workflow_timeout_stops_next_agent_and_records_error(tmp_path):
+    called = []
+    wrapped = generic_workflow._safe(lambda _state: called.append(True) or {})
+    result = wrapped({
+        "run_dir": str(tmp_path), "workflow_started_at": "2000-01-01T00:00:00+00:00",
+        "workflow_timeout_seconds": 60, "iteration": 0, "errors": [],
+    })
+    assert not called
+    assert "Global workflow timeout" in result["run_error"]
+    events = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert events[-1]["status"] == "failed"
+
+
+def test_invalid_generated_output_reaches_critic_instead_of_ending_workflow(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm", lambda *_args, **_kwargs: "def test_existing(): assert True")
+    generated = generate_node({
+        "project_path": str(project), "run_dir": str(tmp_path / "run"), "source_context": "def value(): return 1",
+        "existing_test_names": ["test_existing"], "llm_calls": 0, "max_llm_calls": 8,
+        "llm_timeout_seconds": 20, "iteration": 0, "max_iterations": 2,
+    })
+    assert generated["stage"] == "generation_invalid"
+    assert generated["execution_result"]["execution_status"] == "generation_error"
+
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("offline")))
+    reviewed = critic_node({
+        **generated, "run_dir": str(tmp_path / "run"), "source_context": "def value(): return 1",
+        "llm_calls": generated["llm_calls"], "max_llm_calls": 8, "max_iterations": 2,
+    })
+    assert "repeated existing test functions" in reviewed["critic_feedback"]
+    assert reviewed["critic_result"]["accepted"] is False
+    assert reviewed["critic_result"]["assessment_status"] == "not_evaluated_no_valid_suite"
+    assert reviewed["best_candidate"] is None
+
+
+def test_unexecuted_generation_error_does_not_stagnate_or_replace_best_candidate(tmp_path, monkeypatch):
+    from agents.generic_pipeline import _candidate_fingerprint
+
+    code = "def test_value():\n    assert 1 == 1\n"
+    fingerprint = _candidate_fingerprint(code)
+    best = {"generated_tests": code, "critic": {"score": 80}, "execution": {"exit_code": 0}}
+    execution = {
+        "execution_status": "generation_error", "exit_code": 1,
+        "generation_errors": ["ValueError: Generated tests reference undefined name(s): pytest."],
+        "generated_failed": 0, "generated_passed": 0,
+    }
+    reviewed = critic_node({
+        "run_dir": str(tmp_path), "iteration": 0, "repair_attempt": 2,
+        "generated_tests": code, "execution_result": execution,
+        "best_candidate": best, "candidate_fingerprints": [fingerprint],
+        "max_iterations": 2, "max_repair_attempts": 2,
+        "coverage_available": False, "llm_calls": 0, "max_llm_calls": 24,
+    })
+    assert reviewed["critic_result"]["assessment_status"] == "not_evaluated_no_valid_suite"
+    assert reviewed["critic_result"]["stagnated"] is False
+    assert reviewed["stagnated"] is False
+    assert reviewed["best_candidate"] is best
+    assert reviewed["candidate_fingerprints"] == [fingerprint]
+    route = generic_workflow._retry_or_finish({
+        **reviewed, "execution_result": execution, "iteration": 0,
+        "max_iterations": 2, "repair_attempt": 2, "max_repair_attempts": 2,
+        "max_llm_calls": 24, "llm_calls": reviewed["llm_calls"],
+    })
+    assert route == "retry"
+
+
+def test_analyst_replans_from_current_execution_and_uncovered_branches(tmp_path, monkeypatch):
+    response = json.dumps({
+        "project_summary": "A small service with a branch not yet covered.",
+        "test_plan": [{"scenario_id": "prior-scenario", "description": "Exercise invalid input.", "target": "app.py::parse", "inputs": "invalid string", "expected_behavior": "Raises ValueError", "priority": "high", "evidence": "explicit raise ValueError", "category": "exception"}],
+    })
+    prompts = []
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", lambda prompt, **_kwargs: prompts.append(prompt) or response)
+    result = plan_node({
+        "project_path": str(tmp_path), "project_name": "service", "run_dir": str(tmp_path / "run"),
+        "project_info": {"source_files": ["app.py"]}, "source_context": "def parse(value):\n    if not value: raise ValueError()",
+        "existing_tests_context": "test files: tests/test_app.py", "baseline_results": {"collected": 1},
+        "execution_result": {"execution_status": "collection_error", "collection_errors": [{"detail": "ImportError"}]},
+        "uncovered_details": [{"file": "app.py", "missing_lines": [4], "missing_branches": [2]}],
+        "analysis_plan": {"test_plan": [{"scenario_id": "old-scenario"}]}, "iteration": 1,
+        "llm_timeout_seconds": 20, "llm_calls": 1, "max_llm_calls": 8,
+    })
+    assert result["analysis_plan"]["test_plan"][0]["scenario_id"] == "prior-scenario"
+    assert "old-scenario" in prompts[0]
+    assert "collection_error" in prompts[0]
+    assert '"missing_branches":[2]' in prompts[0]
+
+
+def test_analyst_repairs_invalid_structured_response_before_fallback(tmp_path, monkeypatch):
+    answers = iter(["{broken", json.dumps({
+        "project_summary": "Validated project summary.",
+        "test_plan": [{"description": "Reject a negative value.", "target": "app.py::parse",
+                       "inputs": "-1", "expected_behavior": "Raises ValueError", "priority": "high",
+                       "evidence": "source raises ValueError", "category": "invalid"}],
+    })])
+    prompts = []
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", lambda prompt, **_kwargs: prompts.append(prompt) or next(answers))
+    result = plan_node({
+        "project_path": str(tmp_path), "project_name": "service", "run_dir": str(tmp_path / "run"),
+        "project_info": {"source_files": ["app.py"]}, "source_context": "def parse(value):\n    if value < 0: raise ValueError()",
+        "existing_tests_context": "fixtures: client", "baseline_results": {}, "uncovered_details": [],
+        "iteration": 0, "llm_timeout_seconds": 20, "llm_calls": 0, "max_llm_calls": 6,
+    })
+    assert len(prompts) == 2
+    assert "REQUIRED SHAPE" in prompts[1]
+    assert "fixtures: client" in prompts[1]
+    assert result["analysis_plan"]["project_summary"] == "Validated project summary."
+    assert result["llm_calls"] == 2
+    assert (tmp_path / "run" / "prompts" / "analyst_response_iteration-0_repair.json").is_file()
+
+
+def test_critic_feedback_repairs_weak_test_and_preserves_source(tmp_path, monkeypatch):
+    source = tmp_path / "app.py"
+    source.write_text("def value(): return 4\n", encoding="utf-8")
+    previous = "def test_weak():\n    result = 4\n    assert result is not None\n"
+    critic_response = json.dumps({
+        "score": 88,
+        "dimensions": {"contract": 23, "assertions": 22, "edge_cases": 22, "independence": 21},
+        "issues": [{"test_name": "test_weak", "severity": "major", "category": "test_defect", "evidence": "assert result is not None", "reason": "The assertion accepts incorrect values.", "suggestion": "Assert the exact contract value 4."}],
+        "summary": "Improve the oracle.",
+        "feedback_for_generator": ["Replace test_weak with an assertion against the exact result 4."],
+        "feedback_for_analyst": [],
+        "next_iteration_strategy": "Repair weak assertion and rerun all tests.",
+    })
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", lambda *_args, **_kwargs: critic_response)
+    critique = critic_node({
+        "run_dir": str(tmp_path), "iteration": 0, "generated_tests": previous,
+        "execution_result": {"execution_status": "passed", "exit_code": 0, "passed": 1, "failed": 0, "errors": 0,
+                             "generated_passed": 1, "generated_failed": 0, "generated_passed_tests": ["test_weak"], "generated_failed_tests": []},
+        "coverage_available": False, "min_quality_score": 70,
+    })
+    assert critique["critic_repair_targets"] == ["test_weak"]
+    assert "contract value 4" in critique["critic_feedback"]
+    generation_prompts = []
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm", lambda prompt, **_kwargs: generation_prompts.append(prompt) or "def test_weak():\n    assert 4 == 4\n")
+    generated = generate_node({
+        "project_path": str(tmp_path), "run_dir": str(tmp_path / "run"), "iteration": 1, "max_iterations": 2,
+        "llm_calls": critique["llm_calls"], "max_llm_calls": 8, "llm_timeout_seconds": 20,
+        "generated_tests": previous, "generated_test_iteration_file": str(tmp_path / "old.py"),
+        "execution_result": {"exit_code": 0, "generated_passed_tests": ["test_weak"], "generated_failed_tests": []},
+        "critic_feedback": critique["critic_feedback"], "critic_repair_targets": critique["critic_repair_targets"],
+        "critic_feedback_structured": critique["critic_feedback_structured"], "existing_test_names": [],
+        "analysis_plan": {"test_plan": []}, "uncovered_details": [],
+    })
+    assert "test_weak" in generation_prompts[0]
+    assert "contract value 4" in generation_prompts[0]
+    assert generated["execution_result"] == {}
+    assert generated["generation_error"] is None
+    assert "Successful non-targeted generated tests are retained automatically: none yet" in generation_prompts[0]
+    assert "assert 4 == 4" in generated["generated_tests"]
+    assert source.read_text(encoding="utf-8") == "def value(): return 4\n"
+
+
+def test_critic_receives_collection_error_and_generator_replaces_entire_broken_module(tmp_path, monkeypatch):
+    broken = "from models import timezone\ndef test_current_date():\n    assert timezone.now()\n"
+    traceback = "NameError: name 'models' is not defined"
+    execution = {
+        "execution_status": "collection_error", "exit_code": 2, "passed": 0, "failed": 0, "errors": 1,
+        "collected": 0, "collected_tests": 0, "generated_passed": 0, "generated_failed": 0,
+        "full_suite_repair": True,
+        "test_failures": [{"name": "tests.smarttest_generated.test_generated", "classname": "", "outcome": "error", "detail": traceback}],
+        "collection_errors": [{"detail": traceback}], "environment_errors": [], "detailed_failure_reports": [],
+    }
+    review = json.dumps({
+        "score": 60, "dimensions": {"contract": 15, "assertions": 15, "edge_cases": 15, "independence": 15},
+        "issues": [{"test_name": "pytest collection", "severity": "critical", "category": "source_defect", "evidence": traceback, "reason": "Collection imports a broken project module.", "suggestion": "Do not import this module; report the source setup defect and generate independent tests only when valid."}],
+        "summary": "The suite cannot collect.", "feedback_for_generator": ["The traceback originates in the project models module; avoid this import and do not edit project files."],
+        "feedback_for_analyst": ["The project model setup is incomplete."], "next_iteration_strategy": "Produce independent tests if imports are safe; otherwise stop with the blocker documented.",
+    })
+    critic_prompts = []
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", lambda prompt, **_kwargs: critic_prompts.append(prompt) or review)
+    critique = critic_node({"run_dir": str(tmp_path), "iteration": 0, "generated_tests": broken, "execution_result": execution,
+                            "coverage_available": False, "min_quality_score": 70, "llm_calls": 0, "max_llm_calls": 8})
+    assert "NameError: name 'models' is not defined" in critic_prompts[0]
+    assert critique["critic_result"]["semantic_score"] == 60
+    assert critique["critic_result"]["assessment_status"] == "not_evaluated_no_valid_suite"
+    assert critique["accepted"] is False
+    prompts = []
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm", lambda prompt, **_kwargs: prompts.append(prompt) or "def test_independent_math():\n    assert 2 + 2 == 4\n")
+    generated = generate_node({
+        "project_path": str(tmp_path), "run_dir": str(tmp_path / "next"), "iteration": 1,
+        "max_iterations": 3, "llm_calls": critique["llm_calls"], "max_llm_calls": 8, "llm_timeout_seconds": 20,
+        "generated_tests": broken, "execution_result": execution, "critic_feedback": critique["critic_feedback"],
+        "critic_repair_targets": [], "existing_test_names": [], "analysis_plan": {"test_plan": []},
+    })
+    assert "complete corrected replacement pytest module" in prompts[0]
+    assert "from models import timezone" not in generated["generated_tests"]
+    assert generated["generated_tests"] == "def test_independent_math():\n    assert 2 + 2 == 4"
+
+
+def test_validation_classifies_environment_error_without_repairing_test_suite(tmp_path, monkeypatch):
+    monkeypatch.setattr("agents.generic_pipeline.run_in_docker", lambda *_args, **_kwargs: {
+        "exit_code": 1, "timed_out": False, "collected": 0, "passed": 0, "failed": 0, "errors": 0,
+        "generated_passed": 0, "generated_failed": 0, "missing_dependencies": ["missing_package"],
+        "test_failures": [], "output": "ModuleNotFoundError: No module named 'missing_package'", "coverage": None,
+    })
+    result = execute_node({
+        "project_path": str(tmp_path), "run_dir": str(tmp_path / "run"), "iteration": 0,
+        "generated_tests": "def test_example(): assert True\n", "timeout_seconds": 20,
+    })
+    assert result["execution_result"]["execution_status"] == "environment_error"
+    assert result["execution_result"]["environment_errors"]
+    assert result["execution_result"]["full_suite_repair"] is False
 
 
 def test_critic_requires_real_coverage_gain_when_uncovered_code_remains(monkeypatch):
@@ -178,9 +742,35 @@ def test_full_coverage_does_not_imply_tests_are_accepted(tmp_path):
         "coverage_available": True,
         "iteration": 0,
     })
-    assert result["final_report"]["status"] == "not_accepted"
+    assert result["final_report"]["status"] == "PARTIAL"
     assert result["final_report"]["coverage_goal"]["status"] == "already_complete"
     assert result["final_report"]["iterations"] == 0
+
+
+def test_final_report_uses_explicit_timeout_and_error_statuses(tmp_path):
+    timed_out = finalize_node({
+        "run_dir": str(tmp_path / "timeout"),
+        "iteration": 0,
+        "generated_tests": "def test_example(): assert True",
+        "execution_result": {"timed_out": True, "exit_code": 124},
+    })
+    assert timed_out["final_report"]["status"] == "TIMEOUT"
+
+    rejected = finalize_node({
+        "run_dir": str(tmp_path / "rejected"),
+        "iteration": 0,
+        "generated_tests": "def test_example(): assert True",
+        "execution_result": {"exit_code": 1, "failed": 1, "generated_failed": 1},
+    })
+    assert rejected["final_report"]["status"] == "REJECTED"
+
+    errored = finalize_node({
+        "run_dir": str(tmp_path / "error"),
+        "run_error": "Docker unavailable",
+        "errors": ["Docker unavailable"],
+    })
+    assert errored["final_report"]["status"] == "ERROR"
+    assert errored["final_report"]["error"] == "Docker unavailable"
 
 
 def test_coverage_saturation_requires_line_and_branch_completion():
@@ -242,7 +832,7 @@ def test_project_image_auto_installs_declared_and_detected_dependencies(tmp_path
     assert len(calls) == 2
 
 
-def test_analysis_passes_existing_test_names_without_copying_test_bodies(tmp_path, monkeypatch):
+def test_analysis_passes_existing_test_names_and_relevant_test_source(tmp_path, monkeypatch):
     (tmp_path / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
     (tmp_path / "test_app.py").write_text(
         "def test_existing_add():\n    assert add(1, 2) == 3\n",
@@ -262,7 +852,7 @@ def test_analysis_passes_existing_test_names_without_copying_test_bodies(tmp_pat
     result = analyze_node({"project_path": str(tmp_path), "run_dir": str(tmp_path / "run")})
     assert result["existing_test_names"] == ["test_existing_add"]
     assert "test_app.py: test_existing_add" in result["existing_tests_context"]
-    assert "add(1, 2)" not in result["existing_tests_context"]
+    assert "add(1, 2)" in result["existing_tests_context"]
 
 
 def test_analysis_rebuilds_image_for_missing_dynamic_import(tmp_path, monkeypatch):
@@ -318,6 +908,8 @@ def test_runner_extracts_generated_test_pass_and_failure_names():
     )
     assert _generated_test_names(output, "PASSED") == ["test_good"]
     assert _generated_test_names(output, "FAILED|ERROR") == ["test_bad"]
+    modern_output = "tests/smarttest_generated/test_generated.py::test_new PASSED\n"
+    assert _generated_test_names(modern_output, "PASSED") == ["test_new"]
 
 
 def test_failure_summary_keeps_test_names_and_short_causes():
@@ -337,7 +929,7 @@ E       AssertionError: assert b'<html>404</html>' == b'Not Found'
     assert len(summary) < 1200
 
 
-def test_retry_feedback_includes_failed_test_body_and_direct_repair_instruction():
+def test_retry_feedback_includes_failed_test_body_without_project_specific_rules():
     code = "def test_duplicate(client):\n    client.get('/user/same')\n    response = client.get('/user/same')\n    assert response.status_code == 400\n"
     details = "________________ test_duplicate ________________\nE sqlalchemy.exc.IntegrityError: UNIQUE constraint failed"
     feedback = _failure_repair_context(code, details)
@@ -348,10 +940,26 @@ def test_retry_feedback_includes_failed_test_body_and_direct_repair_instruction(
         code,
         details + "\nE sqlalchemy.exc.IntegrityError: UNIQUE constraint failed: user.username",
     )
-    assert "from sqlalchemy.exc import IntegrityError" in feedback
-    assert "pytest.raises(IntegrityError)" in feedback
-    assert "do not assert status_code 400" in feedback
+    assert "observed exception as evidence" in feedback
+    assert "sqlalchemy" not in feedback.lower()
+    assert "integrityerror" not in feedback.lower()
     assert "Failing test test_generated" not in feedback
+
+
+def test_existing_suite_failures_are_sent_to_generator_as_immutable_diagnostics():
+    context = _all_pytest_failure_context({
+        "baseline_results": {"test_failures": [{
+            "classname": "tests.test_auth", "name": "test_two_factor_requires_code",
+            "outcome": "failure", "detail": "TypeError: provisioning_uri signature changed",
+        }]},
+        "execution_result": {"test_failures": [{
+            "classname": "tests.test_structure", "name": "test_pages_and_linked_assets",
+            "outcome": "failure", "detail": "TemplateNotFound: reports/index.html",
+        }]},
+    })
+    assert "test_two_factor_requires_code" in context
+    assert "test_pages_and_linked_assets" in context
+    assert "Do not edit or delete existing project tests or application code" in context
 
 
 def test_retry_merge_keeps_passing_tests_and_replaces_only_failed_tests():
@@ -395,7 +1003,17 @@ def test_live_status_summarizes_running_and_completed_steps(tmp_path):
     assert steps[0]["finished_at"] == "t2"
 
 
-def test_critic_schema_requires_consistent_score_and_grounds_issues():
+def test_live_status_recognizes_legacy_generation_and_execution_event_names():
+    steps = summarize_events([
+        {"node": "generate", "status": "started", "iteration": 0, "timestamp": "t1"},
+        {"node": "execute", "status": "started", "iteration": 0, "timestamp": "t2"},
+    ])
+    assert [(step["node"], step["status"]) for step in steps] == [
+        ("generator", "running"), ("validation", "running"),
+    ]
+
+
+def test_critic_schema_normalizes_inconsistent_score_and_grounds_issues():
     test_source = "def test_value():\n    assert value() == 4\n"
     response = json.dumps({
         "score": 88,
@@ -412,8 +1030,10 @@ def test_critic_schema_requires_consistent_score_and_grounds_issues():
     assert parsed["issues"] == []
     assert len(parsed["unsupported_issues"]) == 1
     unsupported["score"] = 20
-    with pytest.raises(ValueError, match="sum of its dimensions"):
-        validate_critic_response(json.dumps(unsupported), test_source)
+    parsed = validate_critic_response(json.dumps(unsupported), test_source)
+    assert parsed["score"] == 88
+    assert parsed["reported_score"] == 20
+    assert parsed["score_consistent"] is False
 
 
 def test_critic_rejects_false_claim_about_explicit_value_error_assertion():
@@ -427,6 +1047,190 @@ def test_critic_rejects_false_claim_about_explicit_value_error_assertion():
     parsed = validate_critic_response(response, test_source)
     assert parsed["issues"] == []
     assert len(parsed["unsupported_issues"]) == 1
+
+
+def test_critic_rejects_noop_expected_value_and_existing_zero_division_check():
+    test_source = (
+        "import pytest\n"
+        "def test_divide_positive_values(calculator):\n    assert calculator.divide(10, 2) == 5\n\n"
+        "def test_divide_by_zero(calculator):\n    with pytest.raises(ZeroDivisionError):\n        calculator.divide(10, 0)\n"
+    )
+    response = json.dumps({
+        "score": 0,
+        "dimensions": {"contract": 0, "assertions": 0, "edge_cases": 0, "independence": 0},
+        "issues": [
+            {"test_name": "test_divide_positive_values", "severity": "major", "category": "test_defect",
+             "evidence": "assert calculator.divide(10, 2) == 5",
+             "reason": "Incorrect expected value: the result should be 5, not 5.",
+             "suggestion": "Change the expected value to 5."},
+            {"test_name": "test_divide_by_zero", "severity": "major", "category": "test_defect",
+             "evidence": "with pytest.raises(ZeroDivisionError):",
+             "reason": "The test does not verify that a ZeroDivisionError is raised.",
+             "suggestion": "Add an assertion for ZeroDivisionError."},
+        ],
+    })
+    parsed = validate_critic_response(response, test_source)
+    assert parsed["issues"] == []
+    assert len(parsed["unsupported_issues"]) == 2
+
+
+def test_critic_deterministically_refutes_unsupported_expected_value_change_from_passing_test():
+    source = "def test_divide_negative_values(calculator):\n    assert calculator.divide(-10, -2) == 5\n"
+    response = json.dumps({
+        "score": 20,
+        "dimensions": {"contract": 8, "assertions": 4, "edge_cases": 4, "independence": 4},
+        "issues": [{"test_name": "test_divide_negative_values", "severity": "major", "category": "test_defect",
+                    "evidence": "assert calculator.divide(-10, -2) == 5",
+                    "reason": "Incorrect expected value. Function should return 10.",
+                    "suggestion": "Change expected value to 10."}],
+    })
+    parsed = validate_critic_response(response, source, {"generated_passed_tests": ["test_divide_negative_values"]})
+    assert parsed["issues"] == []
+    assert len(parsed["refuted_issues"]) == 1
+
+
+def test_critic_rejects_self_contradictory_repair_that_repeats_existing_assertion():
+    source = "def test_divide_negative_values(calculator):\n    assert calculator.divide(-10, -2) == 5\n"
+    response = json.dumps({
+        "score": 18,
+        "dimensions": {"contract": 6, "assertions": 6, "edge_cases": 6, "independence": 0},
+        "issues": [{"test_name": "test_divide_negative_values", "severity": "major", "category": "test_defect",
+                    "evidence": "assert calculator.divide(-10, -2) == 5",
+                    "reason": "The test does not assert the correct result for negative inputs.",
+                    "suggestion": "Change the assertion to assert calculator.divide(-10, -2) == 5"}],
+    })
+    parsed = validate_critic_response(response, source, {"generated_passed_tests": ["test_divide_negative_values"]})
+    assert parsed["issues"] == []
+    assert len(parsed["unsupported_issues"]) == 1
+
+
+@pytest.mark.parametrize(("numerator", "denominator", "expected", "false_expected"), [
+    (-10, -2, 5, -5), (-10, 2, -5, 5), (10, -2, -5, 5),
+])
+def test_critic_deterministically_refutes_wrong_division_sign_recommendations(numerator, denominator, expected, false_expected):
+    test_source = f"def test_division(calculator):\n    assert calculator.divide({numerator}, {denominator}) == {expected}\n"
+    source = "class Calculator:\n    def divide(self, numerator, denominator):\n        return numerator / denominator\n"
+    report = {"score": 21, "dimensions": {"contract": 7, "assertions": 7, "edge_cases": 7, "independence": 0},
+              "issues": [{"test_name": "test_division", "severity": "major", "category": "test_defect",
+                          "evidence": f"assert calculator.divide({numerator}, {denominator}) == {expected}",
+                          "reason": f"Incorrect expected value; the function should return {false_expected}.",
+                          "suggestion": f"Change assertion to assert calculator.divide({numerator}, {denominator}) == {false_expected}"}]}
+    parsed = validate_critic_response(json.dumps(report), test_source, source_context=source)
+    assert parsed["issues"] == []
+    assert len(parsed["refuted_issues"]) == 1
+    assert parsed["uncertain_issues"] == []
+
+
+def test_critic_supports_a_real_wrong_oracle_from_source_expression():
+    source = "def calculate(left, right):\n    return left - right\n"
+    tests = "def test_result():\n    assert calculate(9, 4) == 4\n"
+    report = {"score": 80, "dimensions": {"contract": 20, "assertions": 20, "edge_cases": 20, "independence": 20},
+              "issues": [{"test_name": "test_result", "severity": "major", "category": "test_defect",
+                          "evidence": "assert calculate(9, 4) == 4", "reason": "Incorrect expected value; expected result is 5.",
+                          "suggestion": "Change assertion to assert calculate(9, 4) == 5"}]}
+    parsed = validate_critic_response(json.dumps(report), tests, source_context=source)
+    assert parsed["issues"][0]["category"] == "test_defect"
+    assert parsed["issues"][0]["confidence"] == "medium"
+    assert parsed["uncertain_issues"] == []
+
+
+def test_critic_marks_unproven_expected_value_claim_as_uncertain():
+    tests = "def test_result():\n    assert unknown_call() == 4\n"
+    report = {"score": 80, "dimensions": {"contract": 20, "assertions": 20, "edge_cases": 20, "independence": 20},
+              "issues": [{"test_name": "test_result", "severity": "major", "category": "test_defect",
+                          "evidence": "assert unknown_call() == 4", "reason": "Incorrect expected value; expected result is 5.",
+                          "suggestion": "Change expected value to 5"}]}
+    parsed = validate_critic_response(json.dumps(report), tests)
+    assert parsed["issues"][0]["category"] == "contract_uncertainty"
+    assert parsed["issues"][0]["confidence"] == "low"
+    assert len(parsed["uncertain_issues"]) == 1
+
+
+def test_critic_rejects_claim_that_zero_division_scenario_is_missing_when_present():
+    tests = ("import pytest\n"
+             "def test_divide_by_zero(calculator):\n"
+             "    with pytest.raises(ZeroDivisionError):\n        calculator.divide(10, 0)\n"
+             "def test_negative(calculator):\n    assert calculator.divide(-10, -2) == 5\n")
+    evidence = "def test_negative(calculator):"
+    report = {"score": 80, "dimensions": {"contract": 20, "assertions": 20, "edge_cases": 20, "independence": 20},
+              "issues": [{"test_name": "test_negative", "severity": "minor", "category": "test_defect", "evidence": evidence,
+                          "reason": "The suite does not cover division by zero.", "suggestion": "Add a zero-denominator test."}]}
+    parsed = validate_critic_response(json.dumps(report), tests)
+    assert parsed["issues"] == []
+    assert len(parsed["refuted_issues"]) == 1
+
+
+def test_exception_message_suggestion_is_optional_not_a_critical_repair():
+    tests = "import pytest\ndef test_zero(calculator):\n    with pytest.raises(ZeroDivisionError):\n        calculator.divide(10, 0)\n"
+    report = {"score": 80, "dimensions": {"contract": 20, "assertions": 20, "edge_cases": 20, "independence": 20},
+              "issues": [{"test_name": "test_zero", "severity": "critical", "category": "test_defect",
+                          "evidence": "with pytest.raises(ZeroDivisionError):", "reason": "The test does not assert the correct exception message.",
+                          "suggestion": "Capture exc_info and assert the message."}]}
+    parsed = validate_critic_response(json.dumps(report), tests)
+    assert parsed["issues"][0]["severity"] == "minor"
+    assert parsed["issues"][0]["confidence"] == "low"
+
+
+def test_deterministic_independence_uses_function_scope_fixtures_and_detects_coupling():
+    independent = "def test_one(calculator):\n    assert calculator.divide(4, 2) == 2\ndef test_two(calculator):\n    assert calculator.divide(-4, -2) == 2\n"
+    fixtures = "import pytest\n@pytest.fixture\ndef calculator():\n    return Calculator()\n"
+    assert deterministic_independence_score(independent, fixtures) == 25
+    shared_fixture = fixtures.replace("@pytest.fixture", '@pytest.fixture(scope="module")')
+    assert deterministic_independence_score(independent, shared_fixture) == 0
+    dependent = independent + "\ndef test_three():\n    test_one(None)\n"
+    assert deterministic_independence_score(dependent, fixtures) == 0
+
+
+def test_false_positive_critic_finding_does_not_route_generator_repair(tmp_path, monkeypatch):
+    source = "class Calculator:\n    def divide(self, numerator, denominator):\n        return numerator / denominator\n"
+    tests = "def test_divide_negative(calculator):\n    assert calculator.divide(-10, -2) == 5.0\n"
+    response = {"score": 21, "dimensions": {"contract": 7, "assertions": 7, "edge_cases": 7, "independence": 0},
+                "issues": [{"test_name": "test_divide_negative", "severity": "major", "category": "test_defect",
+                            "evidence": "assert calculator.divide(-10, -2) == 5.0",
+                            "reason": "Incorrect expected value; function should return -5.0.",
+                            "suggestion": "Change assertion to assert calculator.divide(-10, -2) == -5.0"}],
+                "feedback_for_generator": ["Change the expected value."], "feedback_for_analyst": []}
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", lambda *_a, **_k: json.dumps(response))
+    review = critic_node({"run_dir": str(tmp_path), "iteration": 0, "generated_tests": tests, "source_context": source,
+                          "execution_result": {"execution_status": "passed", "exit_code": 0, "generated_passed": 1,
+                                               "generated_failed": 0, "generated_passed_tests": ["test_divide_negative"]},
+                          "coverage_available": False, "llm_calls": 0, "max_llm_calls": 8})
+    assert review["critic_repair_targets"] == []
+    assert review["actionable_generator_targets"] == []
+    assert review["critic_result"]["semantic_refuted_issues"]
+
+
+def test_unresolved_expected_value_disagreement_stops_as_uncertain_without_repair(tmp_path, monkeypatch):
+    response = {"score": 80, "dimensions": {"contract": 20, "assertions": 20, "edge_cases": 20, "independence": 20},
+                "issues": [{"test_name": "test_value", "severity": "major", "category": "test_defect",
+                            "evidence": "assert external_value() == 4", "reason": "Incorrect expected value; expected result is 5.",
+                            "suggestion": "Change expected value to 5"}]}
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", lambda *_a, **_k: json.dumps(response))
+    review = critic_node({"run_dir": str(tmp_path), "iteration": 0,
+                          "generated_tests": "def test_value():\n    assert external_value() == 4\n",
+                          "execution_result": {"execution_status": "passed", "exit_code": 0, "generated_passed": 1,
+                                               "generated_failed": 0, "generated_passed_tests": ["test_value"]},
+                          "coverage_available": False, "llm_calls": 0, "max_llm_calls": 8})
+    assert review["critic_uncertain"] is True
+    assert review["accepted"] is False
+    assert review["critic_repair_targets"] == []
+    assert generic_workflow._retry_or_finish({"critic_uncertain": True, "iteration": 0, "max_iterations": 5}) == "finalize"
+
+
+def test_minor_critic_suggestions_do_not_reject_or_trigger_repair(tmp_path, monkeypatch):
+    response = {"score": 80, "dimensions": {"contract": 20, "assertions": 20, "edge_cases": 20, "independence": 20},
+                "issues": [{"test_name": "test_value", "severity": "minor", "category": "test_defect",
+                            "evidence": "assert value() == 4", "reason": "Could add a larger input.",
+                            "suggestion": "Optionally add a larger input."}]}
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", lambda *_a, **_k: json.dumps(response))
+    review = critic_node({"run_dir": str(tmp_path), "iteration": 0,
+                          "generated_tests": "def test_value():\n    assert value() == 4\n", "source_context": "def value(): return 4",
+                          "execution_result": {"execution_status": "passed", "exit_code": 0, "generated_passed": 1,
+                                               "generated_failed": 0, "generated_passed_tests": ["test_value"]},
+                          "coverage_available": False, "llm_calls": 0, "max_llm_calls": 8})
+    assert review["critic_repair_targets"] == []
+    assert review["accepted"] is True
+    assert next(task for task in review["problem_ledger"] if task["test"] == "test_value")["owner"] == "critic"
 
 
 def test_ollama_json_client_requests_native_json_response_mode(monkeypatch):
@@ -517,6 +1321,72 @@ def test_langgraph_retries_then_accepts_with_iteration_bound(tmp_path, monkeypat
     assert result["iteration"] == 1
 
 
+def test_langgraph_repairs_actionable_test_inside_same_iteration(tmp_path, monkeypatch):
+    counts = {"generate": 0, "execute": 0, "critic": 0}
+
+    def analyze(_state):
+        return {"coverage_before": 50}
+
+    def generate(state):
+        counts["generate"] += 1
+        return {
+            "generated_tests": f"candidate {counts['generate']}",
+            "execution_result": {}, "generation_error": None,
+        }
+
+    def execute(_state):
+        counts["execute"] += 1
+        if counts["execute"] == 1:
+            return {"execution_result": {"exit_code": 1, "generated_failed_tests": ["test_bad"]}}
+        return {"execution_result": {"exit_code": 0, "generated_failed_tests": []}}
+
+    def critic(_state):
+        counts["critic"] += 1
+        if counts["critic"] == 1:
+            return {"accepted": False, "actionable_generator_targets": ["test_bad"]}
+        return {"accepted": True, "actionable_generator_targets": []}
+
+    monkeypatch.setattr(generic_workflow, "analyze_node", analyze)
+    monkeypatch.setattr(generic_workflow, "generate_node", generate)
+    monkeypatch.setattr(generic_workflow, "execute_node", execute)
+    monkeypatch.setattr(generic_workflow, "critic_node", critic)
+    monkeypatch.setattr(generic_workflow, "finalize_node", lambda _state: {"stage": "completed"})
+    result = generic_workflow.build_generic_workflow().invoke({
+        "project_path": str(tmp_path), "run_dir": str(tmp_path / "run"), "iteration": 0,
+        "max_iterations": 1, "max_llm_calls": 6,
+    })
+    assert counts == {"generate": 2, "execute": 2, "critic": 2}
+    assert result["iteration"] == 0
+    assert result["repair_attempt"] == 1
+
+
+def test_langgraph_repeats_repair_when_critic_finding_persists_with_bound(tmp_path, monkeypatch):
+    counts = {"generate": 0, "execute": 0, "critic": 0}
+
+    monkeypatch.setattr(generic_workflow, "analyze_node", lambda _state: {"coverage_before": 50})
+    def generate(state):
+        counts["generate"] += 1
+        return {"generated_tests": f"candidate {counts['generate']}", "execution_result": {}, "generation_error": None}
+    def execute(_state):
+        counts["execute"] += 1
+        return {"execution_result": {"exit_code": 0, "generated_failed_tests": []}}
+    def critic(_state):
+        counts["critic"] += 1
+        if counts["critic"] < 3:
+            return {"accepted": False, "critic_repair_targets": ["test_value"]}
+        return {"accepted": False, "critic_repair_targets": ["test_value"]}
+    monkeypatch.setattr(generic_workflow, "generate_node", generate)
+    monkeypatch.setattr(generic_workflow, "execute_node", execute)
+    monkeypatch.setattr(generic_workflow, "critic_node", critic)
+    monkeypatch.setattr(generic_workflow, "finalize_node", lambda _state: {"stage": "completed"})
+    result = generic_workflow.build_generic_workflow().invoke({
+        "project_path": str(tmp_path), "run_dir": str(tmp_path / "run"), "iteration": 0,
+        "max_iterations": 1, "max_llm_calls": 12, "max_repair_attempts": 2,
+    })
+    assert counts == {"generate": 3, "execute": 3, "critic": 3}
+    assert result["repair_attempt"] == 2
+
+
 def test_langgraph_still_runs_test_cycle_when_baseline_coverage_is_complete(tmp_path, monkeypatch):
     counts = {"generate": 0, "execute": 0, "critic": 0, "finalize": 0}
 
@@ -560,6 +1430,10 @@ def test_docker_runner_stages_tests_and_enforces_container_policy(tmp_path, monk
     (project / "tests").mkdir()
     (project / "tests" / "test_app.py").write_text("from sample_package import add\ndef test_add(): assert add(1, 2) == 3\n", encoding="utf-8")
     (project / ".env").write_text("SECRET=hidden\n", encoding="utf-8")
+    (project / "templates" / "reports").mkdir(parents=True)
+    (project / "templates" / "reports" / "index.html").write_text("<h1>Reports</h1>", encoding="utf-8")
+    (project / "experiments").mkdir()
+    (project / "experiments" / "analysis.py").write_text("VALUE = 1\n", encoding="utf-8")
     calls = []
 
     def fake_run(command, **kwargs):
@@ -568,23 +1442,187 @@ def test_docker_runner_stages_tests_and_enforces_container_policy(tmp_path, monk
             return subprocess.CompletedProcess(command, 0, "built", "")
         if command[:3] == ["docker", "image", "inspect"]:
             return subprocess.CompletedProcess(command, 0, "image", "")
+        if command[:2] == ["docker", "exec"]:
+            if command[3] == "test":
+                return subprocess.CompletedProcess(command, 0, "", "")
+            if command[3] == "cat":
+                return subprocess.CompletedProcess(command, 0, "0", "")
+            files = {"pytest.xml": b"<testsuite tests='1'></testsuite>", "coverage.json": b'{"totals":{"percent_covered":100,"percent_branches_covered":100}}', "runner.log": b"2 passed in 0.1s"}
+            name = command[-1].rsplit("/", 1)[-1]
+            return subprocess.CompletedProcess(command, 0 if name in files else 1, files.get(name, b""), b"")
         if command[:3] == ["docker", "rm", "-f"]:
             return subprocess.CompletedProcess(command, 0, "", "")
-        assert command[:2] == ["docker", "run"]
-        return subprocess.CompletedProcess(command, 0, "2 passed in 0.1s", "")
+        assert command[:3] == ["docker", "run", "-d"]
+        return subprocess.CompletedProcess(command, 0, "container-id", "")
 
     monkeypatch.setattr("sandbox.generic_runner.subprocess.run", fake_run)
     run_dir = tmp_path / "run"
     result = run_in_docker(project, run_dir, "def test_generated():\n    assert True\n")
 
     staged = run_dir / "runtime" / "app"
-    assert (staged / "smarttest_generated" / "test_generated.py").is_file()
+    candidate_files = list((staged / "tests" / "smarttest_generated").glob("test_smarttest_ai_*.py"))
+    assert len(candidate_files) == 1
+    assert (staged / "templates" / "reports" / "index.html").is_file()
+    assert (staged / "experiments" / "analysis.py").is_file()
     assert not (staged / ".env").exists()
-    docker_run = next(call for call in calls if len(call) > 1 and call[1] == "run")
-    for flag in ("--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "--cpus", "--pids-limit", "--user"):
+    docker_run = next(call for call in calls if len(call) > 2 and call[1:3] == ["run", "-d"])
+    assert docker_run[docker_run.index("--name") + 1].startswith("smarttest-")
+    for flag in ("--network", "none", "--read-only", "--cap-drop", "ALL", "--cap-add", "SETUID", "SETGID", "--security-opt", "no-new-privileges", "--memory", "--cpus", "--pids-limit", "--user"):
         assert flag in docker_run
     assert "PYTHONPATH=/opt/project-dependencies:/app/src:/app" in docker_run
-    assert "/app" in docker_run
+    assert "/app" in " ".join(docker_run)
     assert "/app/smarttest_generated/test_generated.py" not in docker_run
     assert result["exit_code"] == 0
     assert result["container_policy"]["network"] == "none"
+    assert "--tmpfs" in docker_run
+    assert "/tmp/test-results:rw,noexec,nosuid,size=256m,mode=1777" in docker_run
+    assert not any("type=bind" in value and "test-results" in value for value in docker_run)
+    assert docker_run[1:3] == ["run", "-d"] and "--rm" not in docker_run
+    assert result["coverage"]["totals"]["percent_covered"] == 100
+    assert "/app/instance:rw,noexec,nosuid,size=128m,mode=1777" in docker_run
+    assert "/app/src/instance:rw,noexec,nosuid,size=128m,mode=1777" in docker_run
+
+
+def test_container_result_export_reads_only_bounded_allow_list(tmp_path):
+    from sandbox.generic_runner import _export_container_results
+
+    commands = []
+    def fake_run(command, **_kwargs):
+        commands.append(command)
+        name = command[-1].rsplit("/", 1)[-1]
+        if name == "coverage.json":
+            return subprocess.CompletedProcess(command, 0, b"{}", b"")
+        if name == "runner.log":
+            return subprocess.CompletedProcess(command, 0, b"ok", b"")
+        return subprocess.CompletedProcess(command, 1, b"", b"")
+
+    destination = tmp_path / "results"
+    _export_container_results("container-id", destination, fake_run)
+    assert (destination / "coverage.json").read_bytes() == b"{}"
+    assert (destination / "runner.log").read_bytes() == b"ok"
+    assert sorted(command[-1].rsplit("/", 1)[-1] for command in commands) == [".coverage", "coverage.json", "pytest.xml", "runner.log"]
+    assert all("docker" == command[0] and command[1:3] == ["exec", "container-id"] for command in commands)
+
+
+def test_generic_mutation_testing_uses_isolated_source_copies_and_reports_survivors(tmp_path, monkeypatch):
+    from pathlib import Path
+    from experiments.generic_mutation import run_mutation_testing
+
+    project = tmp_path / "source"
+    (project / "src").mkdir(parents=True)
+    original = project / "src" / "calculator.py"
+    original.write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    (project / "tests").mkdir()
+    (project / "tests" / "conftest.py").write_text("import pytest\n", encoding="utf-8")
+    executions = []
+
+    def fake_docker(mutant_project, run_dir, tests_source, **kwargs):
+        executions.append((Path(mutant_project), (Path(mutant_project) / "tests" / "conftest.py").is_file()))
+        mutated = (Path(mutant_project) / "src" / "calculator.py").read_text(encoding="utf-8")
+        killed = "a - b" in mutated or "a + 1" in mutated
+        return {"exit_code": 1 if killed else 0, "timed_out": False, "collected": 1,
+                "execution_status": "completed_with_failures" if killed else "passed",
+                "generated_failed_tests": ["test_add"] if killed else [], "failure_details": "assertion" if killed else ""}
+
+    monkeypatch.setattr("sandbox.generic_runner.run_in_docker", fake_docker)
+    # generic_mutation imports the function directly, so patch its local binding.
+    monkeypatch.setattr("experiments.generic_mutation.run_in_docker", fake_docker)
+    result = run_mutation_testing(project, "def test_add(): assert True", tmp_path / "run", image="test", max_mutants=5)
+    assert result["status"] == "completed"
+    assert result["mutants_generated"] >= 1
+    assert result["mutation_score"] is not None
+    assert original.read_text(encoding="utf-8") == "def add(a, b):\n    return a + b\n"
+    assert all(path != project for path, _ in executions)
+    assert all(has_fixture_file for _, has_fixture_file in executions)
+    assert (tmp_path / "run" / "mutation_report.md").is_file()
+
+
+def test_generic_mutation_marks_fixture_or_collection_failures_invalid(tmp_path, monkeypatch):
+    from experiments.generic_mutation import run_mutation_testing
+
+    project = tmp_path / "source"
+    project.mkdir()
+    (project / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    (project / "tests").mkdir()
+    (project / "tests" / "conftest.py").write_text("import pytest\n", encoding="utf-8")
+    def fake_docker(*_args, **_kwargs):
+        return {"exit_code": 1, "timed_out": False, "collected": 0,
+                "execution_status": "collection_error", "collection_errors": 1,
+                "generated_failed_tests": ["fixture 'calculator' not found"]}
+    monkeypatch.setattr("experiments.generic_mutation.run_in_docker", fake_docker)
+    result = run_mutation_testing(project, "def test_add(): assert True", tmp_path / "run", image="test", max_mutants=1)
+    assert result["mutants"][0]["status"] == "invalid"
+    assert result["mutants_executed"] == 0
+    assert result["mutation_score"] is None
+
+
+def test_junit_parser_reports_all_integrated_and_generated_failures(tmp_path):
+    report = tmp_path / "pytest.xml"
+    report.write_text(
+        '<testsuite><testcase classname="tests.test_auth" name="test_login">'
+        '<failure message="TypeError">broken API</failure></testcase>'
+        '<testcase classname="smarttest_generated.test_generated" name="test_new">'
+        '<error message="OSError">read-only runtime directory</error></testcase></testsuite>',
+        encoding="utf-8",
+    )
+    failures = _pytest_test_failures(report)
+    assert [failure["name"] for failure in failures] == ["test_login", "test_new"]
+    assert [failure["outcome"] for failure in failures] == ["failure", "error"]
+    assert "read-only" in failures[1]["detail"]
+    report.write_text(
+        '<testsuite><testcase classname="tests.test_auth" name="test_ok" />'
+        '<testcase classname="tests.smarttest_generated.test_generated" name="test_new">'
+        '<failure message="AssertionError">bad</failure></testcase>'
+        '<testcase classname="tests.smarttest_generated.test_generated" name="test_fixture_error">'
+        '<error message="OSError">read only</error></testcase></testsuite>',
+        encoding="utf-8",
+    )
+    from sandbox.generic_runner import _pytest_metrics
+    metrics = _pytest_metrics(report)
+    assert metrics["passed"] == 1
+    assert metrics["generated_passed"] == 0
+    assert metrics["generated_failed"] == 2
+    assert metrics["generated_failed_tests"] == ["test_fixture_error", "test_new"]
+
+
+def test_junit_metrics_use_candidate_file_identity_not_project_folder_name(tmp_path):
+    report = tmp_path / "pytest.xml"
+    report.write_text(
+        '<testsuite>'
+        '<testcase classname="smarttest_generated.test_generated" name="test_old_project_case" />'
+        '<testcase classname="tests.smarttest_generated.test_smarttest_ai_ab12" name="test_candidate" />'
+        '</testsuite>', encoding="utf-8",
+    )
+    from sandbox.generic_runner import _pytest_metrics
+    metrics = _pytest_metrics(report, generated_file_name="test_smarttest_ai_ab12.py")
+    assert metrics["passed"] == 2
+    assert metrics["generated_passed"] == 1
+    assert metrics["generated_passed_tests"] == ["test_candidate"]
+
+
+def test_docker_runner_timeout_is_reported_and_container_is_cleaned(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "app.py").write_text("def run(): return 1\n", encoding="utf-8")
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append((command, kwargs))
+        if command[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(command, 0, "image", "")
+        if command[:3] == ["docker", "rm", "-f"]:
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if command[:3] == ["docker", "run", "-d"]:
+            return subprocess.CompletedProcess(command, 0, "container-id", "")
+        if command[:2] == ["docker", "exec"]:
+            return subprocess.CompletedProcess(command, 1, "", "")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr("sandbox.generic_runner.subprocess.run", fake_run)
+    result = run_in_docker(project, tmp_path / "run", "", timeout_seconds=1)
+
+    assert result["exit_code"] == 124
+    assert result["timed_out"] is True
+    run_command = next(command for command, _ in calls if command[:3] == ["docker", "run", "-d"])
+    container_name = run_command[run_command.index("--name") + 1]
+    assert ["docker", "rm", "-f", container_name] in [command for command, _ in calls]
