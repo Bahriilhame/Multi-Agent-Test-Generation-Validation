@@ -1,0 +1,122 @@
+{
+  "task_id": 233,
+  "prompt": "Write a function to find the lateral surface area of a cylinder.",
+  "baseline": {
+    "status": "passed",
+    "exit_code": 0,
+    "duration_seconds": 2.114,
+    "tests": {
+      "passed": 1,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    "coverage": {
+      "covered_lines": 3,
+      "num_statements": 3,
+      "percent_covered": 100.0,
+      "percent_covered_display": "100",
+      "missing_lines": 0,
+      "excluded_lines": 0,
+      "percent_statements_covered": 100.0,
+      "percent_statements_covered_display": "100",
+      "num_branches": 0,
+      "num_partial_branches": 0,
+      "covered_branches": 0,
+      "missing_branches": 0,
+      "percent_branches_covered": 100.0,
+      "percent_branches_covered_display": "100"
+    },
+    "output_tail": "============================= test session starts ==============================\nplatform linux -- Python 3.12.16, pytest-9.2.0, pluggy-1.7.0 -- /usr/local/bin/python\nrootdir: /app\nplugins: cov-7.1.0\ncollecting ... collected 1 item\n\ntests/test_reference.py::test_mbpp_reference PASSED                      [100%]\n\n================================ tests coverage ================================\n_______________ coverage: platform linux, python 3.12.16-final-0 _______________\n\nName          Stmts   Miss Branch BrPart  Cover   Missing\n---------------------------------------------------------\nsolution.py       3      0      0      0   100%\n---------------------------------------------------------\nTOTAL             3      0      0      0   100%\nCoverage JSON written to file /tmp/test-results/coverage.json\n============================== 1 passed in 0.40s ===============================\n\n"
+  },
+  "multiagent": {
+    "status": "failed",
+    "execution": {
+      "status": "failed",
+      "exit_code": 1,
+      "duration_seconds": 2.838,
+      "tests": {
+        "passed": 1,
+        "failed": 6,
+        "errors": 0,
+        "skipped": 0
+      },
+      "coverage": {
+        "covered_lines": 3,
+        "num_statements": 3,
+        "percent_covered": 100.0,
+        "percent_covered_display": "100",
+        "missing_lines": 0,
+        "excluded_lines": 0,
+        "percent_statements_covered": 100.0,
+        "percent_statements_covered_display": "100",
+        "num_branches": 0,
+        "num_partial_branches": 0,
+        "covered_branches": 0,
+        "missing_branches": 0,
+        "percent_branches_covered": 100.0,
+        "percent_branches_covered_display": "100"
+      },
+      "output_tail": "=======\nplatform linux -- Python 3.12.16, pytest-9.2.0, pluggy-1.7.0 -- /usr/local/bin/python\nrootdir: /app\nplugins: cov-7.1.0\ncollecting ... collected 7 items\n\ntests/test_generated.py::test_mbpp_zero_radius FAILED                    [ 14%]\ntests/test_generated.py::test_mbpp_zero_height FAILED                    [ 28%]\ntests/test_generated.py::test_mbpp_negative_radius FAILED                [ 42%]\ntests/test_generated.py::test_mbpp_negative_height FAILED                [ 57%]\ntests/test_generated.py::test_mbpp_large_dimensions FAILED               [ 71%]\ntests/test_generated.py::test_mbpp_small_dimensions FAILED               [ 85%]\ntests/test_reference.py::test_mbpp_reference PASSED                      [100%]\n\n=================================== FAILURES ===================================\n____________________________ test_mbpp_zero_radius _____________________________\n\n    def test_mbpp_zero_radius():\n>       assert math.isclose(lateralsuface_cylinder(0, 5), 0, rel_tol=0.001)\n               ^^^^\nE       NameError: name 'math' is not defined. Did you forget to import 'math'\n\ntests/test_generated.py:3: NameError\n____________________________ test_mbpp_zero_height _____________________________\n\n    def test_mbpp_zero_height():\n>       assert math.isclose(lateralsuface_cylinder(4, 0), 0, rel_tol=0.001)\n               ^^^^\nE       NameError: name 'math' is not defined. Did you forget to import 'math'\n\ntests/test_generated.py:6: NameError\n__________________________ test_mbpp_negative_radius ___________________________\n\n    def test_mbpp_negative_radius():\n        with pytest.raises(ValueError):\n>           lateralsuface_cylinder(-4, 5)\n            ^^^^^^^^^^^^^^^^^^^^^^\nE           NameError: name 'lateralsuface_cylinder' is not defined\n\ntests/test_generated.py:10: NameError\n__________________________ test_mbpp_negative_height ___________________________\n\n    def test_mbpp_negative_height():\n        with pytest.raises(ValueError):\n>           lateralsuface_cylinder(4, -5)\n            ^^^^^^^^^^^^^^^^^^^^^^\nE           NameError: name 'lateralsuface_cylinder' is not defined\n\ntests/test_generated.py:14: NameError\n__________________________ test_mbpp_large_dimensions __________________________\n\n    def test_mbpp_large_dimensions():\n>       assert math.isclose(lateralsuface_cylinder(1000, 1000), 6283185.307179586, rel_tol=0.001)\n               ^^^^\nE       NameError: name 'math' is not defined. Did you forget to import 'math'\n\ntests/test_generated.py:17: NameError\n__________________________ test_mbpp_small_dimensions __________________________\n\n    def test_mbpp_small_dimensions():\n>       assert math.isclose(lateralsuface_cylinder(0.1, 0.1), 0.6283185307179586, rel_tol=0.001)\n               ^^^^\nE       NameError: name 'math' is not defined. Did you forget to import 'math'\n\ntests/test_generated.py:20: NameError\n================================ tests coverage ================================\n_______________ coverage: platform linux, python 3.12.16-final-0 _______________\n\nName          Stmts   Miss Branch BrPart  Cover   Missing\n---------------------------------------------------------\nsolution.py       3      0      0      0   100%\n---------------------------------------------------------\nTOTAL             3      0      0      0   100%\nCoverage JSON written to file /tmp/test-results/coverage.json\n=========================== short test summary info ============================\nFAILED tests/test_generated.py::test_mbpp_zero_radius - NameError: name 'math...\nFAILED tests/test_generated.py::test_mbpp_zero_height - NameError: name 'math...\nFAILED tests/test_generated.py::test_mbpp_negative_radius - NameError: name '...\nFAILED tests/test_generated.py::test_mbpp_negative_height - NameError: name '...\nFAILED tests/test_generated.py::test_mbpp_large_dimensions - NameError: name ...\nFAILED tests/test_generated.py::test_mbpp_small_dimensions - NameError: name ...\n========================= 6 failed, 1 passed in 0.74s ==========================\n\n"
+    },
+    "generated_test_count": 6,
+    "critic": {
+      "status": "reviewed",
+      "version": "semantic-review-v1",
+      "method": "revue sémantique Ollama (70%) + taux de réussite pytest des tests générés (30%)",
+      "score": 14.0,
+      "semantic_score": 20.0,
+      "execution_pass_rate_percent": 0.0,
+      "generated_tests_passed": 0,
+      "generated_tests_failed": 6,
+      "generated_test_count": 6,
+      "dimensions": {
+        "contract_relevance": 20,
+        "expected_values": 0,
+        "domain_safety": 0,
+        "diversity": 0
+      },
+      "issues": [
+        {
+          "test_name": "test_mbpp_large_dimensions",
+          "severity": "critical",
+          "reason": "The test does not import the 'math' module, which is required for the 'math.isclose' function.",
+          "suggestion": "Import the 'math' module at the beginning of the test file."
+        },
+        {
+          "test_name": "test_mbpp_small_dimensions",
+          "severity": "critical",
+          "reason": "The test does not import the 'math' module, which is required for the 'math.isclose' function.",
+          "suggestion": "Import the 'math' module at the beginning of the test file."
+        },
+        {
+          "test_name": "test_mbpp_zero_radius",
+          "severity": "major",
+          "reason": "The test does not check if the function returns the correct lateral surface area when the radius is zero.",
+          "suggestion": "Add a test case for zero radius."
+        },
+        {
+          "test_name": "test_mbpp_zero_height",
+          "severity": "major",
+          "reason": "The test does not check if the function returns the correct lateral surface area when the height is zero.",
+          "suggestion": "Add a test case for zero height."
+        },
+        {
+          "test_name": "test_mbpp_negative_radius",
+          "severity": "major",
+          "reason": "The test does not check if the function raises a ValueError when the radius is negative.",
+          "suggestion": "Add a test case for negative radius."
+        },
+        {
+          "test_name": "test_mbpp_negative_height",
+          "severity": "major",
+          "reason": "The test does not check if the function raises a ValueError when the height is negative.",
+          "suggestion": "Add a test case for negative height."
+        }
+      ],
+      "summary": "The generated tests are not semantically relevant to the problem statement and do not cover all necessary cases. They also lack the necessary imports and do not check for expected values or domain safety.",
+      "heuristic_score": 50.0
+    }
+  },
+  "coverage_delta_percentage_points": 0.0
+}

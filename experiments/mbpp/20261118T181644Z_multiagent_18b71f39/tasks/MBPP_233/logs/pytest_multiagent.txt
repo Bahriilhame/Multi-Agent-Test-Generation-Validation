@@ -1,0 +1,83 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.16, pytest-9.2.0, pluggy-1.7.0 -- /usr/local/bin/python
+rootdir: /app
+plugins: cov-7.1.0
+collecting ... collected 7 items
+
+tests/test_generated.py::test_mbpp_zero_radius FAILED                    [ 14%]
+tests/test_generated.py::test_mbpp_zero_height FAILED                    [ 28%]
+tests/test_generated.py::test_mbpp_negative_radius FAILED                [ 42%]
+tests/test_generated.py::test_mbpp_negative_height FAILED                [ 57%]
+tests/test_generated.py::test_mbpp_large_dimensions FAILED               [ 71%]
+tests/test_generated.py::test_mbpp_small_dimensions FAILED               [ 85%]
+tests/test_reference.py::test_mbpp_reference PASSED                      [100%]
+
+=================================== FAILURES ===================================
+____________________________ test_mbpp_zero_radius _____________________________
+
+    def test_mbpp_zero_radius():
+>       assert math.isclose(lateralsuface_cylinder(0, 5), 0, rel_tol=0.001)
+               ^^^^
+E       NameError: name 'math' is not defined. Did you forget to import 'math'
+
+tests/test_generated.py:3: NameError
+____________________________ test_mbpp_zero_height _____________________________
+
+    def test_mbpp_zero_height():
+>       assert math.isclose(lateralsuface_cylinder(4, 0), 0, rel_tol=0.001)
+               ^^^^
+E       NameError: name 'math' is not defined. Did you forget to import 'math'
+
+tests/test_generated.py:6: NameError
+__________________________ test_mbpp_negative_radius ___________________________
+
+    def test_mbpp_negative_radius():
+        with pytest.raises(ValueError):
+>           lateralsuface_cylinder(-4, 5)
+            ^^^^^^^^^^^^^^^^^^^^^^
+E           NameError: name 'lateralsuface_cylinder' is not defined
+
+tests/test_generated.py:10: NameError
+__________________________ test_mbpp_negative_height ___________________________
+
+    def test_mbpp_negative_height():
+        with pytest.raises(ValueError):
+>           lateralsuface_cylinder(4, -5)
+            ^^^^^^^^^^^^^^^^^^^^^^
+E           NameError: name 'lateralsuface_cylinder' is not defined
+
+tests/test_generated.py:14: NameError
+__________________________ test_mbpp_large_dimensions __________________________
+
+    def test_mbpp_large_dimensions():
+>       assert math.isclose(lateralsuface_cylinder(1000, 1000), 6283185.307179586, rel_tol=0.001)
+               ^^^^
+E       NameError: name 'math' is not defined. Did you forget to import 'math'
+
+tests/test_generated.py:17: NameError
+__________________________ test_mbpp_small_dimensions __________________________
+
+    def test_mbpp_small_dimensions():
+>       assert math.isclose(lateralsuface_cylinder(0.1, 0.1), 0.6283185307179586, rel_tol=0.001)
+               ^^^^
+E       NameError: name 'math' is not defined. Did you forget to import 'math'
+
+tests/test_generated.py:20: NameError
+================================ tests coverage ================================
+_______________ coverage: platform linux, python 3.12.16-final-0 _______________
+
+Name          Stmts   Miss Branch BrPart  Cover   Missing
+---------------------------------------------------------
+solution.py       3      0      0      0   100%
+---------------------------------------------------------
+TOTAL             3      0      0      0   100%
+Coverage JSON written to file /tmp/test-results/coverage.json
+=========================== short test summary info ============================
+FAILED tests/test_generated.py::test_mbpp_zero_radius - NameError: name 'math...
+FAILED tests/test_generated.py::test_mbpp_zero_height - NameError: name 'math...
+FAILED tests/test_generated.py::test_mbpp_negative_radius - NameError: name '...
+FAILED tests/test_generated.py::test_mbpp_negative_height - NameError: name '...
+FAILED tests/test_generated.py::test_mbpp_large_dimensions - NameError: name ...
+FAILED tests/test_generated.py::test_mbpp_small_dimensions - NameError: name ...
+========================= 6 failed, 1 passed in 0.74s ==========================
+
