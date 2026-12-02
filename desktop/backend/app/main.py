@@ -1,0 +1,173 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from starlette.responses import JSONResponse
+from pydantic import BaseModel, Field
+
+from .core import SmartTestService, safe_path
+
+REPO_ROOT = Path(os.getenv("SMARTTEST_REPO_ROOT", Path(__file__).resolve().parents[3])).resolve()
+DATA_DIR = Path(os.getenv("SMARTTEST_DESKTOP_DATA", Path.home() / ".smarttest-ai" / "desktop"))
+service = SmartTestService(REPO_ROOT, DATA_DIR)
+app = FastAPI(title="SmartTest-AI Desktop API", version="0.1.0")
+app.add_middleware(CORSMiddleware, allow_origins=["http://127.0.0.1:5173", "http://localhost:5173", "file://", "null"],
+                   allow_credentials=False, allow_methods=["GET", "POST"], allow_headers=["Content-Type", "Authorization"])
+
+
+@app.middleware("http")
+async def require_desktop_token(request, call_next):
+    token = os.getenv("SMARTTEST_DESKTOP_TOKEN")
+    if token and request.headers.get("authorization") != f"Bearer {token}":
+        return JSONResponse({"detail": "Desktop session token is missing or invalid"}, status_code=401)
+    return await call_next(request)
+
+
+class RunRequest(BaseModel):
+    project: str
+    model: str = "qwen2.5-coder:7b"
+    iterations: int = Field(default=2, ge=1, le=5)
+    repair_attempts: int = Field(default=2, ge=0, le=5)
+    timeout: int = Field(default=180, ge=1, le=1800)
+    llm_timeout: int = Field(default=600, ge=10, le=3600)
+    workflow_timeout: int = Field(default=7200, ge=60, le=86400)
+    mutation_testing: bool = False
+    max_mutants: int = Field(default=20, ge=1, le=100)
+
+
+class DecisionRequest(BaseModel):
+    decision: str
+    code: str | None = Field(default=None, max_length=100_000)
+    confirm_delete: bool = False
+
+
+class PreviewRequest(BaseModel):
+    test_ids: list[str] | None = None
+    timeout: int = Field(default=120, ge=1, le=1800)
+
+
+@app.get("/api/health")
+def health():
+    return {"status": "ok", "repo_root": str(REPO_ROOT), "data_dir": str(DATA_DIR)}
+
+
+@app.get("/api/projects")
+def projects():
+    result = []
+    for base in [Path.home() / "Desktop", Path.home() / "Documents", REPO_ROOT]:
+        if not base.is_dir(): continue
+        try:
+            for path in sorted(base.iterdir()):
+                if path.is_dir() and not path.is_symlink() and not path.name.startswith((".", "$")):
+                    result.append({"name": path.name, "path": str(path.resolve())})
+        except OSError:
+            continue
+    return result[:500]
+
+
+@app.get("/api/files")
+def list_files(project: str, path: str = ""):
+    root = service.authorize_project(project)
+    folder = safe_path(root, path, must_exist=True) if path else root
+    if not folder.is_dir(): raise HTTPException(400, "path must identify a directory")
+    items = []
+    for child in sorted(folder.iterdir(), key=lambda item: (not item.is_dir(), item.name.lower())):
+        if child.is_symlink(): continue
+        rel = child.relative_to(root).as_posix()
+        items.append({"name": child.name, "path": rel, "directory": child.is_dir(), "size": child.stat().st_size if child.is_file() else 0})
+    return items
+
+
+@app.get("/api/file")
+def read_file(project: str, path: str):
+    root = service.authorize_project(project)
+    file_path = safe_path(root, path, must_exist=True)
+    if not file_path.is_file() or file_path.stat().st_size > 2_000_000:
+        raise HTTPException(404 if not file_path.is_file() else 413, "file is missing or exceeds 2 MB")
+    return {"path": path, "content": file_path.read_text(encoding="utf-8", errors="replace")}
+
+
+@app.post("/api/runs", status_code=202)
+def create_run(payload: RunRequest):
+    return {"run_id": service.start_run(payload.model_dump())}
+
+
+@app.get("/api/runs")
+def history():
+    return service.history()
+
+
+@app.get("/api/runs/{run_id}")
+def get_run(run_id: str):
+    return service.get_run(run_id)
+
+
+@app.post("/api/runs/{run_id}/cancel")
+def cancel_run(run_id: str):
+    return service.cancel(run_id)
+
+
+@app.post("/api/runs/{run_id}/proposals/{test_id}/decision")
+def decide(run_id: str, test_id: str, payload: DecisionRequest):
+    return service.decide(run_id, test_id, payload.decision, payload.code, payload.confirm_delete)
+
+
+@app.post("/api/runs/{run_id}/apply")
+def apply(run_id: str):
+    return service.apply(run_id)
+
+
+@app.post("/api/runs/{run_id}/preview")
+def preview(run_id: str, payload: PreviewRequest):
+    return service.preview(run_id, payload.test_ids, payload.timeout)
+
+
+@app.get("/api/runs/{run_id}/snapshots")
+def snapshots(run_id: str):
+    with service.store.connect() as db:
+        return [dict(row) for row in db.execute("SELECT id,run_id,kind,created_at FROM snapshots WHERE run_id=? ORDER BY created_at DESC", (run_id,))]
+
+
+@app.post("/api/snapshots/{snapshot_id}/restore")
+def restore(snapshot_id: str):
+    return service.restore(snapshot_id)
+
+
+@app.websocket("/api/runs/{run_id}/stream")
+async def stream(websocket: WebSocket, run_id: str):
+    token = os.getenv("SMARTTEST_DESKTOP_TOKEN")
+    if token and websocket.query_params.get("token") != token:
+        await websocket.close(code=1008)
+        return
+    origin = websocket.headers.get("origin", "")
+    if origin and not (origin.startswith("http://127.0.0.1") or origin.startswith("http://localhost") or origin == "file://"):
+        await websocket.close(code=1008)
+        return
+    await websocket.accept()
+    last_event = 0
+    last_log = 0
+    try:
+        while True:
+            run = service.get_run(run_id)
+            events = run.get("events", [])
+            for event in events[last_event:]:
+                await websocket.send_json({"type": "event", "data": event})
+            last_event = len(events)
+            log = run.get("logs", "")
+            if len(log) > last_log:
+                await websocket.send_json({"type": "log", "data": log[last_log:]})
+                last_log = len(log)
+            await websocket.send_json({"type": "status", "data": {"status": run["status"], "error": run.get("error")}})
+            if run["status"] in {"completed", "failed", "cancelled"}:
+                await websocket.send_json({"type": "complete", "data": {"status": run["status"]}})
+                break
+            await asyncio.sleep(0.8)
+    except WebSocketDisconnect:
+        return
+

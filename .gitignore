@@ -31,3 +31,8 @@ experiments/runner-images/
 experiments/validation-final/
 experiments/humaneval/*/
 experiments/mbpp/*/
+desktop/node_modules/
+desktop/dist/
+desktop/release/
+desktop/.vite/
+desktop/public/vs/
