@@ -1,4 +1,4 @@
-const { app, BrowserWindow, shell } = require('electron');
+const { app, BrowserWindow, shell, dialog, ipcMain } = require('electron');
 const { spawn } = require('node:child_process');
 const path = require('node:path');
 const fs = require('node:fs');
@@ -7,6 +7,10 @@ const crypto = require('node:crypto');
 
 let backend;
 let windowRef;
+ipcMain.handle('smarttest:select-project', async () => {
+  const result = await dialog.showOpenDialog(windowRef, { title: 'Open Local Project', properties: ['openDirectory'] });
+  return result.canceled ? null : result.filePaths[0];
+});
 const desktopToken = crypto.randomBytes(32).toString('hex');
 process.env.SMARTTEST_DESKTOP_TOKEN = desktopToken;
 const devServer = !app.isPackaged;

@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from desktop.backend.app.core import SmartTestService, parse_tests, safe_path as checked_path
 from desktop.backend.app.main import app
+from sandbox.generic_runner import _pytest_test_cases
 
 
 def make_service(tmp_path: Path):
@@ -21,6 +22,7 @@ def make_service(tmp_path: Path):
         encoding="utf-8",
     )
     service = SmartTestService(repo, tmp_path / "data")
+    service.register_local_project(str(project))
     run_dir = repo / "experiments" / "projects" / "project" / "run-1"
     (run_dir / "generated_tests" / "test_generated_best.py").write_text(
         "import pytest\n\ndef test_existing():\n    assert 2 + 2 == 4\n\ndef test_changed():\n    assert 3 * 3 == 10\n\ndef test_added():\n    assert 5 - 2 == 3\n",
@@ -197,6 +199,91 @@ def test_preview_uses_real_docker_runner_adapter(tmp_path, monkeypatch):
     assert result["exit_code"] == 0
     assert "def test_added" in seen["tests"]
     assert seen["timeout_seconds"] == 30
+
+
+def test_preview_result_is_persisted_with_proposal_links(tmp_path, monkeypatch):
+    service, _, _ = make_service(tmp_path)
+    monkeypatch.setattr("sandbox.generic_runner.run_in_docker", lambda *args, **kwargs: {
+        "exit_code": 1, "passed": 1, "failed": 1, "skipped": 0, "duration_seconds": 0.42,
+        "coverage": {"totals": {"percent_covered": 62.5}}, "test_cases": [
+            {"name": "test_pass", "status": "passed", "duration_seconds": 0.1, "message": ""},
+            {"name": "test_added", "status": "failed", "duration_seconds": 0.2, "message": "AssertionError"},
+        ], "output": "pytest output", "failure_details": "AssertionError",
+    })
+    first = service.preview("run-1", ["test_added"], 30)
+    assert first["proposal_ids"] == ["test_added"]
+    # A newly constructed service reads the same SQLite records after restart.
+    restarted = SmartTestService(service.repo_root, service.data_dir)
+    saved = restarted.execution_results("run-1")
+    preview = next(item for item in saved if item["source"] == "preview")
+    assert preview["result"]["test_cases"][1]["message"] == "AssertionError"
+    assert preview["proposal_ids"] == ["test_added"]
+
+
+def test_junit_results_keep_case_outcomes_durations_and_tracebacks(tmp_path):
+    report = tmp_path / "pytest.xml"
+    report.write_text('''<testsuite><testcase name="test_ok" classname="tests.test_math" time="0.125"/><testcase name="test_bad" classname="tests.smarttest_generated.test_new" time="0.25"><failure message="assertion failed">Traceback details</failure></testcase><testcase name="test_skip" classname="tests.test_math" time="0"><skipped message="not supported"/></testcase></testsuite>''', encoding="utf-8")
+    cases = _pytest_test_cases(report, generated_file_name="test_new.py")
+    assert [(item["status"], item["duration_seconds"]) for item in cases] == [("passed", .125), ("failed", .25), ("skipped", 0)]
+    assert cases[1]["generated"] is True
+    assert "Traceback details" in cases[1]["message"]
+
+
+def test_execution_results_include_real_pipeline_execution_and_coverage(tmp_path):
+    service, _, run_dir = make_service(tmp_path)
+    report_path = run_dir / "report.json"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    report.update({"coverage_after": 83.3, "execution": {"passed": 2, "failed": 1, "skipped": 1, "duration_seconds": 2.1,
+                   "test_cases": [{"name": "test_added", "status": "failed", "duration_seconds": .2, "message": "bad"}],
+                   "generated_failed_tests": ["test_added"]}})
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    result = service.execution_results("run-1")[0]
+    assert result["source"] == "workflow"
+    assert result["result"]["coverage"] == 83.3
+    assert result["proposal_ids"] == ["test_added"]
+
+
+def test_workflow_execution_artifacts_are_listed_in_history(tmp_path):
+    service, _, run_dir = make_service(tmp_path)
+    for stage, passed in (("baseline", 2), ("iteration-1", 3)):
+        logs = run_dir / stage / "logs"
+        logs.mkdir(parents=True)
+        (logs / "execution-result.json").write_text(json.dumps({"exit_code": 0, "passed": passed, "failed": 0, "skipped": 0,
+            "duration_seconds": 1.2, "test_cases": [{"name": "test_added", "status": "passed", "duration_seconds": .2, "generated": True}]}), encoding="utf-8")
+    history = service.execution_results("run-1")
+    assert len(history) == 2
+    assert all(item["proposal_ids"] == ["test_added"] for item in history)
+    assert {item["result"]["passed"] for item in history} == {2, 3}
+
+
+def test_github_clone_accepts_public_https_url_and_reuses_matching_clone(tmp_path, monkeypatch):
+    service = SmartTestService(tmp_path / "repo", tmp_path / "data")
+    target = service.data_dir / "projects" / "public-org" / "python-project"
+    target.mkdir(parents=True)
+    (target / ".git").mkdir()
+    (target / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+    class Remote:
+        returncode = 0
+        stdout = "https://github.com/public-org/python-project.git\n"
+    monkeypatch.setattr("desktop.backend.app.core.subprocess.run", lambda *args, **kwargs: Remote())
+    result = service.clone_github("https://github.com/public-org/python-project.git")
+    assert Path(result["path"]) == target.resolve()
+
+
+@pytest.mark.parametrize("url", ["https://evil.example/a/b", "https://github.com/a", "https://github.com/a/b?token=x", "git@github.com:a/b.git"])
+def test_github_clone_rejects_non_public_or_invalid_urls(tmp_path, url):
+    service = SmartTestService(tmp_path / "repo", tmp_path / "data")
+    with pytest.raises(HTTPException) as error:
+        service.clone_github(url)
+    assert error.value.status_code == 422
+
+
+def test_local_project_incompatibility_has_actionable_error(tmp_path):
+    service = SmartTestService(tmp_path / "repo", tmp_path / "data")
+    incompatible = service.repo_root / "non-python"
+    incompatible.mkdir(parents=True)
+    with pytest.raises(HTTPException, match="Projet incompatible"):
+        service.authorize_project(str(incompatible))
 
 
 def test_api_health_and_sqlite_history(tmp_path, monkeypatch):

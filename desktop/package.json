@@ -47,7 +47,7 @@
     "extraResources": [{
       "from": "../",
       "to": "smarttest-repo",
-      "filter": ["**/*", "!experiments/**", "!data/**", "!.git/**", "!.venv/**", "!node_modules/**", "!desktop/node_modules/**", "!desktop/dist/**", "!desktop/release/**", "!desktop/src/**", "!desktop/electron/**", "!desktop/*.ts", "!desktop/*.html", "!desktop/package*.json", "!desktop/*.bat", "!desktop/README.md", "!__pycache__/**", "!*.sqlite3"]
+      "filter": ["**/*", "!experiments/**", "!data/**", "!.git/**", "!.venv/**", "!.env", "!.env.*", "!**/.env", "!**/.env.*", "!**/secrets.json", "!**/credentials*", "!**/id_rsa*", "!**/*.pem", "!node_modules/**", "!desktop/node_modules/**", "!desktop/dist/**", "!desktop/release/**", "!desktop/src/**", "!desktop/electron/**", "!desktop/*.ts", "!desktop/*.html", "!desktop/package*.json", "!desktop/*.bat", "!desktop/README.md", "!__pycache__/**", "!*.sqlite3"]
     }],
     "win": { "signAndEditExecutable": false, "target": [{ "target": "nsis", "arch": ["x64"] }] },
     "nsis": { "oneClick": false, "allowToChangeInstallationDirectory": true, "createDesktopShortcut": true }

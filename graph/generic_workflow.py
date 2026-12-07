@@ -1,6 +1,8 @@
 """Bounded LangGraph loop for arbitrary supported local projects."""
 
 import json
+import time
+from datetime import UTC, datetime
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -37,7 +39,9 @@ def _safe(node):
                     elapsed = (datetime.now(UTC) - datetime.fromisoformat(started)).total_seconds()
                     if elapsed >= float(budget):
                         raise TimeoutError(f"Global workflow timeout exceeded ({int(elapsed)}s / {int(budget)}s).")
+            node_started = time.perf_counter()
             result = node(state)
+            event["duration_seconds"] = round(time.perf_counter() - node_started, 3)
             trace = result.get("agent_trace")
             if trace:
                 trace["repair_attempt"] = int(state.get("repair_attempt", 0))
@@ -61,7 +65,8 @@ def _safe(node):
             return result
         except Exception as error:  # noqa: BLE001 - each node failure is recorded and routed to finalize.
             message = f"{type(error).__name__}: {error}"
-            event.update({"timestamp": datetime.now(UTC).isoformat(), "status": "failed", "error": message})
+            event.update({"timestamp": datetime.now(UTC).isoformat(), "status": "failed", "error": message,
+                          "duration_seconds": round(time.perf_counter() - node_started, 3) if "node_started" in locals() else 0.0})
             if run_dir:
                 with (Path(run_dir) / "events.jsonl").open("a", encoding="utf-8") as stream:
                     stream.write(json.dumps(event, ensure_ascii=False) + "\n")
@@ -75,8 +80,26 @@ def _after(state):
     return "finalize" if state.get("run_error") else "generator"
 
 
+def _after_generation(state):
+    if state.get("run_error"):
+        return "finalize"
+    if state.get("candidate_repeated"):
+        _record_stop_reason(state, "duplicate_candidate_no_improvement", "Generator returned a suite already executed; its prior pytest and critic results are reused, so Docker is not rerun.")
+        run_dir = state.get("run_dir")
+        if run_dir:
+            with (Path(run_dir) / "events.jsonl").open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps({"timestamp": datetime.now(UTC).isoformat(), "node": "candidate_guard", "status": "completed",
+                                         "iteration": int(state.get("iteration", 0)), "detail": "Duplicate candidate; reusing prior execution result"}, ensure_ascii=False) + "\n")
+        return "finalize"
+    return "critic" if state.get("generation_error") else "validation"
+
+
 def _retry_or_finish(state):
     if state.get("run_error") or state.get("accepted") or state.get("stagnated") or state.get("critic_uncertain"):
+        return "finalize"
+    execution = state.get("execution_result") or {}
+    if execution.get("execution_status") in {"environment_error", "timeout", "runner_error"}:
+        _record_stop_reason(state, execution.get("execution_status"), "Pytest did not produce reliable behavioral evidence because the Docker runner or environment failed.")
         return "finalize"
     max_calls = int(state.get("max_llm_calls", max(8, int(state.get("max_iterations", 2)) * 8)))
     has_generator_work = bool(
@@ -84,6 +107,14 @@ def _retry_or_finish(state):
         or state.get("critic_repair_targets")
         or (state.get("execution_result") or {}).get("generation_errors")
     )
+    if has_generator_work:
+        result = state.get("execution_result") or {}
+        unrepairable = set(result.get("unrepairable_generated_tests", []))
+        actionable = set(state.get("actionable_generator_targets", [])) | set(state.get("critic_repair_targets", []))
+        generated_failed = set(result.get("generated_failed_tests", []))
+        if generated_failed and generated_failed.issubset(unrepairable) and not result.get("generation_errors") and result.get("execution_status") != "collection_error":
+            has_generator_work = False
+            _record_stop_reason(state, "source_placeholders_blocked", "All failing generated tests call explicit project placeholders; no safe test-only repair target remains.")
     if (has_generator_work
             and int(state.get("repair_attempt", 0)) < int(state.get("max_repair_attempts", 2))
             and int(state.get("llm_calls", 0)) < max_calls):
@@ -93,8 +124,19 @@ def _retry_or_finish(state):
     if int(state.get("iteration", 0)) + 1 < max(1, int(state.get("max_iterations", 2))):
         return "retry"
     if has_generator_work and int(state.get("repair_attempt", 0)) >= int(state.get("max_repair_attempts", 2)):
+        _record_stop_reason(state, "repair_attempts_exhausted", f"Configured repair limit reached ({state.get('max_repair_attempts', 2)} attempts).")
         return "finalize"
+    _record_stop_reason(state, "configured_iteration_limit", f"No actionable repair remains within {state.get('max_iterations', 2)} configured iteration(s).")
     return "finalize"
+
+
+def _record_stop_reason(state, reason, detail):
+    run_dir = state.get("run_dir")
+    if not run_dir:
+        return
+    path = Path(run_dir) / "stop_reason.json"
+    payload = {"reason": reason, "detail": detail, "timestamp": datetime.now(UTC).isoformat(), "iteration": int(state.get("iteration", 0)), "repair_attempt": int(state.get("repair_attempt", 0))}
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def _increment(state):
@@ -139,7 +181,7 @@ def build_generic_workflow():
     graph.add_edge(START, "analyze")
     graph.add_conditional_edges("analyze", _after, {"finalize": "finalize", "generator": "analyst"})
     graph.add_conditional_edges("analyst", lambda s: "finalize" if s.get("run_error") else "generator", {"finalize": "finalize", "generator": "generator"})
-    graph.add_conditional_edges("generator", lambda s: "finalize" if s.get("run_error") else "critic" if s.get("generation_error") else "validation", {"finalize": "finalize", "critic": "critic", "validation": "validation"})
+    graph.add_conditional_edges("generator", _after_generation, {"finalize": "finalize", "critic": "critic", "validation": "validation"})
     graph.add_conditional_edges("validation", lambda s: "finalize" if s.get("run_error") else "critic", {"finalize": "finalize", "critic": "critic"})
     graph.add_conditional_edges("critic", _retry_or_finish, {"finalize": "finalize", "retry": "retry", "repair": "repair"})
     graph.add_edge("retry", "analyst")

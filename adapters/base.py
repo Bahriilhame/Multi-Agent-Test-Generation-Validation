@@ -1,12 +1,13 @@
 """Project discovery and adapter contracts for SmartTest-AI.
 
-Only Python has an executable adapter today. Other ecosystems are identified
-explicitly as planned so callers cannot mistake detection for support.
+This module inventories project conventions independently from runnable adapter
+support. The registry in ``adapters`` resolves the execution implementation.
 """
 
 from __future__ import annotations
 
 import json
+import os
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -15,6 +16,8 @@ from typing import Any
 IGNORED_DIRS = {
     ".git", ".hg", ".svn", ".venv", "venv", "node_modules", "dist",
     "build", "__pycache__", ".pytest_cache", ".mypy_cache", ".tox",
+    ".next", ".nuxt", ".turbo", ".cache", "coverage", "htmlcov",
+    "target", "vendor", "bin", "obj", ".gradle", ".idea", ".vscode",
 }
 
 
@@ -32,6 +35,8 @@ class ProjectInfo:
     supported: bool = False
     adapter: str | None = None
     unsupported_reason: str | None = None
+    primary_language: str | None = None
+    detected_test_tools: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -41,6 +46,14 @@ class ProjectAdapter(ABC):
     """Common adapter API. Implementations own tool-specific behavior."""
 
     language: str
+    adapter_id: str
+    test_runner: str
+    coverage_tool: str | None = None
+    environment: str
+    generic_workflow: bool = False
+
+    @abstractmethod
+    def supports(self, info: ProjectInfo) -> bool: ...
 
     @abstractmethod
     def detect_project(self, root: Path) -> ProjectInfo: ...
@@ -62,11 +75,18 @@ class ProjectAdapter(ABC):
 
 
 def _all_files(root: Path) -> list[Path]:
-    return [p for p in root.rglob("*") if p.is_file() and not IGNORED_DIRS.intersection(p.parts)]
+    # Prune generated/dependency trees before walking into them. Filtering after
+    # rglob still traverses potentially millions of irrelevant files.
+    files: list[Path] = []
+    for current, directories, filenames in os.walk(root):
+        directories[:] = sorted(name for name in directories if name not in IGNORED_DIRS)
+        base = Path(current)
+        files.extend(base / name for name in filenames)
+    return files
 
 
-def detect_project(root: str | Path) -> ProjectInfo:
-    """Inspect a local project and report detectable conventions/tools."""
+def inspect_project(root: str | Path) -> ProjectInfo:
+    """Inventory languages, source/test files and ecosystem metadata."""
     root = Path(root).expanduser().resolve()
     if not root.is_dir():
         raise NotADirectoryError(f"Project directory does not exist: {root}")
@@ -79,17 +99,23 @@ def detect_project(root: str | Path) -> ProjectInfo:
         ".swift": "Swift", ".c": "C", ".h": "C", ".cpp": "C++", ".cc": "C++", ".hpp": "C++",
     }
     counts: dict[str, int] = {}
+    source_counts: dict[str, int] = {}
     for p in files:
         if p.suffix in ext_language:
             lang = ext_language[p.suffix]
             counts[lang] = counts.get(lang, 0) + 1
-    languages = sorted(counts, key=lambda x: (-counts[x], x))
+            is_test = p.name.startswith("test_") or ".test." in p.name or ".spec." in p.name or "tests" in p.parts or "test" in p.parts
+            if not is_test:
+                source_counts[lang] = source_counts.get(lang, 0) + 1
+    language_counts = source_counts or counts
+    languages = sorted(language_counts, key=lambda x: (-language_counts[x], x))
     config_filenames = {"pyproject.toml", "pytest.ini", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "Pipfile.lock", "poetry.lock", "uv.lock", "pdm.lock", "pixi.lock", "environment.yml", "environment.yaml", "package.json", "pom.xml", "build.gradle", "build.gradle.kts", "jest.config.js", "vitest.config.ts", "tox.ini", "Makefile", "Dockerfile", "go.mod", "Cargo.toml", "Gemfile", "composer.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"}
     configs = [p for p in files if p.name in config_filenames]
     tests = [p for p in files if p.name.startswith(("test_",)) or ".test." in p.name or ".spec." in p.name or "tests" in p.parts or "test" in p.parts]
     sources = [p for p in files if p.suffix in ext_language and p not in tests]
     frameworks: set[str] = set()
     managers: set[str] = set()
+    test_tools: set[str] = set()
     config_names = {p.name for p in configs}
     if "requirements.txt" in config_names or "setup.py" in config_names: managers.add("pip")
     if config_names.intersection({"Pipfile", "Pipfile.lock"}): managers.add("Pipenv")
@@ -121,26 +147,42 @@ def detect_project(root: str | Path) -> ProjectInfo:
         if p.suffix == ".py" or p.name in {"requirements.txt", "pyproject.toml"}:
             try: txt = p.read_text(encoding="utf-8", errors="ignore").lower()
             except OSError: continue
-            for marker, label in [("fastapi", "FastAPI"), ("flask", "Flask"), ("django", "Django"), ("pytest", "pytest"), ("coverage", "Coverage.py")]:
+            for marker, label in [("fastapi", "FastAPI"), ("flask", "Flask"), ("django", "Django"), ("pytest", "pytest"), ("unittest", "unittest"), ("coverage", "Coverage.py")]:
                 if marker in txt: frameworks.add(label)
+            if "pytest" in txt: test_tools.add("pytest")
+            if "unittest" in txt: test_tools.add("unittest")
         if p.name == "package.json":
             try: data = json.loads(p.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError): data = {}
             deps = {**data.get("dependencies", {}), **data.get("devDependencies", {})}
             for marker, label in [("react", "React"), ("jest", "Jest"), ("vitest", "Vitest"), ("express", "Express")]:
                 if marker in deps: frameworks.add(label)
+            for marker in ("jest", "vitest", "mocha", "jasmine"):
+                if marker in deps: test_tools.add(marker)
         if p.name in {"pom.xml", "build.gradle", "build.gradle.kts"}:
             try: txt = p.read_text(encoding="utf-8", errors="ignore").lower()
             except OSError: continue
             if "spring-boot" in txt or "org.springframework.boot" in txt: frameworks.add("Spring Boot")
             if "junit" in txt or "org.junit" in txt: frameworks.add("JUnit")
-    python_source_count = sum(1 for p in sources if p.suffix == ".py")
-    py_supported = python_source_count > 0 and bool(languages) and languages[0] == "Python"
+            if "junit" in txt or "org.junit" in txt: test_tools.add("JUnit")
+    if "go.mod" in config_names: test_tools.add("go test")
+    if "Cargo.toml" in config_names: test_tools.add("cargo test")
+    if "Gemfile" in config_names:
+        gemfile = next((p for p in configs if p.name == "Gemfile"), None)
+        if gemfile and "rspec" in gemfile.read_text(encoding="utf-8", errors="ignore").lower(): test_tools.add("RSpec")
+    if "composer.json" in config_names:
+        try:
+            composer = json.loads(next(p for p in configs if p.name == "composer.json").read_text(encoding="utf-8"))
+            if "phpunit/phpunit" in {**composer.get("require", {}), **composer.get("require-dev", {})}: test_tools.add("PHPUnit")
+        except (OSError, json.JSONDecodeError):
+            pass
     return ProjectInfo(
         root=str(root), name=root.name, languages=languages,
         frameworks=sorted(frameworks), package_managers=sorted(managers),
         source_files=rel(sources), test_files=rel(tests), config_files=rel(configs),
         entry_points=rel([p for p in sources if p.name in {"main.py", "app.py", "__main__.py", "index.js", "index.ts", "main.go", "Main.java", "Application.java"}]),
-        supported=py_supported, adapter="python" if py_supported else None,
-        unsupported_reason=None if py_supported else "Aucun adaptateur d'exécution n'est implémenté pour le langage principal du projet (ou aucun fichier source applicatif n'a été trouvé).",
+        supported=False, adapter=None,
+        unsupported_reason="No executable adapter is registered for the detected primary language.",
+        primary_language=languages[0] if languages else None,
+        detected_test_tools=sorted(test_tools),
     )

@@ -197,7 +197,7 @@ def run_in_docker(
     junit_metrics = _pytest_metrics(junit_report, generated_file_name=generated_file_name)
     collected_match = re.search(r"collected\s+(\d+)\s+items?", output, re.IGNORECASE)
     collected_count = int(collected_match.group(1)) if collected_match else (junit_metrics or {}).get("collected", 0)
-    return {
+    result = {
         "exit_code": exit_code,
         "timed_out": timed_out,
         "collected": collected_count,
@@ -212,6 +212,7 @@ def run_in_docker(
         "generated_failed_tests": (junit_metrics or {}).get("generated_failed_tests", _generated_test_names(output, "FAILED|ERROR", generated_file_name)),
         "failure_details": _failure_details(output),
         "test_failures": _pytest_test_failures(junit_report, generated_file_name=generated_file_name),
+        "test_cases": _pytest_test_cases(junit_report, generated_file_name=generated_file_name),
         "generated_test_file_name": generated_file_name,
         "missing_dependencies": sorted(set(re.findall(r"No module named ['\"]([^'\"]+)['\"]", output))),
         "duration_seconds": duration,
@@ -223,6 +224,8 @@ def run_in_docker(
             "project_mount": "read-only except isolated tmpfs at /app/instance and /app/src/instance", "results_mount": "256 MiB noexec tmpfs exported with docker cp",
         },
     }
+    (run / "logs" / "execution-result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    return result
 
 
 def _export_container_results(container: str, destination: Path, run=subprocess.run) -> None:
@@ -291,13 +294,48 @@ def _pytest_test_failures(report_path: Path, *, generated_file_name: str | None 
             "classname": case.attrib.get("classname", ""),
             "file": case.attrib.get("file", ""),
             "outcome": result.tag,
+            "generated": bool(
+                (generated_file_name and (
+                    Path(case.attrib.get("file", "")).name == generated_file_name
+                    or case.attrib.get("classname", "").endswith(Path(generated_file_name).stem)
+                ))
+                or "smarttest_generated" in (case.attrib.get("classname", "") + "/" + case.attrib.get("file", ""))
+            ),
+            "detail": (result.attrib.get("message", "") + "\n" + (result.text or "")).strip()[-4000:],
+        })
+    return failures
+
+
+def _pytest_test_cases(report_path: Path, *, generated_file_name: str | None = None) -> list[dict[str, Any]]:
+    """Return real per-case outcomes and durations from pytest's JUnit report."""
+    if not report_path.is_file():
+        return []
+    try:
+        root = ET.parse(report_path).getroot()
+    except (ET.ParseError, OSError):
+        return []
+    cases = []
+    for case in root.iter("testcase"):
+        issue = next((child for child in case if child.tag in {"failure", "error", "skipped"}), None)
+        status = "skipped" if issue is not None and issue.tag == "skipped" else "failed" if issue is not None else "passed"
+        name = case.attrib.get("name", "unknown")
+        try:
+            duration = max(0.0, float(case.attrib.get("time", 0) or 0))
+        except (TypeError, ValueError):
+            duration = 0.0
+        cases.append({
+            "name": name,
+            "classname": case.attrib.get("classname", ""),
+            "file": case.attrib.get("file", ""),
+            "status": status,
+            "duration_seconds": round(duration, 4),
             "generated": bool(generated_file_name and (
                 Path(case.attrib.get("file", "")).name == generated_file_name
                 or case.attrib.get("classname", "").endswith(Path(generated_file_name).stem)
             )),
-            "detail": (result.attrib.get("message", "") + "\n" + (result.text or "")).strip()[-4000:],
+            "message": ((issue.attrib.get("message", "") + "\n" + (issue.text or "")).strip()[-6000:] if issue is not None and issue.tag != "skipped" else (issue.attrib.get("message", "") if issue is not None else "")),
         })
-    return failures
+    return cases
 
 
 def _pytest_metrics(report_path: Path, *, generated_file_name: str | None = None) -> dict[str, Any] | None:

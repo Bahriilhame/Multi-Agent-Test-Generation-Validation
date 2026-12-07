@@ -1,3 +1,4 @@
+import ast
 import json
 import subprocess
 import zipfile
@@ -17,6 +18,11 @@ from agents.generic_pipeline import (
     _project_configuration_context,
     _merge_retry_tests,
     _undefined_test_names,
+    _unimplemented_functions,
+    _calls_unimplemented,
+    _fallback_analysis_plan,
+    _record_llm_call,
+    _record_llm_completion,
     analyze_node,
     critic_node,
     execute_node,
@@ -242,12 +248,11 @@ def test_critic_still_reviews_and_routes_pytest_failures(monkeypatch):
         "coverage_before": 10,
         "coverage_after": 10,
     })
-    assert calls
-    assert "assertion failed" in calls[0]
+    assert not calls  # Objective pytest failures use deterministic diagnostics without a slow critic LLM call.
     assert result["accepted"] is False
     assert result["critic_result"]["heuristic_score"] <= 49
     assert result["critic_result"]["raw_heuristic_score"] > 49
-    assert "critic unavailable" in result["critic_result"]["method"]
+    assert "skipped because pytest" in result["critic_result"]["method"] or "objective diagnostics retained" in result["critic_result"]["method"]
     assert "assertion failed" in result["critic_feedback"]
 
 
@@ -298,11 +303,42 @@ def test_problem_ledger_routes_baseline_reproductions_away_from_generator():
     source_task = next(task for task in tasks if task["test"] == "test_source_reproducer")
     assertion_task = next(task for task in tasks if task["test"] == "test_bad_assertion")
     assert baseline_names == ["test_source_reproducer"]
-    assert source_task["category"] == "SOURCE_DEFECT"
-    assert source_task["owner"] == "critic"
-    assert source_task["status"] == "BLOCKED"
+    assert source_task["category"] == "BASELINE_SIGNATURE_MATCH"
+    assert source_task["owner"] == "generator"
+    assert source_task["status"] == "ASSIGNED"
+    assert "compare traceback source frames" in source_task["expected_action"]
     assert assertion_task["owner"] == "generator"
     assert assertion_task["status"] == "ASSIGNED"
+
+
+def test_ast_source_placeholder_detection_and_ledger_blocking(tmp_path):
+    (tmp_path / "calculator.py").write_text('def implemented(x):\n    return x + 1\n\ndef empty(x):\n    pass\n\ndef todo():\n    raise NotImplementedError()\n', encoding="utf-8")
+    placeholders = _unimplemented_functions(tmp_path, ["calculator.py"])
+    assert {item["name"] for item in placeholders} == {"empty", "todo"}
+    tree = ast.parse("def test_empty():\n    assert empty(2) == 2\n")
+    test_node = next(node for node in tree.body if isinstance(node, ast.FunctionDef))
+    assert _calls_unimplemented(test_node, placeholders) == ["empty"]
+    tasks, _ = build_problem_ledger(
+        execution={"generated_failed_tests": ["test_empty"], "unrepairable_generated_tests": ["test_empty"],
+                   "test_failures": [{"name": "test_empty", "generated": True, "detail": "AssertionError: assert None == 2"}]},
+    )
+    task = next(item for item in tasks if item["test"] == "test_empty")
+    assert task["category"] == "SOURCE_DEFECT" and task["status"] == "BLOCKED" and task["owner"] == "critic"
+
+
+def test_fallback_plan_skips_unimplemented_source_functions(tmp_path):
+    (tmp_path / "calculator.py").write_text("def add(a, b): return a + b\ndef divide(a, b): pass\n", encoding="utf-8")
+    plan = _fallback_analysis_plan({"project_path": str(tmp_path), "project_info": {"name": "calc", "source_files": ["calculator.py"]}})
+    targets = [item["target"] for item in plan["test_plan"]]
+    assert targets == ["calculator.py::add"]
+
+
+def test_llm_call_artifact_records_per_call_duration_and_outcome(tmp_path):
+    index = _record_llm_call(tmp_path, "critic", 1)
+    _record_llm_completion(tmp_path, index, 2.75, "completed")
+    call = json.loads((tmp_path / "llm_calls.json").read_text(encoding="utf-8"))["calls"][0]
+    assert call["agent"] == "critic" and call["iteration"] == 1
+    assert call["duration_seconds"] == 2.75 and call["outcome"] == "completed"
 
 
 def test_critic_sends_only_actionable_generated_failures_to_generator(tmp_path, monkeypatch):
@@ -336,11 +372,12 @@ def test_critic_sends_only_actionable_generated_failures_to_generator(tmp_path, 
         "baseline_results": {"test_failures": [{"name": "test_existing", "detail": "TypeError: library call failed"}]},
         "coverage_available": False, "llm_calls": 0, "max_llm_calls": 8,
     })
-    assert result["critic_repair_targets"] == ["test_bad_assertion"]
+    assert set(result["actionable_generator_targets"]) == {"test_source_reproducer", "test_bad_assertion"}
     assert result["generator_feedback"]
-    assert all("test_source_reproducer" not in message for message in result["generator_feedback"])
+    assert any("test_source_reproducer" in message for message in result["generator_feedback"])
     source_task = next(task for task in result["problem_ledger"] if task["test"] == "test_source_reproducer")
-    assert source_task["status"] == "BLOCKED"
+    assert source_task["status"] == "ASSIGNED"
+    assert source_task["category"] == "BASELINE_SIGNATURE_MATCH"
     assert (tmp_path / "problem_ledger.json").is_file()
 
 
@@ -451,6 +488,17 @@ def test_repeated_candidate_stops_after_no_objective_improvement(monkeypatch):
     assert second["stagnated"] is True
     assert generic_workflow._retry_or_finish({"stagnated": True, "iteration": 1, "max_iterations": 5}) == "finalize"
     assert generic_workflow._retry_or_finish({"llm_calls": 8, "max_llm_calls": 8, "iteration": 1, "max_iterations": 5}) == "finalize"
+
+
+def test_generator_duplicate_guard_reuses_prior_result_before_docker(tmp_path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    state = {"run_dir": str(run_dir), "iteration": 1, "candidate_repeated": True}
+    assert generic_workflow._after_generation(state) == "finalize"
+    reason = json.loads((run_dir / "stop_reason.json").read_text(encoding="utf-8"))
+    assert reason["reason"] == "duplicate_candidate_no_improvement"
+    event = json.loads((run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert event["node"] == "candidate_guard"
 
 
 def test_global_workflow_timeout_stops_next_agent_and_records_error(tmp_path):
@@ -627,8 +675,8 @@ def test_critic_receives_collection_error_and_generator_replaces_entire_broken_m
     monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", lambda prompt, **_kwargs: critic_prompts.append(prompt) or review)
     critique = critic_node({"run_dir": str(tmp_path), "iteration": 0, "generated_tests": broken, "execution_result": execution,
                             "coverage_available": False, "min_quality_score": 70, "llm_calls": 0, "max_llm_calls": 8})
-    assert "NameError: name 'models' is not defined" in critic_prompts[0]
-    assert critique["critic_result"]["semantic_score"] == 60
+    assert critic_prompts == []  # Collection errors are routed from pytest/JUnit evidence.
+    assert critique["critic_result"]["semantic_score"] is None
     assert critique["critic_result"]["assessment_status"] == "not_evaluated_no_valid_suite"
     assert critique["accepted"] is False
     prompts = []

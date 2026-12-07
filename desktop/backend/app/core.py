@@ -28,7 +28,9 @@ class Store:
         with self.connect() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, project TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, run_dir TEXT, error TEXT);
+                CREATE TABLE IF NOT EXISTS local_projects(path TEXT PRIMARY KEY, added_at TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS proposals(run_id TEXT NOT NULL, test_id TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(run_id,test_id));
+                CREATE TABLE IF NOT EXISTS execution_results(id TEXT PRIMARY KEY, run_id TEXT NOT NULL, created_at TEXT NOT NULL, proposal_ids TEXT NOT NULL, payload TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS snapshots(id TEXT PRIMARY KEY, run_id TEXT NOT NULL, kind TEXT NOT NULL, created_at TEXT NOT NULL, manifest TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, action TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL);
             """)
@@ -133,13 +135,67 @@ class SmartTestService:
         self.store = Store(self.data_dir / "desktop.sqlite3")
         self.processes: dict[str, subprocess.Popen] = {}
         self.lock = threading.RLock()
-        self.allowed_roots = [self.repo_root, Path.home()]
+        self.allowed_roots = [self.repo_root, Path.home(), self.data_dir]
+
+    @staticmethod
+    def validate_compatible_project(path: Path) -> Path:
+        if not path.is_dir():
+            raise HTTPException(422, "Le dossier choisi n'existe pas ou n'est pas un dossier.")
+        markers = ("pyproject.toml", "setup.py", "setup.cfg", "pytest.ini", "tox.ini", "requirements.txt", "Pipfile")
+        has_python = any(path.rglob("*.py"))
+        if not has_python and not any((path / marker).is_file() for marker in markers):
+            raise HTTPException(422, "Projet incompatible : aucun fichier Python ni manifeste Python reconnu.")
+        return path.resolve()
+
+    def register_local_project(self, value: str) -> dict[str, str]:
+        try:
+            path = Path(value).expanduser().resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(400, "Le dossier du projet est introuvable ou inaccessible.") from exc
+        path = self.validate_compatible_project(path)
+        with self.store.connect() as db:
+            db.execute("INSERT OR IGNORE INTO local_projects(path,added_at) VALUES(?,?)", (str(path), now()))
+        return {"name": path.name, "path": str(path)}
 
     def authorize_project(self, value: str) -> Path:
-        path = Path(value).expanduser().resolve(strict=True)
-        if not path.is_dir() or not any(path == root or root in path.parents for root in self.allowed_roots):
+        try:
+            path = Path(value).expanduser().resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(400, "Le dossier du projet est introuvable ou inaccessible.") from exc
+        with self.store.connect() as db:
+            registered = db.execute("SELECT 1 FROM local_projects WHERE path=?", (str(path),)).fetchone() is not None
+        if not path.is_dir() or not registered and not any(path == root or root in path.parents for root in self.allowed_roots):
             raise HTTPException(400, "Choose an existing project folder under your home directory or repository")
-        return path
+        return self.validate_compatible_project(path)
+
+    def clone_github(self, url: str) -> dict[str, str]:
+        match = re.fullmatch(r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?", url.strip(), re.IGNORECASE)
+        if not match or match.group(1) in {".", ".."} or match.group(2) in {".", ".."}:
+            raise HTTPException(422, "URL invalide. Utilisez https://github.com/proprietaire/depot pour un dépôt public.")
+        owner, repository = match.groups()
+        target = self.data_dir / "projects" / owner / repository.removesuffix(".git")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            if not (target / ".git").is_dir():
+                raise HTTPException(409, "Le dossier de destination existe déjà et n'est pas un dépôt Git.")
+            remote = subprocess.run(["git", "-C", str(target), "remote", "get-url", "origin"], capture_output=True, text=True, timeout=10)
+            if remote.returncode or remote.stdout.strip().rstrip("/").removesuffix(".git").lower() != f"https://github.com/{owner}/{repository.removesuffix('.git')}".lower():
+                raise HTTPException(409, "Un dépôt différent existe déjà à cet emplacement de clonage.")
+        else:
+            try:
+                clone = subprocess.run(["git", "clone", "--depth", "1", "--", f"https://github.com/{owner}/{repository.removesuffix('.git')}.git", str(target)],
+                                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
+            except FileNotFoundError as exc:
+                raise HTTPException(503, "Git n'est pas installé ou n'est pas accessible dans PATH.") from exc
+            except subprocess.TimeoutExpired as exc:
+                shutil.rmtree(target, ignore_errors=True)
+                raise HTTPException(504, "Le clonage GitHub a dépassé 10 minutes.") from exc
+            if clone.returncode:
+                shutil.rmtree(target, ignore_errors=True)
+                detail = (clone.stderr or clone.stdout).strip()[-1200:]
+                raise HTTPException(404 if "repository not found" in detail.lower() else 502, f"Échec du clonage GitHub : {detail or 'git clone a échoué.'}")
+        self.validate_compatible_project(target)
+        return {"name": repository.removesuffix(".git"), "path": str(target.resolve()), "url": f"https://github.com/{owner}/{repository.removesuffix('.git')}"}
 
     def start_run(self, payload: dict[str, Any]) -> str:
         project = self.authorize_project(payload["project"])
@@ -477,8 +533,50 @@ class SmartTestService:
         image = (report.get("configuration") or {}).get("docker_image") or "smarttest-runner:latest"
         result = run_in_docker(project, self.data_dir / "previews" / run_id / uuid.uuid4().hex, candidate,
                                timeout_seconds=max(1, min(1800, int(timeout))), image=image)
-        self.store.audit(run_id, "preview_finished", {"selected": [p["id"] for p in selected], "exit_code": result.get("exit_code"), "timed_out": result.get("timed_out")})
+        proposal_ids = [p["id"] for p in selected]
+        result_id = uuid.uuid4().hex
+        with self.store.connect() as db:
+            db.execute("INSERT INTO execution_results(id,run_id,created_at,proposal_ids,payload) VALUES(?,?,?,?,?)",
+                       (result_id, run_id, now(), json.dumps(proposal_ids), json.dumps(result, ensure_ascii=False)))
+        result["id"] = result_id
+        result["proposal_ids"] = proposal_ids
+        self.store.audit(run_id, "preview_finished", {"result_id": result_id, "selected": proposal_ids, "exit_code": result.get("exit_code"), "timed_out": result.get("timed_out")})
         return result
+
+    def execution_results(self, run_id: str) -> list[dict[str, Any]]:
+        run = self.get_run(run_id)
+        with self.store.connect() as db:
+            rows = db.execute("SELECT id,run_id,created_at,proposal_ids,payload FROM execution_results WHERE run_id=? ORDER BY created_at DESC", (run_id,)).fetchall()
+        results = [{**dict(row), "source": "preview", "proposal_ids": json.loads(row["proposal_ids"]), "result": json.loads(row["payload"])} for row in rows]
+        run_dir = Path(run["run_dir"]) if run.get("run_dir") else None
+        artifacts = sorted(run_dir.glob("**/logs/execution-result.json"), key=lambda path: path.stat().st_mtime, reverse=True) if run_dir and run_dir.is_dir() else []
+        for artifact in artifacts:
+            execution = self.read_json(artifact, {})
+            if not isinstance(execution, dict):
+                continue
+            tested_cases = [case for case in execution.get("test_cases", []) if case.get("generated")]
+            tested_names = {case.get("name", "").split("[", 1)[0] for case in tested_cases}
+            if not tested_cases:
+                tested_names = set(execution.get("generated_passed_tests", [])) | set(execution.get("generated_failed_tests", []))
+            proposal_ids = sorted({
+                item["id"] for item in run.get("proposals", [])
+                if item["name"] in tested_names or item["id"] in tested_names
+            })
+            if artifact.name == "execution-result.json" and artifact.parent.parent == run_dir:
+                execution = {**execution, "coverage": (run.get("report") or {}).get("coverage_after", execution.get("coverage"))}
+            results.append({"id": f"{run_id}-{digest(str(artifact.relative_to(run_dir)).encode())[:12]}", "run_id": run_id,
+                            "created_at": datetime.fromtimestamp(artifact.stat().st_mtime, UTC).isoformat(), "source": "workflow",
+                            "proposal_ids": proposal_ids, "result": execution, "artifact": artifact.relative_to(run_dir).as_posix()})
+        if not artifacts:
+            execution = (run.get("report") or {}).get("execution")
+            if isinstance(execution, dict):
+                tested_names = set(execution.get("generated_passed_tests", [])) | set(execution.get("generated_failed_tests", []))
+                proposal_ids = [item["id"] for item in run.get("proposals", []) if item["name"] in tested_names or item["id"] in tested_names]
+                results.append({"id": f"{run_id}-workflow", "run_id": run_id, "created_at": run["created_at"], "source": "workflow",
+                                "proposal_ids": proposal_ids, "result": {**execution, "coverage": (run.get("report") or {}).get("coverage_after")}})
+        # Every artifact is one real pytest invocation; expose it once, newest first.
+        unique = {item["id"]: item for item in results if item.get("run_id") == run_id}
+        return sorted(unique.values(), key=lambda item: item["created_at"], reverse=True)
 
 
 def _merge_imports(source: str, proposed_imports: list[str]) -> str:

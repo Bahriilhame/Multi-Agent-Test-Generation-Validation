@@ -20,6 +20,9 @@ describe('SmartTest-AI Desktop shell', () => {
       if (url.endsWith('/runs') && init?.method !== 'POST') return Response.json([]);
       if (url.endsWith('/runs') && init?.method === 'POST') return Response.json({ run_id: 'run-abc' });
       if (url.endsWith('/runs/run-abc')) return Response.json(run);
+      if (url.endsWith('/runs/run-abc/execution-results')) return Response.json([{ id: 'result-1', run_id: 'run-abc', source: 'preview', created_at: '2026-12-02T10:00:00Z', proposal_ids: ['test_new'], result: { exit_code: 1, passed: 1, failed: 1, skipped: 0, duration_seconds: 1.23, coverage: { totals: { percent_covered: 67.5 } }, test_cases: [{ name: 'test_new', status: 'failed', duration_seconds: 0.2, message: 'AssertionError: expected true' }], output: 'pytest traceback' } }]);
+      if (url.endsWith('/projects/local') && init?.method === 'POST') return Response.json({ name: 'local-project', path: 'D:\\projects\\local-project' });
+      if (url.endsWith('/projects/clone') && init?.method === 'POST') return Response.json({ name: 'cloned-project', path: 'C:\\Users\\m\\.smarttest-ai\\desktop\\projects\\owner\\repo' });
       if (url.includes('/decision')) return Response.json({ ...proposal, decision: 'accepted' });
       return Response.json({ status: 'ok' });
     }));
@@ -56,5 +59,68 @@ describe('SmartTest-AI Desktop shell', () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ detail: 'offline' }), { status: 503 })));
     render(<App/>);
     expect(await screen.findByText(/Backend indisponible/i)).toBeInTheDocument();
+  });
+
+  it('opens a selected local project from the native folder picker', async () => {
+    Object.defineProperty(window, 'smarttestDesktop', { configurable: true, value: { isDesktop: true, token: '', selectProject: async () => 'D:\\projects\\local-project' } });
+    render(<App/>);
+    fireEvent.click(await screen.findByRole('button', { name: 'Open Local Project' }));
+    expect(await screen.findByText(/Projet local chargé/)).toBeInTheDocument();
+    expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/projects/local'), expect.objectContaining({ method: 'POST', body: JSON.stringify({ path: 'D:\\projects\\local-project' }) }));
+  });
+
+  it('clones a public GitHub URL through the backend and loads its worktree', async () => {
+    render(<App/>);
+    fireEvent.change(await screen.findByLabelText('URL GitHub public'), { target: { value: 'https://github.com/owner/repo' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Clone from GitHub' }));
+    expect(await screen.findByText('Dépôt cloned-project cloné et chargé.')).toBeInTheDocument();
+    expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/projects/clone'), expect.objectContaining({ method: 'POST', body: JSON.stringify({ url: 'https://github.com/owner/repo' }) }));
+  });
+
+  it('shows persisted pytest failures, durations, coverage and proposal actions', async () => {
+    render(<App/>);
+    fireEvent.click(await screen.findByRole('button', { name: /Lancer le workflow/i }));
+    expect(await screen.findByTestId('diff-editor')).toBeInTheDocument();
+    fireEvent.click(await screen.findByTitle('Test Execution Results'));
+    expect(await screen.findByRole('heading', { name: /Test Execution Results/ })).toBeInTheDocument();
+    expect(screen.getAllByText('test_new').length).toBeGreaterThan(0);
+    expect(screen.getByText('AssertionError: expected true')).toBeInTheDocument();
+    expect(screen.getByText('67.5%')).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: 'Accept' }).length).toBeGreaterThan(0);
+    expect(screen.getAllByRole('button', { name: 'Accept' }).every(button => (button as HTMLButtonElement).disabled)).toBe(true);
+    expect(screen.getAllByRole('button', { name: 'Reject' }).length).toBeGreaterThan(0);
+  });
+
+  it('shows partial Docker and critic stages as finished with their real outcome', async () => {
+    (run as any).events = [
+      { node: 'validation', status: 'partial', iteration: 0, output_summary: { execution_status: 'completed_with_failures' } },
+      { node: 'critic', status: 'partial', iteration: 0, output_summary: { accepted: false } },
+    ];
+    render(<App/>);
+    fireEvent.click(await screen.findByRole('button', { name: /Lancer le workflow/i }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Workflow' }));
+    expect((await screen.findAllByText('Terminé · completed_with_failures')).length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText('Terminé avec réserves').length).toBeGreaterThanOrEqual(2);
+    (run as any).events = [];
+  });
+
+  it('deduplicates repeated pytest cases whose IDs differ', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/health')) return Response.json({ status: 'ok', repo_root: 'C:\\repo' });
+      if (url.endsWith('/runs') && init?.method !== 'POST') return Response.json([]);
+      if (url.endsWith('/runs') && init?.method === 'POST') return Response.json({ run_id: 'run-abc' });
+      if (url.endsWith('/runs/run-abc')) return Response.json({ ...run, status: 'completed' });
+      if (url.endsWith('/runs/run-abc/execution-results')) return Response.json([{ id: 'different-result-id', run_id: 'run-abc', source: 'preview', created_at: '2026-12-02T10:00:00Z', proposal_ids: [], result: { exit_code: 0, passed: 2, failed: 0, test_cases: [
+        { id: 'junit-1', classname: 'tests.test_math', name: 'test_same', status: 'passed', message: '', duration_seconds: .1 },
+        { id: 'junit-2', classname: 'tests.test_math', name: 'test_same', status: 'passed', message: '', duration_seconds: .2 },
+      ] } }]);
+      return Response.json({ status: 'ok' });
+    }));
+    render(<App/>);
+    fireEvent.click(await screen.findByRole('button', { name: /Lancer le workflow/i }));
+    fireEvent.click(await screen.findByTitle('Test Execution Results'));
+    expect(await screen.findByText('Détail de chaque test (1)')).toBeInTheDocument();
+    expect(screen.getAllByText('test_same')).toHaveLength(1);
   });
 });

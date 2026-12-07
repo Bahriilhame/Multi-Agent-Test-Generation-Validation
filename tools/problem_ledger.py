@@ -62,6 +62,7 @@ def build_problem_ledger(
         if (signature := failure_signature(finding.get("detail", "")))
     }
     generated_names = set(execution.get("generated_failed_tests", []))
+    unrepairable_generated = set(execution.get("unrepairable_generated_tests", []))
     baseline_reproductions: set[str] = set()
     observed: list[dict[str, Any]] = []
 
@@ -95,13 +96,16 @@ def build_problem_ledger(
             bool(finding.get("generated")) if "generated" in finding
             else test_name in generated_names or "smarttest_generated" in suite
         )
+        source_placeholder = generated and test_name in unrepairable_generated
         repeats_baseline = generated and bool(signature) and signature in baseline_signatures
         if repeats_baseline:
             baseline_reproductions.add(test_name)
-        category = classify_problem(detail, source_defect=repeats_baseline)
-        owner = "critic" if repeats_baseline or not generated else "generator"
+        category = "SOURCE_DEFECT" if source_placeholder else "BASELINE_SIGNATURE_MATCH" if repeats_baseline else classify_problem(detail)
+        owner = "critic" if source_placeholder or not generated else "generator"
         action = (
-            "Record the source/baseline defect; preserve the regression test and continue independent scenarios."
+            "Record the explicit source placeholder; preserve the real failing test and do not rewrite its oracle or production code."
+            if source_placeholder else
+            "The exception signature also appears in the baseline; compare traceback source frames and the test oracle before deciding whether this is a test or project defect, then repair only when evidence supports it."
             if repeats_baseline else
             "Repair only this generated test using the exact traceback and project test conventions, then rerun it."
             if generated else

@@ -52,6 +52,14 @@ class PreviewRequest(BaseModel):
     timeout: int = Field(default=120, ge=1, le=1800)
 
 
+class CloneRequest(BaseModel):
+    url: str = Field(min_length=1, max_length=500)
+
+
+class LocalProjectRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=2000)
+
+
 @app.get("/api/health")
 def health():
     return {"status": "ok", "repo_root": str(REPO_ROOT), "data_dir": str(DATA_DIR)}
@@ -69,6 +77,16 @@ def projects():
         except OSError:
             continue
     return result[:500]
+
+
+@app.post("/api/projects/clone")
+def clone_project(payload: CloneRequest):
+    return service.clone_github(payload.url)
+
+
+@app.post("/api/projects/local")
+def register_local_project(payload: LocalProjectRequest):
+    return service.register_local_project(payload.path)
 
 
 @app.get("/api/files")
@@ -126,6 +144,11 @@ def apply(run_id: str):
 @app.post("/api/runs/{run_id}/preview")
 def preview(run_id: str, payload: PreviewRequest):
     return service.preview(run_id, payload.test_ids, payload.timeout)
+
+
+@app.get("/api/runs/{run_id}/execution-results")
+def execution_results(run_id: str):
+    return service.execution_results(run_id)
 
 
 @app.get("/api/runs/{run_id}/snapshots")

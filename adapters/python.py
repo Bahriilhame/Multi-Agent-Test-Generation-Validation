@@ -6,16 +6,27 @@ import json
 from pathlib import Path
 from typing import Any
 
-from adapters.base import ProjectAdapter, ProjectInfo, detect_project
+from adapters.base import ProjectAdapter, ProjectInfo, inspect_project
 
 
 class PythonAdapter(ProjectAdapter):
     language = "Python"
+    adapter_id = "python"
+    test_runner = "pytest"
+    coverage_tool = "coverage.py"
+    environment = "docker"
+    generic_workflow = True
+
+    def supports(self, info: ProjectInfo) -> bool:
+        return info.primary_language == self.language and any(path.endswith(".py") for path in info.source_files)
 
     def detect_project(self, root: Path) -> ProjectInfo:
-        info = detect_project(root)
-        if not info.supported or info.adapter != "python":
+        info = inspect_project(root)
+        if not self.supports(info):
             raise ValueError(info.unsupported_reason or f"No supported Python application source found under {root}")
+        info.supported = True
+        info.adapter = self.adapter_id
+        info.unsupported_reason = None
         return info
 
     def discover_tests(self, root: Path) -> list[Path]:
