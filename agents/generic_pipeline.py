@@ -28,6 +28,8 @@ from tools.agent_contracts import (
     validate_execution_result,
     validate_generated_suite,
     validate_project_analysis,
+    extract_test_types,
+    validate_generated_test_types,
 )
 from tools.llm_client import ask_llm
 from tools.ollama_json import ask_llm_json
@@ -58,7 +60,7 @@ def _record_phase(state: dict[str, Any], node: str, status: str, detail: str | N
         stream.flush()
 
 
-def _record_llm_call(run_dir: str | Path, agent: str, iteration: int) -> int:
+def _record_llm_call(run_dir: str | Path, agent: str, iteration: int, *, prompt_chars: int | None = None, max_output_tokens: int | None = None) -> int:
     """Persist actual LLM calls immediately so failed nodes cannot undercount usage."""
     folder = Path(run_dir)
     folder.mkdir(parents=True, exist_ok=True)
@@ -68,19 +70,23 @@ def _record_llm_call(run_dir: str | Path, agent: str, iteration: int) -> int:
     except (OSError, json.JSONDecodeError):
         data = {"calls": []}
     calls = data.get("calls", [])
-    calls.append({"agent": agent, "iteration": iteration, "timestamp": datetime.now(UTC).isoformat(), "duration_seconds": None, "outcome": "running"})
+    calls.append({"agent": agent, "iteration": iteration, "timestamp": datetime.now(UTC).isoformat(),
+                  "duration_seconds": None, "outcome": "running", "attempt": 1,
+                  "prompt_chars": prompt_chars, "response_chars": None,
+                  "max_output_tokens": max_output_tokens, "output_tokens": None})
     data = {"total": len(calls), "calls": calls}
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     return len(calls)
 
 
-def _record_llm_completion(run_dir: str | Path, call_number: int, duration: float, outcome: str) -> None:
+def _record_llm_completion(run_dir: str | Path, call_number: int, duration: float, outcome: str, *, response_chars: int | None = None, error_type: str | None = None) -> None:
     path = Path(run_dir) / "llm_calls.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         calls = data.get("calls", [])
         if 1 <= call_number <= len(calls):
-            calls[call_number - 1].update({"duration_seconds": round(duration, 3), "outcome": outcome})
+            calls[call_number - 1].update({"duration_seconds": round(duration, 3), "outcome": outcome,
+                                          "response_chars": response_chars, "error_type": error_type})
             data["total"] = len(calls)
             path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     except (OSError, json.JSONDecodeError, TypeError):
@@ -90,13 +96,35 @@ def _record_llm_completion(run_dir: str | Path, call_number: int, duration: floa
 def _timed_llm_call(function, *args, run_dir: str | Path, call_number: int, **kwargs):
     started = time.perf_counter()
     outcome = "completed"
+    response_chars = None
+    error_type = None
     try:
-        return function(*args, **kwargs)
-    except Exception:
+        result = function(*args, **kwargs)
+        response_chars = len(result) if isinstance(result, str) else None
+        return result
+    except Exception as error:
         outcome = "failed"
+        error_type = type(error).__name__
         raise
     finally:
-        _record_llm_completion(run_dir, call_number, time.perf_counter() - started, outcome)
+        _record_llm_completion(run_dir, call_number, time.perf_counter() - started, outcome,
+                               response_chars=response_chars, error_type=error_type)
+
+
+def _decode_json_object(raw: str) -> dict[str, Any]:
+    """Decode the response's root JSON object; never salvage an inner fragment."""
+    text = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", str(raw), flags=re.IGNORECASE)
+    decoder = json.JSONDecoder()
+    offset = text.find("{")
+    if offset < 0:
+        raise ValueError("Response contains no JSON object.")
+    try:
+        value, _ = decoder.raw_decode(text[offset:])
+    except json.JSONDecodeError as error:
+        raise ValueError(f"Response root JSON object is incomplete or invalid: {error.msg}.") from error
+    if not isinstance(value, dict):
+        raise ValueError("Response root JSON value is not an object.")
+    return value
 
 
 def _remaining_workflow_seconds(state: dict[str, Any]) -> float | None:
@@ -114,6 +142,11 @@ def _bounded_llm_timeout(state: dict[str, Any], requested: int) -> int:
     if remaining < 10:
         raise TimeoutError("Global workflow timeout leaves less than 10 seconds for an Ollama call.")
     return max(10, min(requested, int(remaining)))
+
+
+def _bounded_repair_timeout(state: dict[str, Any], default_seconds: int = 90) -> int:
+    """Keep schema/code repair calls short; deterministic fallback remains available."""
+    return _bounded_llm_timeout(state, max(10, int(os.getenv("SMARTTEST_LLM_REPAIR_TIMEOUT_SECONDS", str(default_seconds)))))
 
 
 def _bounded_runner_timeout(state: dict[str, Any], requested: int) -> int:
@@ -419,8 +452,12 @@ def _fallback_analysis_plan(state: dict[str, Any]) -> dict[str, Any]:
                     "priority": "high" if node.name in {x.get("name") for item in state.get("uncovered_details", []) for x in item.get("functions", [])} else "medium",
                     "evidence": f"line {node.lineno}" + (f": {doc[:160]}" if doc else ""),
                     "category": "branch" if any(isinstance(child, (ast.If, ast.Match, ast.Try)) for child in ast.walk(node)) else "normal",
+                    "test_type": "unit", "component": target, "dependencies": [],
+                    "mocking_strategy": "No mock by default; isolate only external boundaries.",
                 })
-        modules.append({"path": relative, "public_functions": module_functions})
+        imports = sorted({alias.name for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom)) for alias in node.names})
+        module_classes = [{"name": node.name, "methods": [item.name for item in node.body if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and not item.name.startswith("_")]} for node in tree.body if isinstance(node, ast.ClassDef)]
+        modules.append({"path": relative, "imports": imports[:30], "classes": module_classes[:20], "public_functions": module_functions})
     uncovered_lines = [
         {"file": item.get("file"), "lines": item.get("missing_lines", [])[:30]}
         for item in state.get("uncovered_details", []) if item.get("missing_lines")
@@ -446,6 +483,12 @@ def _fallback_analysis_plan(state: dict[str, Any]) -> dict[str, Any]:
     })
 
 
+def _require_actionable_analyst_plan(plan: dict[str, Any], deterministic_plan: dict[str, Any]) -> None:
+    """Do not accept a syntactically valid but empty LLM plan over AST targets."""
+    if deterministic_plan.get("test_plan") and not plan.get("test_plan"):
+        raise ValueError("Analyst returned no test scenarios although deterministic AST analysis found testable components.")
+
+
 def plan_node(state: dict[str, Any]) -> dict[str, Any]:
     """Analyst-Couverture: plan once initially and re-plan after every execution."""
     iteration = int(state.get("iteration", 0))
@@ -453,8 +496,9 @@ def plan_node(state: dict[str, Any]) -> dict[str, Any]:
     previous = state.get("analysis_plan", {})
     source_context = _focused_source_context(
         Path(state["project_path"]), state.get("project_info", {}), state.get("uncovered_details", []),
-        previous, state.get("source_context", ""), limit=12_000,
+        previous, state.get("source_context", ""), limit=7_000,
     )
+    deterministic_plan = _fallback_analysis_plan({**state, "source_context": source_context})
     prompt = build_analyst_prompt(
         project_name=state.get("project_name", "Python project"),
         source=source_context,
@@ -478,7 +522,7 @@ def plan_node(state: dict[str, Any]) -> dict[str, Any]:
     (prompt_dir / f"analyst_iteration-{iteration}.txt").write_text(prompt, encoding="utf-8")
     tools = ["Python AST source inspection", "pytest/JUnit baseline", "coverage.py line/branch report"]
     actions = ["Prioritize source-backed test scenarios", "Reconcile current uncovered lines/branches and iteration failures"]
-    plan = None
+    plan = deterministic_plan
     raw = ""
     llm_calls = 0
     try:
@@ -487,26 +531,22 @@ def plan_node(state: dict[str, Any]) -> dict[str, Any]:
         if int(state.get("llm_calls", 0)) >= int(state.get("max_llm_calls", max(8, int(state.get("max_iterations", 2)) * 8))):
             raise RuntimeError("LLM call budget reached; using deterministic AST plan.")
         timeout = _bounded_llm_timeout(state, max(10, int(state.get("llm_timeout_seconds", 180))))
-        persisted_calls = _record_llm_call(run_dir, "analyst", iteration)
+        persisted_calls = _record_llm_call(run_dir, "analyst", iteration, prompt_chars=len(prompt), max_output_tokens=850)
         raw = _timed_llm_call(ask_llm_json, prompt, run_dir=run_dir, call_number=persisted_calls, timeout_seconds=timeout, wall_timeout_seconds=timeout + 30, max_output_tokens=850)
         llm_calls = 1
         try:
-            match = re.search(r"\{.*\}", raw, re.DOTALL)
-            if not match:
-                raise ValueError("Analyst response contains no JSON object.")
-            plan = validate_project_analysis(json.loads(match.group(0)))
+            plan = validate_project_analysis(_decode_json_object(raw))
+            _require_actionable_analyst_plan(plan, deterministic_plan)
         except Exception as first_error:  # schema/JSON repair is bounded by the shared LLM budget.
             max_calls = int(state.get("max_llm_calls", max(8, int(state.get("max_iterations", 2)) * 8)))
             if int(state.get("llm_calls", 0)) + llm_calls >= max_calls:
                 raise
             schema = (
-                '{"project_summary":"...","modules_analysis":[],"functions_analysis":[],'
-                '"existing_test_analysis":"...","uncovered_lines":[],"uncovered_branches":[],'
-                '"edge_cases":[],"exception_scenarios":[],"testing_priorities":[],"test_plan":['
+                '{"project_summary":"...","test_plan":['
                 '{"scenario_id":"...","description":"...","target":"module.py::function",'
                 '"inputs":"...","expected_behavior":"...","priority":"critical|high|medium|low",'
-                '"evidence":"...","category":"normal|boundary|invalid|exception|branch|regression|other"}],'
-                '"recommended_test_cases":[],"dependencies_and_constraints":[]}'
+                    '"evidence":"...","category":"normal|boundary|invalid|exception|branch|regression|other",'
+                '"test_type":"unit|integration","component":"...","dependencies":[],"mocking_strategy":"..."}]}'
             )
             repair_prompt = (
                 "Repair your previous Analyst response. It failed JSON/schema validation: "
@@ -516,21 +556,22 @@ def plan_node(state: dict[str, Any]) -> dict[str, Any]:
                 + "REQUIRED SHAPE:\n" + schema + "\n"
                 + "VALIDATION ERRORS FROM EXECUTION ARE NOT SOURCE FACTS unless trace evidence supports them.\n"
                 + "PREVIOUS RESPONSE:\n" + raw[:3000] + "\n\nSOURCE AND TEST CONTEXT:\n"
-                + source_context[:4500] + "\n\nEXISTING FIXTURES/TESTS:\n"
-                + state.get("existing_tests_context", "")[:1600]
+                + source_context[:2600] + "\n\nEXISTING FIXTURES/TESTS:\n"
+                + state.get("existing_tests_context", "")[:900]
             )
             (prompt_dir / f"analyst_repair_iteration-{iteration}.txt").write_text(repair_prompt, encoding="utf-8")
-            persisted_calls = _record_llm_call(run_dir, "analyst_json_repair", iteration)
-            repaired_raw = _timed_llm_call(ask_llm_json, repair_prompt, run_dir=run_dir, call_number=persisted_calls, timeout_seconds=timeout, wall_timeout_seconds=timeout + 30, max_output_tokens=850)
+            repair_timeout = _bounded_llm_timeout(state, min(timeout, int(os.getenv("SMARTTEST_ANALYST_REPAIR_TIMEOUT_SECONDS", "90"))))
+            persisted_calls = _record_llm_call(run_dir, "analyst_json_repair", iteration, prompt_chars=len(repair_prompt), max_output_tokens=400)
+            repaired_raw = _timed_llm_call(ask_llm_json, repair_prompt, run_dir=run_dir, call_number=persisted_calls, timeout_seconds=repair_timeout, wall_timeout_seconds=repair_timeout + 10, max_output_tokens=400)
             llm_calls += 1
             (prompt_dir / f"analyst_response_iteration-{iteration}_repair.json").write_text(repaired_raw, encoding="utf-8")
-            match = re.search(r"\{.*\}", repaired_raw, re.DOTALL)
-            if not match:
-                raise ValueError("Repaired analyst response contains no JSON object.")
-            plan = validate_project_analysis(json.loads(match.group(0)))
+            plan = validate_project_analysis(_decode_json_object(repaired_raw))
+            _require_actionable_analyst_plan(plan, deterministic_plan)
+        if plan.get("validation_warnings"):
+            actions.extend(plan["validation_warnings"][:8])
         actions.append("Structured LLM analysis validated against ProjectAnalysis/TestScenario contract")
     except Exception as error:  # noqa: BLE001 - deterministic analysis remains available offline.
-        plan = _fallback_analysis_plan(state)
+        plan = deterministic_plan
         actions.append(f"LLM analysis unavailable or invalid ({type(error).__name__}); deterministic AST plan used")
     blocked_targets = {
         f"{item.get('file')}::{item.get('name')}" for item in state.get("unimplemented_functions", [])
@@ -1268,7 +1309,7 @@ def generate_node(state: dict[str, Any]) -> dict[str, Any]:
     prompt_dir.mkdir(parents=True, exist_ok=True)
     (prompt_dir / f"generator_iteration-{iteration}{attempt_suffix}.txt").write_text(prompt, encoding="utf-8")
     raw_path = prompt_dir / f"generator_response_iteration-{iteration}{attempt_suffix}.txt"
-    persisted_calls = _record_llm_call(state["run_dir"], "generator", iteration)
+    persisted_calls = _record_llm_call(state["run_dir"], "generator", iteration, prompt_chars=len(prompt), max_output_tokens=600)
     response = _timed_llm_call(ask_llm, prompt, run_dir=state["run_dir"], call_number=persisted_calls, timeout_seconds=llm_timeout, max_retries=0, wall_timeout_seconds=llm_timeout + 30, max_output_tokens=600)
     llm_calls = 1
     raw_responses = [response]
@@ -1277,6 +1318,8 @@ def generate_node(state: dict[str, Any]) -> dict[str, Any]:
     try:
         fixture_reuse.update(_fixture_names_defined(response).intersection(state.get("existing_fixture_names", [])))
         code = _extract_code(response, state.get("existing_test_names", []), Path(state["project_path"]), state.get("existing_fixture_names", []))
+        if state.get("require_test_type_markers"):
+            validate_generated_test_types(code)
     except (SyntaxError, ValueError) as first_error:
         if int(state.get("llm_calls", 0)) + llm_calls >= max_calls:
             return _generation_validation_failure(state, first_error, llm_calls, persisted_calls, raw_path)
@@ -1290,15 +1333,17 @@ def generate_node(state: dict[str, Any]) -> dict[str, Any]:
             "PREVIOUS INVALID GENERATED RESPONSE (use to locate the defect; do not copy it unchanged):\n"
             + response[:2500]
         )
-        persisted_calls = _record_llm_call(state["run_dir"], "generator", iteration)
-        llm_timeout = _bounded_llm_timeout(state, max(10, int(state.get("llm_timeout_seconds", 180))))
-        response = _timed_llm_call(ask_llm, repair_prompt, run_dir=state["run_dir"], call_number=persisted_calls, timeout_seconds=llm_timeout, max_retries=0, wall_timeout_seconds=llm_timeout + 30, max_output_tokens=600)
+        repair_timeout = _bounded_repair_timeout(state, 120)
+        persisted_calls = _record_llm_call(state["run_dir"], "generator", iteration, prompt_chars=len(repair_prompt), max_output_tokens=350)
+        response = _timed_llm_call(ask_llm, repair_prompt, run_dir=state["run_dir"], call_number=persisted_calls, timeout_seconds=repair_timeout, max_retries=0, wall_timeout_seconds=repair_timeout + 10, max_output_tokens=350)
         llm_calls += 1
         raw_responses.append(response)
         raw_path.write_text("\n\n--- repair response ---\n\n".join(raw_responses), encoding="utf-8")
         try:
             fixture_reuse.update(_fixture_names_defined(response).intersection(state.get("existing_fixture_names", [])))
             code = _extract_code(response, state.get("existing_test_names", []), Path(state["project_path"]), state.get("existing_fixture_names", []))
+            if state.get("require_test_type_markers"):
+                validate_generated_test_types(code)
         except (SyntaxError, ValueError) as second_error:
             return _generation_validation_failure(state, second_error, llm_calls, persisted_calls, raw_path)
     if previous_code and previous_execution and not full_suite_repair:
@@ -1320,6 +1365,7 @@ def generate_node(state: dict[str, Any]) -> dict[str, Any]:
     destination.write_text(code + "\n", encoding="utf-8")
     raw_path.write_text("\n\n--- repair response ---\n\n".join(raw_responses), encoding="utf-8")
     test_count = sum(1 for n in ast.walk(ast.parse(code)) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test_"))
+    generated_types = extract_test_types(code)
     candidate_fingerprint = _candidate_fingerprint(code)
     prior_match = next((record for record in reversed(state.get("iteration_history", []))
                         if record.get("candidate_fingerprint") == candidate_fingerprint), None)
@@ -1340,7 +1386,7 @@ def generate_node(state: dict[str, Any]) -> dict[str, Any]:
                                      "uncovered_files": len(state.get("uncovered_details", []))},
         tools_used=["Ollama code generation", "AST syntax/import/name validation", "pytest history and coverage feedback"],
         actions=["Built iteration-specific prompt from analyst plan and critic/executor evidence", "Removed conflicting generated fixture definitions and reused project fixtures: " + ", ".join(sorted(fixture_reuse)) if fixture_reuse else "Validated generated module without fixture conflicts", "Preserved passing tests and replaced only targeted failures" if previous_code else "Created initial generated suite"],
-        output_summary={"test_count": test_count, "test_file": str(iteration_file), "response_artifact": str(raw_path), "generation_seconds": generation_duration, "project_fixtures_reused": sorted(fixture_reuse), "candidate_fingerprint": candidate_fingerprint, "duplicate_of_evaluated_candidate": bool(repeated_without_new_evidence)},
+        output_summary={"test_count": test_count, "test_types": generated_types, "test_file": str(iteration_file), "response_artifact": str(raw_path), "generation_seconds": generation_duration, "project_fixtures_reused": sorted(fixture_reuse), "candidate_fingerprint": candidate_fingerprint, "duplicate_of_evaluated_candidate": bool(repeated_without_new_evidence)},
         messages=[{"to": "validation", "type": "candidate_test_suite", "path": str(iteration_file), "test_count": test_count}],
     )
     return {"generated_tests": suite_contract["code"], "generated_test_file": str(destination), "generated_test_iteration_file": suite_contract["test_file"], "generated_test_count": suite_contract["test_count"], "generation_duration_seconds": generation_duration, "generation_mode": mode, "generator_changes": {"mode": mode, "repair_targets": repair_targets, "full_suite_repair": full_suite_repair, "test_count": test_count, "project_fixtures_reused": sorted(fixture_reuse), "candidate_fingerprint": candidate_fingerprint, "duplicate_of_evaluated_candidate": bool(repeated_without_new_evidence), "previous_result": prior_match}, "execution_result": state.get("execution_result", {}) if repeated_without_new_evidence else {}, "execution_results": state.get("execution_result", {}) if repeated_without_new_evidence else {}, "generation_error": None, "candidate_repeated": bool(repeated_without_new_evidence), "stagnated": bool(repeated_without_new_evidence), "llm_calls": max(int(state.get("llm_calls", 0)) + llm_calls, int(locals().get("persisted_calls", 0))), "agent_trace": trace.model_dump() if hasattr(trace, "model_dump") else trace.dict(), "stage": "generated_duplicate" if repeated_without_new_evidence else "generated"}
@@ -1576,6 +1622,13 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
     code = state.get("generated_tests", "")
     tree = ast.parse(code)
     tests = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test_")]
+    classified_test_types = extract_test_types(code)
+    test_type_error = None
+    if state.get("require_test_type_markers"):
+        try:
+            classified_test_types = validate_generated_test_types(code)
+        except ValueError as error:
+            test_type_error = str(error)
     assertions = sum(1 for test in tests for n in ast.walk(test) if isinstance(n, ast.Assert) or isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in {"raises", "approx", "warns"})
     execution = state.get("execution_result", {})
     unrepairable_generated = set(execution.get("unrepairable_generated_tests", []))
@@ -1595,6 +1648,8 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
     raw_heuristic_score = round(100 * (0.45 * executed_ratio + 0.35 * assertion_ratio + 0.20 * meaningful), 2)
     heuristic_score = min(raw_heuristic_score, 49.0) if objective_failures else raw_heuristic_score
     feedback = []
+    if test_type_error:
+        feedback.append(test_type_error)
     if objective_failures:
         if execution.get("execution_status") == "generation_error":
             feedback.append("Generated output failed validation before pytest; no candidate tests were executed or scored.")
@@ -1679,7 +1734,7 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
         if int(state.get("llm_calls", 0)) >= max_calls:
             raise RuntimeError(f"LLM call budget exhausted ({max_calls}) before critique.")
         critic_llm_attempted = True
-        persisted_calls = _record_llm_call(state.get("run_dir", "."), "critic", int(state.get("iteration", 0)))
+        persisted_calls = _record_llm_call(state.get("run_dir", "."), "critic", int(state.get("iteration", 0)), prompt_chars=len(critic_prompt), max_output_tokens=650)
         critic_llm_call_count += 1
         raw = _timed_llm_call(ask_llm_json,
             critic_prompt,
@@ -1717,14 +1772,14 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
                 )
                 if run_dir:
                     (Path(run_dir) / f"prompts/critic_repair_iteration-{state.get('iteration', 0)}.txt").write_text(repair_prompt, encoding="utf-8")
-                persisted_calls = _record_llm_call(state.get("run_dir", "."), "critic_json_repair", int(state.get("iteration", 0)))
+                persisted_calls = _record_llm_call(state.get("run_dir", "."), "critic_json_repair", int(state.get("iteration", 0)), prompt_chars=len(repair_prompt), max_output_tokens=300)
                 critic_llm_call_count += 1
                 raw = _timed_llm_call(ask_llm_json,
                     repair_prompt,
                     run_dir=state.get("run_dir", "."), call_number=persisted_calls,
-                    timeout_seconds=_bounded_llm_timeout(state, max(10, int(state.get("llm_timeout_seconds", 180)))),
-                    wall_timeout_seconds=_bounded_llm_timeout(state, max(10, int(state.get("llm_timeout_seconds", 180)))) + 30,
-                    max_output_tokens=650,
+                    timeout_seconds=_bounded_repair_timeout(state),
+                    wall_timeout_seconds=_bounded_repair_timeout(state) + 10,
+                    max_output_tokens=300,
                 )
                 if run_dir:
                     (Path(run_dir) / f"critic_response_iteration-{state.get('iteration', 0)}_repair.json").write_text(raw, encoding="utf-8")
@@ -1836,6 +1891,8 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
         if issue.get("severity") in {"critical", "major"}
         and issue.get("category") in {"test_defect", "source_defect", "environment_defect"}
     ]
+    if test_type_error:
+        critic_blockers.append(test_type_error)
     if critic_blockers:
         feedback.append("The critic found grounded issues in named tests; repair those tests before acceptance.")
     critic_uncertain = bool(parsed_critic.get("uncertain_issues"))
@@ -2097,7 +2154,13 @@ def finalize_node(state: dict[str, Any]) -> dict[str, Any]:
         },
         "best_generated_tests_file": str(best_tests_path) if best_tests_path else None,
         "final_test_suite": str(final_test_suite_path) if final_test_suite_path else None,
+        "generated_test_types": extract_test_types(best.get("generated_tests", "") if best else state.get("generated_tests", "")),
+        "generated_tests_by_type": {
+            "unit": sum(kind == "unit" for kind in extract_test_types(best.get("generated_tests", "") if best else state.get("generated_tests", "")).values()),
+            "integration": sum(kind == "integration" for kind in extract_test_types(best.get("generated_tests", "") if best else state.get("generated_tests", "")).values()),
+        },
         "generation_duration_seconds": state.get("generation_duration_seconds"),
+        "llm_usage": llm_usage,
         "critic": critic, "execution": execution,
         "iterations": len(state.get("iteration_history", [])),
         "iteration_history": state.get("iteration_history", []),

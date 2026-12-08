@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from adapters.base import IGNORED_DIRS
+from tools.agent_contracts import extract_test_types
 
 EXCLUDED_FILES = {".env", ".env.local", ".env.production", "secrets.json", "id_rsa", ".npmrc", ".pypirc", "credentials", "credentials.json"}
 
@@ -96,6 +97,7 @@ def run_in_docker(
     generated_file_name = f"test_smarttest_ai_{uuid.uuid4().hex[:10]}.py"
     generated_file = generated_dir / generated_file_name
     generated_file.write_text(generated_tests.rstrip() + "\n", encoding="utf-8")
+    generated_types = extract_test_types(generated_tests)
     results.mkdir(parents=True)
     coverage_config = app / ".smarttest-coverage.ini"
     coverage_config.write_text(
@@ -115,6 +117,7 @@ def run_in_docker(
 
     pytest_args = [
         "python", "-m", "pytest", "/app", "-v", "-p", "no:cacheprovider",
+        "-o", "markers=smarttest_unit: SmartTest-AI unit test\n    smarttest_integration: SmartTest-AI integration test",
         f"--junitxml=/tmp/test-results/pytest.xml",
         "--cov=/app", "--cov-config=/app/.smarttest-coverage.ini", "--cov-branch", "--cov-report=json:/tmp/test-results/coverage.json",
         "--cov-report=term-missing",
@@ -212,7 +215,8 @@ def run_in_docker(
         "generated_failed_tests": (junit_metrics or {}).get("generated_failed_tests", _generated_test_names(output, "FAILED|ERROR", generated_file_name)),
         "failure_details": _failure_details(output),
         "test_failures": _pytest_test_failures(junit_report, generated_file_name=generated_file_name),
-        "test_cases": _pytest_test_cases(junit_report, generated_file_name=generated_file_name),
+        "test_cases": _pytest_test_cases(junit_report, generated_file_name=generated_file_name, generated_test_types=generated_types),
+        "generated_test_types": generated_types,
         "generated_test_file_name": generated_file_name,
         "missing_dependencies": sorted(set(re.findall(r"No module named ['\"]([^'\"]+)['\"]", output))),
         "duration_seconds": duration,
@@ -306,7 +310,7 @@ def _pytest_test_failures(report_path: Path, *, generated_file_name: str | None 
     return failures
 
 
-def _pytest_test_cases(report_path: Path, *, generated_file_name: str | None = None) -> list[dict[str, Any]]:
+def _pytest_test_cases(report_path: Path, *, generated_file_name: str | None = None, generated_test_types: dict[str, str] | None = None) -> list[dict[str, Any]]:
     """Return real per-case outcomes and durations from pytest's JUnit report."""
     if not report_path.is_file():
         return []
@@ -333,9 +337,22 @@ def _pytest_test_cases(report_path: Path, *, generated_file_name: str | None = N
                 Path(case.attrib.get("file", "")).name == generated_file_name
                 or case.attrib.get("classname", "").endswith(Path(generated_file_name).stem)
             )),
+            "test_type": _test_case_type(case, generated_file_name, generated_test_types or {}),
             "message": ((issue.attrib.get("message", "") + "\n" + (issue.text or "")).strip()[-6000:] if issue is not None and issue.tag != "skipped" else (issue.attrib.get("message", "") if issue is not None else "")),
         })
     return cases
+
+
+def _test_case_type(case: ET.Element, generated_file_name: str | None, test_types: dict[str, str]) -> str:
+    generated = bool(generated_file_name and (
+        Path(case.attrib.get("file", "")).name == generated_file_name
+        or case.attrib.get("classname", "").endswith(Path(generated_file_name).stem)
+    ))
+    if not generated:
+        return "unclassified"
+    name = case.attrib.get("name", "").split("[", 1)[0]
+    classname = case.attrib.get("classname", "").rsplit(".", 1)[-1]
+    return test_types.get(f"{classname}::{name}", test_types.get(name, "unclassified"))
 
 
 def _pytest_metrics(report_path: Path, *, generated_file_name: str | None = None) -> dict[str, Any] | None:

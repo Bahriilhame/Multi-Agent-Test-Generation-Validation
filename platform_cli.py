@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import time
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -75,6 +76,7 @@ def main() -> int:
     run_dir = BASE_DIR / "experiments" / "projects" / safe_name / run_id
     run_dir.mkdir(parents=True, exist_ok=False)
     started_at = datetime.now(UTC).isoformat()
+    workflow_started = time.perf_counter()
     try:
         source_root, source_kind = materialize_source(args.source, run_dir / "source")
         inspected = detect_project(source_root).to_dict()
@@ -98,11 +100,13 @@ def main() -> int:
             "min_quality_score": args.min_quality, "timeout_seconds": args.timeout,
             "llm_timeout_seconds": args.llm_timeout,
             "workflow_timeout_seconds": args.workflow_timeout,
+            "require_test_type_markers": True,
             "llm_calls": 0,
               "max_llm_calls": max(8, args.iterations * (4 + 4 * args.repair_attempts)),
             "docker_image": args.docker_image, "source_kind": source_kind, "errors": [], "task_context": task_context,
         })
         report = state.get("final_report", {})
+        report.setdefault("timings", {})["workflow_wall_seconds"] = round(time.perf_counter() - workflow_started, 3)
         report["source_kind"] = source_kind
         report["model"] = os.getenv("OLLAMA_MODEL", "qwen2.5-coder:7b")
         report["created_at"] = started_at
@@ -115,6 +119,8 @@ def main() -> int:
             "outcome": report.get("outcome"), "candidate_evaluated": report.get("candidate_evaluated"),
             "coverage_before": report.get("coverage_before"), "coverage_after": report.get("coverage_after"),
             "problem_summary": report.get("problem_summary"), "stop_reason": report.get("stop_reason"),
+            "duration_seconds": report.get("timings", {}).get("workflow_wall_seconds"),
+            "llm_calls": report.get("llm_calls"),
             "critic": report.get("critic"),
         }, ensure_ascii=False, indent=2))
         return 1 if report.get("status") in {"ERROR", "TIMEOUT"} else 0

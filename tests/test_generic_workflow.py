@@ -23,6 +23,7 @@ from agents.generic_pipeline import (
     _fallback_analysis_plan,
     _record_llm_call,
     _record_llm_completion,
+    _decode_json_object,
     analyze_node,
     critic_node,
     execute_node,
@@ -37,13 +38,15 @@ from sandbox.generic_runner import (
     _failure_details,
     _pytest_test_failures,
     _summary_count,
+    _pytest_test_cases,
     run_in_docker,
     summarize_failure_details,
 )
 from tools import ollama_json
 from tools.critic_schema import deterministic_independence_score, validate_critic_response
-from tools.prompt_templates import build_generic_generation_prompt
+from tools.prompt_templates import _compact_static_inventory, build_generic_generation_prompt
 from tools.prompt_templates import build_analyst_prompt
+from tools.agent_contracts import extract_test_types, validate_generated_test_types
 from tools.problem_ledger import build_problem_ledger
 from ui.live_status import read_events, summarize_events
 
@@ -235,6 +238,11 @@ def test_generation_prompt_stays_within_small_model_context_budget():
     assert "NameError: TestConfig is not defined" in prompt
 
 
+def test_deterministic_analyst_inventory_handles_missing_docstrings():
+    inventory = _compact_static_inventory("# Source: calc.py\n```python\ndef add(left, right):\n    return left + right\n```")
+    assert inventory == [{"module": "calc.py", "imports": [], "declarations": ["add(left, right)"]}]
+
+
 def test_critic_still_reviews_and_routes_pytest_failures(monkeypatch):
     calls = []
     def unavailable_llm(*args, **_kwargs):
@@ -334,11 +342,58 @@ def test_fallback_plan_skips_unimplemented_source_functions(tmp_path):
 
 
 def test_llm_call_artifact_records_per_call_duration_and_outcome(tmp_path):
-    index = _record_llm_call(tmp_path, "critic", 1)
+    index = _record_llm_call(tmp_path, "critic", 1, prompt_chars=127, max_output_tokens=650)
     _record_llm_completion(tmp_path, index, 2.75, "completed")
     call = json.loads((tmp_path / "llm_calls.json").read_text(encoding="utf-8"))["calls"][0]
     assert call["agent"] == "critic" and call["iteration"] == 1
     assert call["duration_seconds"] == 2.75 and call["outcome"] == "completed"
+    assert call["prompt_chars"] == 127 and call["max_output_tokens"] == 650
+    assert call["response_chars"] is None and call["output_tokens"] is None
+
+
+def test_generated_test_type_markers_are_explicit_and_class_aware():
+    source = (
+        "import pytest\n"
+        "@pytest.mark.smarttest_unit\ndef test_parse(): assert True\n"
+        "class TestApi:\n"
+        "    @pytest.mark.smarttest_integration\n"
+        "    def test_route(self, client): assert client is not None\n"
+    )
+    assert extract_test_types(source) == {"test_parse": "unit", "TestApi::test_route": "integration"}
+    assert validate_generated_test_types(source) == extract_test_types(source)
+    with pytest.raises(ValueError, match="exactly one"):
+        validate_generated_test_types("import pytest\n@pytest.mark.unit\ndef test_untyped(): assert True\n")
+
+
+def test_junit_generated_results_keep_unit_or_integration_type(tmp_path):
+    report = tmp_path / "pytest.xml"
+    report.write_text(
+        '<testsuite><testcase classname="smarttest_generated.test_suite" name="test_unit" file="test_suite.py" />'
+        '<testcase classname="smarttest_generated.test_suite" name="test_integration" file="test_suite.py" /></testsuite>',
+        encoding="utf-8",
+    )
+    cases = _pytest_test_cases(report, generated_file_name="test_suite.py", generated_test_types={"test_unit": "unit", "test_integration": "integration"})
+    assert [item["test_type"] for item in cases] == ["unit", "integration"]
+
+
+def test_analyst_json_extraction_uses_first_complete_object():
+    assert _decode_json_object('```json\n{"project_summary":"ok","nested":{"x":1}}\n``` trailing') == {"project_summary": "ok", "nested": {"x": 1}}
+    with pytest.raises(ValueError, match="incomplete or invalid"):
+        _decode_json_object('{"modules_analysis":[{"name":"module"}],"test_plan":[{"description":"cut off"')
+
+
+def test_analyst_contract_repairs_scenario_schema_deterministically():
+    from tools.agent_contracts import validate_project_analysis
+    plan = validate_project_analysis({
+        "test_plan": [
+            {"description": "Valid legacy scenario", "expected_behavior": "Returns 1", "target": "a.py::f"},
+            {"description": "Missing expected result", "target": "a.py::g"},
+            {"description": "Bad classification", "expected_behavior": "?", "test_type": "e2e"},
+        ],
+    })
+    assert len(plan["test_plan"]) == 1
+    assert plan["test_plan"][0]["test_type"] == "unit"
+    assert len(plan["validation_warnings"]) == 3
 
 
 def test_critic_sends_only_actionable_generated_failures_to_generator(tmp_path, monkeypatch):
@@ -611,6 +666,32 @@ def test_analyst_repairs_invalid_structured_response_before_fallback(tmp_path, m
     assert result["analysis_plan"]["project_summary"] == "Validated project summary."
     assert result["llm_calls"] == 2
     assert (tmp_path / "run" / "prompts" / "analyst_response_iteration-0_repair.json").is_file()
+
+
+def test_analyst_repair_uses_short_deadline_then_keeps_deterministic_plan(tmp_path, monkeypatch):
+    (tmp_path / "app.py").write_text("def parse(value):\n    if value < 0: raise ValueError()\n    return value\n", encoding="utf-8")
+    calls = []
+    def fake_llm(prompt, **kwargs):
+        calls.append((prompt, kwargs))
+        if len(calls) == 1:
+            return "{invalid"
+        raise TimeoutError("repair deadline")
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", fake_llm)
+    result = plan_node({
+        "project_path": str(tmp_path), "project_name": "service", "run_dir": str(tmp_path / "run"),
+        "project_info": {"name": "service", "source_files": ["app.py"]},
+        "source_context": "# Source: app.py\n```python\ndef parse(value):\n    if value < 0: raise ValueError()\n    return value\n```",
+        "existing_tests_context": "", "baseline_results": {}, "uncovered_details": [],
+        "iteration": 0, "llm_timeout_seconds": 600, "llm_calls": 0, "max_llm_calls": 8,
+    })
+    assert len(calls) == 2
+    assert calls[1][1]["timeout_seconds"] == 90
+    assert calls[1][1]["wall_timeout_seconds"] == 100
+    assert calls[1][1]["max_output_tokens"] == 400
+    assert result["analysis_plan"]["test_plan"][0]["test_type"] == "unit"
+    usage = json.loads((tmp_path / "run" / "llm_calls.json").read_text(encoding="utf-8"))
+    assert usage["calls"][0]["prompt_chars"] == len(calls[0][0])
+    assert usage["calls"][1]["outcome"] == "failed"
 
 
 def test_critic_feedback_repairs_weak_test_and_preserves_source(tmp_path, monkeypatch):

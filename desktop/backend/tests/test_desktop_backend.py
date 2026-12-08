@@ -37,12 +37,14 @@ def make_service(tmp_path: Path):
 
 
 def test_ast_parser_detects_functions_classes_imports_fixtures_and_parametrize():
-    source = "import pytest\n@pytest.fixture\ndef client(): return object()\n@pytest.mark.parametrize('x',[1,2])\ndef test_one(client,x): assert x\nclass TestGroup:\n    def test_two(self): assert True\n"
+    source = "import pytest\n@pytest.fixture\ndef client(): return object()\n@pytest.mark.parametrize('x',[1,2])\n@pytest.mark.smarttest_unit\ndef test_one(client,x): assert x\nclass TestGroup:\n    @pytest.mark.smarttest_integration\n    def test_two(self): assert True\n"
     records = parse_tests(source, "tests/test_x.py")
     assert [record["id"] for record in records] == ["test_one", "TestGroup::test_two"]
     assert records[0]["parametrized"] is True
     assert records[0]["fixtures"] == ["client"]
     assert records[0]["imports"] == ["import pytest"]
+    assert records[0]["test_type"] == "unit"
+    assert records[1]["test_type"] == "integration"
 
 
 def test_invalid_python_syntax_is_rejected():

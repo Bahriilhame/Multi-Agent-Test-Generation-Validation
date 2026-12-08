@@ -120,7 +120,17 @@ describe('SmartTest-AI Desktop shell', () => {
     render(<App/>);
     fireEvent.click(await screen.findByRole('button', { name: /Lancer le workflow/i }));
     fireEvent.click(await screen.findByTitle('Test Execution Results'));
-    expect(await screen.findByText('Détail de chaque test (1)')).toBeInTheDocument();
+    expect(await screen.findByText(/Détail de chaque test \(1\)/)).toBeInTheDocument();
     expect(screen.getAllByText('test_same')).toHaveLength(1);
+  });
+
+  it('shows measured Ollama durations and prompt/response sizes in workflow evidence', async () => {
+    (run as any).report.llm_usage = { calls: [{ agent: 'analyst', duration_seconds: 235.468, prompt_chars: 4988, response_chars: 2390 }] };
+    render(<App/>);
+    fireEvent.click(await screen.findByRole('button', { name: /Lancer le workflow/i }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Workflow' }));
+    expect(await screen.findByText('Ollama · analyst')).toBeInTheDocument();
+    expect(screen.getByText('235.468s · 4988 → 2390 chars')).toBeInTheDocument();
+    delete (run as any).report.llm_usage;
   });
 });

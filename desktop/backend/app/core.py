@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import HTTPException
+from tools.agent_contracts import extract_test_types
 
 
 class Store:
@@ -102,8 +103,9 @@ def _test_record(name: str, node: ast.AST, source: str, filename: str) -> dict[s
     end = getattr(node, "end_lineno", node.lineno)
     block = "\n".join(lines[start - 1:end])
     class_name = name.split("::", 1)[0] if "::" in name else None
+    test_type = extract_test_types(textwrap.dedent(block)).get(node.name, "unclassified")
     return {"id": name, "name": name.split("::")[-1], "class_name": class_name, "filename": filename, "lineno": start, "end_lineno": end,
-            "code": block, "fingerprint": digest(block.encode()),
+            "code": block, "fingerprint": digest(block.encode()), "test_type": test_type,
             "parametrized": any((isinstance(d, ast.Call) and isinstance(d.func, ast.Attribute) and d.func.attr == "parametrize") for d in node.decorator_list)}
 
 
