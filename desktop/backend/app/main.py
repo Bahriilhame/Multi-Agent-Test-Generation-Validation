@@ -50,6 +50,7 @@ class DecisionRequest(BaseModel):
 class PreviewRequest(BaseModel):
     test_ids: list[str] | None = None
     timeout: int = Field(default=120, ge=1, le=1800)
+    code: str | None = Field(default=None, max_length=100_000)
 
 
 class CloneRequest(BaseModel):
@@ -143,7 +144,7 @@ def apply(run_id: str):
 
 @app.post("/api/runs/{run_id}/preview")
 def preview(run_id: str, payload: PreviewRequest):
-    return service.preview(run_id, payload.test_ids, payload.timeout)
+    return service.preview(run_id, payload.test_ids, payload.timeout, payload.code)
 
 
 @app.get("/api/runs/{run_id}/execution-results")

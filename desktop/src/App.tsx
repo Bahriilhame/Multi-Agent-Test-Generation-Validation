@@ -1,15 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { DiffEditor, Editor } from '@monaco-editor/react';
 import {
-  Activity, AlertCircle, Check, CheckCheck, ChevronDown, ChevronRight, CircleHelp, Clock3, Code2,
+  Activity, AlertCircle, Check, CheckCheck, ChevronDown, ChevronLeft, ChevronRight, Code2,
   Command, FileCode2, Files, Folder, History, LayoutDashboard, LoaderCircle, Play, Plus, RefreshCw,
-  Search, Settings2, ShieldCheck, Square, Terminal, ThumbsDown, ThumbsUp, X,
+  Search, Settings2, ShieldCheck, Square, Sun, Moon, Terminal, ThumbsDown, ThumbsUp, X, Sparkles, Database,
 } from 'lucide-react';
+import AIWorkflowView from './components/AIWorkflowView';
 
 const API = 'http://127.0.0.1:8765/api';
 const desktopToken = window.smarttestDesktop?.token || '';
 type Proposal = { id: string; name: string; status: string; decision: string; target: string; filename: string; original_code: string; proposed_code: string; test_type?: string; manual_edit?: boolean; source_fingerprint?: string; };
-type EventItem = { node: string; status: string; iteration?: number; detail?: string; role?: string; output_summary?: Record<string, unknown>; timestamp?: string };
+type EventItem = { node: string; status: string; iteration?: number; detail?: string; role?: string; duration_seconds?: number; output_summary?: Record<string, unknown>; timestamp?: string };
 type Run = { id: string; project: string; status: string; error?: string; run_dir?: string; report?: Record<string, any>; events?: EventItem[]; traces?: any[]; iteration_history?: any[]; ledger?: any[]; proposals?: Proposal[]; logs?: string; critic_responses?: string[] };
 type ExecutionRecord = { id: string; run_id: string; source: string; created_at: string; proposal_ids: string[]; result: Record<string, any>; artifact?: string };
 type FileItem = { name: string; path: string; directory: boolean; size: number };
@@ -56,6 +57,18 @@ function workflowEventLabel(event: EventItem) {
   return event.status;
 }
 
+function proposalHasPassingEvidence(run: Run | null, proposal?: Proposal | null) {
+  if (!run || !proposal || run.status !== 'completed') return false;
+  const report = run.report || {};
+  const critic = report.critic || {};
+  const execution = report.execution || {};
+  const name = proposal.name || proposal.id.split('::').pop() || proposal.id;
+  const caseName = (value: string) => value.split('[')[0].split('::').pop() || value;
+  const passed = new Set([...(critic.generated_passed_tests || []), ...(execution.generated_passed_tests || [])].map(caseName));
+  const failed = new Set([...(critic.generated_failed_tests || []), ...(execution.generated_failed_tests || [])].map(caseName));
+  return critic.accepted === true && execution.exit_code === 0 && passed.has(name) && !failed.has(name);
+}
+
 function deduplicateCases(cases: any[]) {
   const seen = new Set<string>();
   return cases.filter(test => {
@@ -82,12 +95,21 @@ function App() {
   const [openedFile, setOpenedFile] = useState<{ path: string; content: string } | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [edited, setEdited] = useState('');
-  const [view, setView] = useState<'dashboard' | 'review' | 'workflow' | 'history' | 'explorer' | 'executions'>('dashboard');
+  const [view, setView] = useState<'dashboard' | 'review' | 'workflow' | 'history' | 'explorer' | 'executions' | 'coverage' | 'projects' | 'settings'>('dashboard');
+  const [themeMode, setThemeMode] = useState<'light' | 'dark' | 'system'>(() => {
+    const saved = localStorage.getItem('smarttest-theme');
+    return saved === 'light' || saved === 'system' ? saved : 'dark';
+  });
+  const [systemDark, setSystemDark] = useState(() => window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? true);
+  const theme = themeMode === 'system' ? (systemDark ? 'dark' : 'light') : themeMode;
+  const [backendStatus, setBackendStatus] = useState<'checking' | 'ready' | 'offline'>('checking');
   const [panel, setPanel] = useState<'terminal' | 'events' | 'critic' | 'results'>('terminal');
-  const [panelOpen, setPanelOpen] = useState(true);
+  const [panelOpen, setPanelOpen] = useState(false);
+  const [sidePanelOpen, setSidePanelOpen] = useState(true);
   const [query, setQuery] = useState('');
   const [iterations, setIterations] = useState(2);
   const [repairs, setRepairs] = useState(2);
+  const [timeoutSeconds, setTimeoutSeconds] = useState(180);
   const [model, setModel] = useState('qwen2.5-coder:7b');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -103,13 +125,37 @@ function App() {
   const socketRef = useRef<WebSocket | null>(null);
   const editorRef = useRef<any>(null);
   const autoOpenReviewForRun = useRef(false);
+  const initialRunRestore = useRef(false);
 
   function navigate(next: typeof view) {
     autoOpenReviewForRun.current = false;
     setView(next);
+    if (next === 'workflow') setSidePanelOpen(false);
   }
 
-  const refreshHistory = useCallback(async () => { try { setHistory(await api<any[]>('/runs')); } catch (e) { setError((e as Error).message); } }, []);
+  useEffect(() => { localStorage.setItem('smarttest-theme', themeMode); }, [themeMode]);
+  useEffect(() => {
+    const media = window.matchMedia?.('(prefers-color-scheme: dark)');
+    if (!media) return;
+    const update = () => setSystemDark(media.matches);
+    media.addEventListener?.('change', update);
+    return () => media.removeEventListener?.('change', update);
+  }, []);
+
+  const refreshHistory = useCallback(async () => {
+    try {
+      const rows = await api<any[]>('/runs');
+      setHistory(rows);
+      const restoreOnStartup = !initialRunRestore.current;
+      initialRunRestore.current = true;
+      if (restoreOnStartup && !runId) {
+        const current = rows.find(item => ['running', 'queued', 'pending'].includes(String(item.status).toLowerCase()));
+        if (current) {
+          setRunId(current.id); setProject(current.project); setView('workflow'); setSidePanelOpen(false); setBusy(true);
+        }
+      }
+    } catch (e) { setError((e as Error).message); }
+  }, [runId]);
   const refreshRun = useCallback(async (id: string) => {
     try {
       const data = await api<Run>(`/runs/${id}`); setRun(data);
@@ -129,7 +175,7 @@ function App() {
   }, [refreshHistory, selectedId]);
 
   useEffect(() => {
-    api<{ repo_root: string }>('/health').then(result => { setRepoRoot(result.repo_root); if (!project) setProject(result.repo_root); }).catch(e => setError(`Backend indisponible: ${(e as Error).message}`));
+    api<{ repo_root: string }>('/health').then(result => { setBackendStatus('ready'); setRepoRoot(result.repo_root); if (!project) setProject(result.repo_root); }).catch(e => { setBackendStatus('offline'); setError(`Backend indisponible: ${(e as Error).message}`); });
     refreshHistory();
   }, [refreshHistory]);
 
@@ -171,8 +217,8 @@ function App() {
   async function createRun() {
     setError(''); setNotice(''); setBusy(true); setRun(null); setRunId(null); setSelectedId(null); setPreview(null); autoOpenReviewForRun.current = true;
     try {
-      const created = await api<{ run_id: string }>('/runs', { method: 'POST', body: JSON.stringify({ project, model, iterations, repair_attempts: repairs }) });
-      setRunId(created.run_id); setView('workflow'); setNotice(`Run ${created.run_id} démarré sur les agents réels.`); refreshHistory();
+      const created = await api<{ run_id: string }>('/runs', { method: 'POST', body: JSON.stringify({ project, model, iterations, repair_attempts: repairs, timeout: timeoutSeconds }) });
+      setRunId(created.run_id); setView('workflow'); setSidePanelOpen(false); setPanel('events'); setPanelOpen(true); setNotice(`Run ${created.run_id} démarré sur les agents réels.`); refreshHistory();
     } catch (e) { autoOpenReviewForRun.current = false; setBusy(false); setError((e as Error).message); }
   }
   async function openLocalProject() {
@@ -191,7 +237,7 @@ function App() {
     } catch (e) { setError((e as Error).message); }
     finally { setCloneBusy(false); }
   }
-  async function loadRun(id: string) { autoOpenReviewForRun.current = false; setError(''); setSelectedId(null); setPreview(null); setRunId(id); setBusy(false); const data = await api<Run>(`/runs/${id}`); setRun(data); setProject(data.project); setView(data.proposals?.length ? 'review' : 'workflow'); }
+  async function loadRun(id: string) { autoOpenReviewForRun.current = false; setError(''); setSelectedId(null); setPreview(null); setRunId(id); setBusy(false); const data = await api<Run>(`/runs/${id}`); setRun(data); setProject(data.project); const next = data.proposals?.length ? 'review' : 'workflow'; setView(next); if (next === 'workflow') setSidePanelOpen(false); }
   async function loadExecutionResults(id = runId) {
     if (!id) { setError('Sélectionnez un run pour consulter ses résultats.'); return; }
     try {
@@ -223,7 +269,7 @@ function App() {
   async function runPreview(all = false) {
     if (!runId) return;
     setBusy(true); setError(''); setPreview(null);
-    try { const data = await api<any>(`/runs/${runId}/preview`, { method: 'POST', body: JSON.stringify({ test_ids: all ? proposalList.filter(p => p.decision !== 'rejected').map(p => p.id) : [selectedId] }) }); setPreview(data); setPanel('results'); setPanelOpen(true); setNotice('Résultat pytest enregistré dans l’historique de ce run.'); }
+    try { const body: Record<string, unknown> = { test_ids: all ? proposalList.filter(p => p.decision !== 'rejected').map(p => p.id) : [selectedId] }; if (!all && selected && edited !== selected.proposed_code) body.code = edited; const data = await api<any>(`/runs/${runId}/preview`, { method: 'POST', body: JSON.stringify(body) }); setPreview(data); setPanel('results'); setPanelOpen(true); setNotice('Résultat pytest enregistré dans l’historique de ce run.'); }
     catch (e) { setError((e as Error).message); }
     finally { setBusy(false); }
   }
@@ -240,30 +286,35 @@ function App() {
     { label: 'Accepter le test sélectionné', action: () => selected && decide(selected.id, 'accepted') },
     { label: 'Refuser le test sélectionné', action: () => selected && decide(selected.id, 'rejected') },
     { label: 'Exécuter la preview Docker', action: () => runPreview(false) }, { label: 'Appliquer les tests acceptés', action: applyAccepted },
-    { label: 'Afficher le workflow', action: () => navigate('workflow') }, { label: 'Afficher l’historique', action: () => navigate('history') },
+    { label: 'Afficher le workflow', action: () => navigate('workflow') }, { label: 'Afficher la couverture', action: () => navigate('coverage') },
+    { label: 'Ouvrir les paramètres', action: () => navigate('settings') }, { label: 'Afficher l’historique', action: () => navigate('history') },
     { label: 'Afficher/masquer le panneau inférieur', action: () => setPanelOpen(v => !v) },
   ].filter(item => item.label.toLowerCase().includes(commandQuery.toLowerCase()));
 
-  return <div className="app-shell">
+  return <div className={`app-shell ${theme === 'light' ? 'theme-light' : ''}`}>
     <header className="titlebar">
-      <div className="brand"><div className="brand-mark"><ShieldCheck size={17}/></div><span>smarttest<span className="brand-accent">.ai</span></span><span className="desktop-tag">DESKTOP</span></div>
-        <div className="top-tabs"><button className={view === 'dashboard' ? 'top-tab active' : 'top-tab'} onClick={() => navigate('dashboard')}>Workspace</button><button className={view === 'review' ? 'top-tab active' : 'top-tab'} onClick={() => navigate('review')}>Test Review</button><button className={view === 'workflow' ? 'top-tab active' : 'top-tab'} onClick={() => navigate('workflow')}>Workflow</button></div>
+      <button className="brand brand-button" onClick={() => navigate('dashboard')} aria-label="SmartTest-AI accueil"><BrandMark/><span>SmartTest<span className="brand-accent">.AI</span></span><span className="desktop-tag">DESKTOP</span></button>
+        <div className="top-tabs"><button className={view === 'dashboard' ? 'top-tab active' : 'top-tab'} onClick={() => navigate('dashboard')}>Workspace</button><button className={view === 'workflow' ? 'top-tab active' : 'top-tab'} onClick={() => navigate('workflow')}>Workflow</button><button className={view === 'review' ? 'top-tab active' : 'top-tab'} onClick={() => navigate('review')}>Test Review</button></div>
+      <div className="system-status" aria-label="État des services"><span className={`service-chip ${backendStatus}`}><i/>{backendStatus === 'ready' ? 'Backend prêt' : backendStatus === 'offline' ? 'Backend hors ligne' : 'Backend…'}</span><span className="service-chip unknown" title="La disponibilité Ollama n’est pas exposée par l’API desktop."><i/>Ollama · non vérifié</span><span className="service-chip unknown" title="Docker n’est contrôlé qu’au démarrage d’un workflow ou d’une preview."><i/>Docker · à vérifier</span></div>
       <button className="command-trigger" onClick={() => setCommandOpen(true)}><Search size={14}/> Rechercher une commande <kbd>Ctrl ⇧ P</kbd></button>
-      <button className="icon-button" title="Paramètres du run" onClick={() => navigate('dashboard')}><Settings2 size={16}/></button>
+      <button className="icon-button theme-toggle" title={`Thème actuel : ${themeMode}. Cliquer pour basculer clair/sombre.`} aria-label={theme === 'dark' ? 'Passer au thème clair' : 'Passer au thème sombre'} onClick={() => setThemeMode(theme === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? <Sun size={16}/> : <Moon size={16}/>}</button>
+      <button className="icon-button" title="Paramètres" aria-label="Paramètres" onClick={() => navigate('settings')}><Settings2 size={16}/></button>
     </header>
     <div className="work-area">
       <nav className="activity-bar" aria-label="Navigation">
-        <button title="Dashboard" className={view === 'dashboard' ? 'activity active' : 'activity'} onClick={() => navigate('dashboard')}><LayoutDashboard size={19}/></button>
-        <button title="Explorateur de fichiers" className={view === 'explorer' ? 'activity active' : 'activity'} onClick={() => navigate('explorer')}><Files size={19}/></button>
+        <button title="Overview" aria-label="Overview" className={view === 'dashboard' ? 'activity active' : 'activity'} onClick={() => navigate('dashboard')}><LayoutDashboard size={19}/></button>
+        <button title="Projects" aria-label="Projects" className={view === 'projects' ? 'activity active' : 'activity'} onClick={() => navigate('projects')}><Folder size={19}/></button>
+        <button title="Workspace explorer" aria-label="Workspace explorer" className={view === 'explorer' ? 'activity active' : 'activity'} onClick={() => navigate('explorer')}><Files size={19}/></button>
         <button title="Test Review" className={view === 'review' ? 'activity active' : 'activity'} onClick={() => navigate('review')}><Code2 size={19}/>{proposalList.filter(p => p.decision === 'pending' && p.status !== 'unchanged').length > 0 && <i/>}</button>
-        <button title="Workflow multi-agent" className={view === 'workflow' ? 'activity active' : 'activity'} onClick={() => navigate('workflow')}><Activity size={19}/></button>
-        <button title="Test Execution Results" className={view === 'executions' ? 'activity active' : 'activity'} onClick={() => loadExecutionResults()}><CheckCheck size={19}/></button>
-        <button title="Historique des runs" className={view === 'history' ? 'activity active' : 'activity'} onClick={() => { navigate('history'); refreshHistory(); }}><History size={19}/></button>
-        <div className="activity-spacer"/><button title="Aide" className="activity"><CircleHelp size={18}/></button>
+        <button title="AI Workflow" aria-label="AI Workflow" className={view === 'workflow' ? 'activity active' : 'activity'} onClick={() => navigate('workflow')}><Activity size={19}/></button>
+        <button title="Test Execution Results" aria-label="Test Results" className={view === 'executions' ? 'activity active' : 'activity'} onClick={() => loadExecutionResults()}><CheckCheck size={19}/></button>
+        <button title="Coverage Analytics" aria-label="Coverage Analytics" className={view === 'coverage' ? 'activity active' : 'activity'} onClick={() => navigate('coverage')}><Activity size={19}/></button>
+        <button title="Historique des runs" aria-label="History" className={view === 'history' ? 'activity active' : 'activity'} onClick={() => { navigate('history'); refreshHistory(); }}><History size={19}/></button>
+        <div className="activity-spacer"/><button title={sidePanelOpen ? 'Rétracter le panneau latéral' : 'Afficher le panneau latéral'} aria-label={sidePanelOpen ? 'Rétracter le panneau latéral' : 'Afficher le panneau latéral'} className="activity panel-toggle" onClick={() => setSidePanelOpen(value => !value)}>{sidePanelOpen ? <ChevronLeft size={17}/> : <ChevronRight size={17}/>}</button><button title="Settings" aria-label="Settings" className={view === 'settings' ? 'activity active' : 'activity'} onClick={() => navigate('settings')}><Settings2 size={18}/></button>
       </nav>
-      <aside className="side-panel">
-        <div className="side-heading"><span>{view === 'explorer' ? 'EXPLORATEUR' : view === 'history' ? 'HISTORIQUE' : view === 'review' ? 'PROPOSITIONS' : 'SMARTTEST-AI'}</span><button className="tiny-icon" title="Actualiser" onClick={() => runId ? refreshRun(runId) : refreshHistory()}><RefreshCw size={13}/></button></div>
-        {view === 'history' ? <div className="history-list">{history.map(item => <button className="history-row" key={item.id} onClick={() => loadRun(item.id)}><span className={`status-dot ${item.status}`}/><span><b>{PathName(item.project)}</b><small>{item.id} · {item.status}</small></span></button>)}{!history.length && <div className="empty-small">Aucun run enregistré.</div>}</div> : view === 'review' ? <>
+      <aside className={`side-panel ${sidePanelOpen ? '' : 'side-panel-collapsed'}`}>
+        <div className="side-heading"><span>{view === 'explorer' ? 'WORKSPACE' : view === 'history' ? 'HISTORY' : view === 'review' ? 'PROPOSALS' : view === 'projects' ? 'PROJECTS' : 'SMARTTEST-AI'}</span><button className="tiny-icon" title="Actualiser" onClick={() => runId ? refreshRun(runId) : refreshHistory()}><RefreshCw size={13}/></button></div>
+        {view === 'projects' ? <ProjectSidebar project={project} history={history} onSelect={(path: string) => { setProject(path); navigate('dashboard'); }} /> : view === 'history' ? <div className="history-list">{history.map(item => <button className="history-row" key={item.id} onClick={() => loadRun(item.id)}><span className={`status-dot ${item.status}`}/><span><b>{PathName(item.project)}</b><small>{item.id} · {item.status}</small></span></button>)}{!history.length && <div className="empty-small">Aucun run enregistré.</div>}</div> : view === 'review' ? <>
           <div className="review-toolbar"><div className="search-box"><Search size={13}/><input placeholder="Filtrer les tests" value={query} onChange={e => setQuery(e.target.value)}/></div><button className="tiny-icon" title="Accepter toutes les propositions" onClick={() => decideAll('accepted')}><CheckCheck size={14}/></button></div>
           <div className="proposal-list">{filtered.map(item => <button key={item.id} className={selectedId === item.id ? 'proposal-row selected' : 'proposal-row'} onClick={() => { setSelectedId(item.id); setEdited(item.proposed_code); setActiveTab('diff'); }}><span className={`proposal-icon ${item.status}`}><FileCode2 size={15}/></span><span className="proposal-info"><b>{item.name}</b><small>{item.target} · {testTypeLabel(item.test_type)}</small></span><span className={`mini-state ${item.decision}`}>{item.decision === 'pending' ? item.status : item.decision}</span></button>)}{!filtered.length && <div className="empty-small">Les propositions agents apparaîtront ici après le run.</div>}</div>
            <div className="side-bottom"><button className="side-action" onClick={() => decideAll('accepted')}><Check size={14}/> Tout accepter</button><button className="side-action" onClick={() => decideAll('rejected')}><X size={14}/> Tout refuser</button></div>
@@ -278,17 +329,20 @@ function App() {
       <main className="main-column">
         {error && <div className="alert error-alert"><AlertCircle size={15}/><span>{error}</span><button onClick={() => setError('')}><X size={14}/></button></div>}
         {notice && <div className="alert notice-alert"><Check size={15}/><span>{notice}</span><button onClick={() => setNotice('')}><X size={14}/></button></div>}
-        {view === 'dashboard' && <Dashboard project={project} setProject={setProject} model={model} setModel={setModel} iterations={iterations} setIterations={setIterations} repairs={repairs} setRepairs={setRepairs} busy={busy} run={run} onRun={createRun} onCancel={cancelRun} onOpenRun={loadRun} history={history} onOpenLocal={openLocalProject} cloneUrl={cloneUrl} setCloneUrl={setCloneUrl} onClone={cloneGitHubProject} cloneBusy={cloneBusy} />}
+        {view === 'dashboard' && <Dashboard project={project} setProject={setProject} model={model} setModel={setModel} iterations={iterations} setIterations={setIterations} repairs={repairs} setRepairs={setRepairs} timeout={timeoutSeconds} setTimeout={setTimeoutSeconds} theme={themeMode} setTheme={setThemeMode} busy={busy} run={run} steps={currentSteps} onRun={createRun} onCancel={cancelRun} onOpenRun={loadRun} onOpenWorkflow={() => navigate('workflow')} history={history} onOpenLocal={openLocalProject} cloneUrl={cloneUrl} setCloneUrl={setCloneUrl} onClone={cloneGitHubProject} cloneBusy={cloneBusy} />}
+        {view === 'projects' && <ProjectsView project={project} history={history} onOpenLocal={openLocalProject} cloneUrl={cloneUrl} setCloneUrl={setCloneUrl} onClone={cloneGitHubProject} cloneBusy={cloneBusy} onSelect={(path: string) => { setProject(path); navigate('dashboard'); }} />}
+        {view === 'coverage' && <CoverageView run={run} history={history} onOpenHistory={() => navigate('history')} />}
+        {view === 'settings' && <SettingsView theme={themeMode} setTheme={setThemeMode} model={model} setModel={setModel} iterations={iterations} setIterations={setIterations} repairs={repairs} setRepairs={setRepairs} timeout={timeoutSeconds} setTimeout={setTimeoutSeconds} backendStatus={backendStatus} />}
         {view === 'review' && <section className="editor-workspace">
           <div className="breadcrumb"><span>Test Review</span><ChevronRight size={13}/><b>{selected?.target || 'Aucune proposition sélectionnée'}</b>{selected && <span className={`state-badge ${selected.status}`}>{statusText[selected.status] || selected.status}</span>}</div>
           <div className="editor-tabs"><button className={activeTab === 'diff' ? 'editor-tab active' : 'editor-tab'} onClick={() => setActiveTab('diff')}><Code2 size={14}/> Diff Review</button>{openedFile && <button className={activeTab === 'file' ? 'editor-tab active' : 'editor-tab'} onClick={() => setActiveTab('file')}><FileCode2 size={14}/> {openedFile.path}</button>}<div className="editor-tab-actions"><span className="readonly-note">Prévisualisation isolée · aucun fichier modifié</span><button className="icon-button compact" title="Lancer preview du test sélectionné" disabled={!selected || busy} onClick={() => runPreview(false)}><Play size={14}/></button></div></div>
-          <div className="editor-body">{activeTab === 'diff' && selected ? <DiffEditor height="100%" language="python" theme="vs-dark" original={selected.original_code || '# Nouveau test — aucun contenu existant'} modified={edited} onMount={editor => { editorRef.current = editor; editor.getModifiedEditor().onDidChangeModelContent(() => setEdited(editor.getModifiedEditor().getValue())); }} options={{ readOnly: false, renderSideBySide: true, minimap: { enabled: false }, fontSize: 13, scrollBeyondLastLine: false, automaticLayout: true, originalEditable: false, wordWrap: 'on', padding: { top: 12 } }} /> : activeTab === 'file' && openedFile ? <Editor height="100%" language={openedFile.path.endsWith('.py') ? 'python' : 'plaintext'} theme="vs-dark" value={openedFile.content} options={{ readOnly: true, minimap: { enabled: false }, fontSize: 13, automaticLayout: true }} /> : <div className="empty-editor"><Code2 size={30}/><h3>{proposalList.length ? 'Sélectionne un test à inspecter' : 'Revue en attente du pipeline'}</h3><p>Le candidat, son contexte d'exécution et les décisions seront présentés ici.</p></div>}</div>
-          {selected && <div className="review-footer"><div className="review-reason"><span className="footer-label">SOURCE & VALIDATION</span><span>{run?.report?.critic?.feedback?.find((item: string) => item.includes(selected.name)) || `Proposition ${statusText[selected.status]?.toLowerCase() || selected.status} par SmartTest-AI.`}</span><small>{selected.decision === 'accepted' ? 'Accepté · en attente de Apply' : selected.decision === 'rejected' ? 'Refusé · sera ignoré' : 'La réussite des tests ne vaut pas acceptation automatique.'}</small></div><div className="review-buttons"><button className="button danger-ghost" onClick={() => decide(selected.id, 'rejected')}><ThumbsDown size={14}/> Refuser</button><button className="button accept-button" onClick={() => decide(selected.id, 'accepted')}><ThumbsUp size={14}/> Accepter</button><button className="button primary-button" disabled={busy || !proposalList.some(item => item.decision === 'accepted')} onClick={applyTests}><CheckCheck size={14}/> Appliquer les tests acceptés ({proposalList.filter(item => item.decision === 'accepted').length})</button></div></div>}
+          <div className="editor-body">{activeTab === 'diff' && selected ? <DiffEditor height="100%" language="python" theme={theme === 'light' ? 'vs' : 'vs-dark'} original={selected.original_code || '# Nouveau test — aucun contenu existant'} modified={edited} onMount={editor => { editorRef.current = editor; editor.getModifiedEditor().onDidChangeModelContent(() => { setEdited(editor.getModifiedEditor().getValue()); setPreview(null); }); }} options={{ readOnly: false, renderSideBySide: true, minimap: { enabled: false }, fontSize: 13, scrollBeyondLastLine: false, automaticLayout: true, originalEditable: false, wordWrap: 'on', padding: { top: 12 } }} /> : activeTab === 'file' && openedFile ? <Editor height="100%" language={openedFile.path.endsWith('.py') ? 'python' : 'plaintext'} theme={theme === 'light' ? 'vs' : 'vs-dark'} value={openedFile.content} options={{ readOnly: true, minimap: { enabled: false }, fontSize: 13, automaticLayout: true }} /> : <div className="empty-editor"><Code2 size={30}/><h3>{proposalList.length ? 'Sélectionne un test à inspecter' : 'Revue en attente du pipeline'}</h3><p>Le candidat, son contexte d'exécution et les décisions seront présentés ici.</p></div>}</div>
+          {selected && <div className="review-footer"><div className="review-reason"><span className="footer-label">SOURCE & VALIDATION</span><span>{run?.report?.critic?.feedback?.find((item: string) => item.includes(selected.name)) || `Proposition ${statusText[selected.status]?.toLowerCase() || selected.status} par SmartTest-AI.`}</span><small>{edited !== selected.proposed_code ? preview?.exit_code === 0 ? 'Édition testée avec succès; toute modification suivante réinitialise cette preuve.' : 'Édition modifiée : exécute la preview avant de pouvoir accepter.' : proposalHasPassingEvidence(run, selected) ? 'Critic approuvé · test généré passé · revue humaine requise.' : 'Acceptation bloquée : run, Critic et résultat réussi requis.'}</small></div><div className="review-buttons"><button className="button danger-ghost" onClick={() => decide(selected.id, 'rejected')}><ThumbsDown size={14}/> Refuser</button><button className="button accept-button" disabled={edited !== selected.proposed_code ? preview?.exit_code !== 0 : !proposalHasPassingEvidence(run, selected)} title={edited !== selected.proposed_code ? preview?.exit_code !== 0 ? 'Lance une preview réussie du code modifié avant acceptation.' : undefined : !proposalHasPassingEvidence(run, selected) ? 'Acceptation bloquée tant que le Critic et pytest ne valident pas ce test.' : undefined} onClick={() => decide(selected.id, 'accepted')}><ThumbsUp size={14}/> Accepter</button><button className="button primary-button" disabled={busy || !proposalList.some(item => item.decision === 'accepted')} onClick={applyTests}><CheckCheck size={14}/> Appliquer les tests acceptés ({proposalList.filter(item => item.decision === 'accepted').length})</button></div></div>}
         </section>}
-        {view === 'workflow' && <Workflow run={run} steps={currentSteps} busy={busy} onCancel={cancelRun} onOpenReview={() => navigate('review')} />}
+        {view === 'workflow' && <AIWorkflowView run={run} steps={currentSteps} busy={busy} onCancel={cancelRun} onOpenReview={() => navigate('review')} />}
         {view === 'history' && <HistoryView history={history} onOpen={loadRun} onOpenResults={loadExecutionResults} />}
         {view === 'executions' && <ExecutionResultsView run={run} records={executionResults} selectedId={selectedExecutionId} onSelect={setSelectedExecutionId} proposals={proposalList} onRefresh={() => loadExecutionResults()} onDecision={async (id: string, decision: string) => { await decide(id, decision); }} onReview={(id: string) => { setSelectedId(id); const item = proposalList.find(p => p.id === id); if (item) setEdited(item.proposed_code); navigate('review'); }} />}
-        {view === 'explorer' && <section className="file-workspace"><div className="breadcrumb"><span>Explorer</span><ChevronRight size={13}/><b>{openedFile?.path || 'Workspace files'}</b></div><div className="editor-body">{openedFile ? <Editor height="100%" language={openedFile.path.endsWith('.py') ? 'python' : 'plaintext'} theme="vs-dark" value={openedFile.content} options={{ readOnly: true, minimap: { enabled: false }, fontSize: 13, automaticLayout: true }} /> : <div className="empty-editor"><Files size={30}/><h3>Explorateur du projet</h3><p>Choisis un fichier dans le panneau de gauche.</p></div>}</div></section>}
+        {view === 'explorer' && <section className="file-workspace"><div className="breadcrumb"><span>Workspace</span><ChevronRight size={13}/><b>{openedFile?.path || 'Workspace files'}</b></div><div className="editor-body">{openedFile ? <Editor height="100%" language={openedFile.path.endsWith('.py') ? 'python' : 'plaintext'} theme={theme === 'light' ? 'vs' : 'vs-dark'} value={openedFile.content} options={{ readOnly: true, minimap: { enabled: false }, fontSize: 13, automaticLayout: true }} /> : <div className="empty-editor"><Files size={30}/><h3>Explorateur du projet</h3><p>Choisis un fichier dans le panneau de gauche.</p></div>}</div></section>}
         {panelOpen && <section className="bottom-panel"><div className="panel-heading"><div className="panel-tabs"><button className={panel === 'terminal' ? 'panel-tab active' : 'panel-tab'} onClick={() => setPanel('terminal')}><Terminal size={13}/> TERMINAL</button><button className={panel === 'events' ? 'panel-tab active' : 'panel-tab'} onClick={() => setPanel('events')}><Activity size={13}/> ÉVÉNEMENTS</button><button className={panel === 'results' ? 'panel-tab active' : 'panel-tab'} onClick={() => setPanel('results')}><CheckCheck size={13}/> RÉSULTATS</button><button className={panel === 'critic' ? 'panel-tab active' : 'panel-tab'} onClick={() => setPanel('critic')}><ShieldCheck size={13}/> CRITIQUE</button></div><button className="tiny-icon" title="Masquer le panneau (Ctrl+J)" onClick={() => setPanelOpen(false)}><X size={14}/></button></div>
           <div className="panel-content">{panel === 'terminal' && <pre className="terminal-output">{run?.logs || 'Sortie du processus SmartTest-AI en attente…'}{busy && <span className="cursor"> ▋</span>}</pre>}{panel === 'events' && <div className="event-feed">{[...activeEvents].reverse().map((event, index) => <div className="event-row" key={`${event.timestamp}-${index}`}><span className={`event-mark ${event.status}`}/><time>{event.timestamp ? new Date(event.timestamp).toLocaleTimeString() : '--:--'}</time><b>{nodeLabel[event.node] || event.node}</b><span>{event.detail || event.output_summary?.execution_status as string || event.status}</span></div>)}</div>}{panel === 'results' && <div className="result-panel-content">{preview ? <><ExecutionSummary result={preview}/><button className="button primary-button" onClick={() => loadExecutionResults()}><History size={13}/> Voir tous les résultats sauvegardés</button></> : run?.report?.execution ? <><ExecutionSummary result={{...run.report.execution, coverage: run.report.coverage_after}}/><button className="button primary-button" onClick={() => loadExecutionResults()}><History size={13}/> Ouvrir Test Execution Results</button></> : <p className="empty-small">Aucun résultat de preview ou de run.</p>}</div>}{panel === 'critic' && <pre className="result-output">{run?.critic_responses?.join('\n\n---\n\n') || JSON.stringify(run?.report?.critic || {}, null, 2)}</pre>}</div>
         </section>}
@@ -305,10 +359,40 @@ function App() {
 
 function PathName(value: string) { return value ? value.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || value : '—'; }
 
+function BrandMark() {
+  return <span className="brand-mark" aria-hidden="true"><svg viewBox="0 0 36 36" role="img"><path d="M18 3.5 30.5 10.7v14.6L18 32.5 5.5 25.3V10.7L18 3.5Z"/><path d="M12 18.3 16 22l8.4-9"/><circle cx="18" cy="7" r="1.2"/><circle cx="28" cy="13" r="1.1"/><circle cx="8" cy="23" r="1.1"/></svg></span>;
+}
+
 function Dashboard(props: any) {
-  return <div className="dashboard-scroll"><div className="welcome-line"><div><span className="eyebrow">TEST INTELLIGENCE WORKSPACE</span><h1>Bonjour, <em>SmartTest</em></h1><p>Pilote les agents, inspecte les propositions et décide ce qui entre dans ton projet.</p></div><div className="welcome-glyph"><ShieldCheck size={54}/><span className="orbit orbit-one"/><span className="orbit orbit-two"/></div></div>
+  const records = [...props.history];
+  if (props.run && !records.some((item: any) => item.id === props.run.id)) {
+    const report = props.run.report || {};
+    records.unshift({ id: props.run.id, project: props.run.project, status: props.run.status, created_at: report.created_at, summary: {
+      coverage_after: report.coverage_after, generated_tests: report.critic?.test_functions,
+      generated_passed: report.critic?.generated_tests_passed, generated_failed: report.critic?.generated_tests_failed,
+    } });
+  }
+  const known = (key: string) => records.map((item: any) => item.summary?.[key]).filter((value: unknown) => typeof value === 'number' && Number.isFinite(value)) as number[];
+  const averageCoverage = known('coverage_after');
+  const totals = (key: string) => known(key).reduce((sum, value) => sum + value, 0);
+  const coverageMean = averageCoverage.length ? averageCoverage.reduce((sum, value) => sum + value, 0) / averageCoverage.length : null;
+  const agentRows = [
+    ['analyst', 'Analyste'], ['generator', 'Générateur'], ['validation', 'Exécuteur'], ['critic', 'Critique'],
+  ].map(([node, label]) => {
+    const event = [...(props.steps || [])].reverse().find((item: EventItem) => item.node === node);
+    return { node, label, state: event ? workflowEventStatus(event.status) : 'pending', duration: event?.duration_seconds };
+  });
+  return <div className="dashboard-scroll"><div className="welcome-line"><div><span className="eyebrow"><span className="live-dot"/> TEST INTELLIGENCE WORKSPACE</span><h1>Build confidence<br/><em>with every test.</em></h1><p>Un workspace agentique pour analyser le code, générer des tests, les exécuter et réparer les échecs.</p><div className="hero-actions"><button className="button primary-button" onClick={props.onOpenLocal}><Plus size={15}/> Nouveau projet</button><button className="button secondary-button" onClick={() => props.onOpenWorkflow?.()}><Activity size={15}/> Ouvrir le workflow</button></div></div><div className="welcome-glyph"><BrandMark/><span className="orbit orbit-one"/><span className="orbit orbit-two"/><span className="glyph-caption">LOCAL AGENT RUNTIME</span></div></div>
+    <section className="dashboard-stats" aria-label="Statistiques réelles de l'historique">
+      <article><span>PROJETS</span><b>{new Set(records.map((item: any) => item.project).filter(Boolean)).size}</b><small>dans l’historique local</small></article>
+      <article><span>RUNS</span><b>{records.length}</b><small>persistés</small></article>
+      <article><span>TESTS GÉNÉRÉS</span><b>{known('generated_tests').length ? totals('generated_tests') : '—'}</b><small>{known('generated_tests').length ? 'rapports exploitables' : 'données absentes'}</small></article>
+      <article><span>RÉUSSIS · ÉCHOUÉS</span><b><i className="stat-pass">{known('generated_passed').length ? totals('generated_passed') : '—'}</i><i className="stat-separator"> / </i><i className="stat-fail">{known('generated_failed').length ? totals('generated_failed') : '—'}</i></b><small>tests générés rapportés</small></article>
+      <article><span>COUVERTURE MOYENNE</span><b>{coverageMean === null ? '—' : `${coverageMean.toFixed(1)}%`}</b><small>{averageCoverage.length ? `sur ${averageCoverage.length} run(s) mesurés` : 'aucune mesure disponible'}</small></article>
+    </section>
+    <section className="dashboard-agents"><div className="section-title"><div><span className="eyebrow">ÉTAT DES AGENTS</span><h2>Pipeline multi-agent</h2></div><button className="text-button" onClick={() => props.onOpenWorkflow?.()}>Ouvrir le workflow <ChevronRight size={14}/></button></div><div className="dashboard-agent-list">{agentRows.map((agent, index) => <div className="dashboard-agent" key={agent.node}><span className={`agent-indicator ${agent.state}`}>{agent.state === 'running' ? <LoaderCircle size={14} className="spin"/> : agent.state === 'completed' ? <Check size={14}/> : agent.state === 'failed' ? <X size={14}/> : <span>{String(index + 1).padStart(2, '0')}</span>}</span><div><b>{agent.label}</b><small>{agent.state === 'completed' ? 'Terminé' : agent.state === 'running' ? 'En cours' : agent.state === 'failed' ? 'Erreur' : 'En attente d’événement'}</small></div>{typeof agent.duration === 'number' && <code>{agent.duration.toFixed(2)} s</code>}</div>)}</div></section>
     <div className="dashboard-grid"><section className="run-config"><div className="section-title"><div><span className="eyebrow">NOUVELLE EXÉCUTION</span><h2>Configurer le workflow</h2></div><span className="local-pill"><i/> LOCAL</span></div>
-      <label className="field-label">Projet Python</label><div className="project-input"><Folder size={16}/><input aria-label="Projet Python" value={props.project} onChange={e => props.setProject(e.target.value)} placeholder="C:\\chemin\\vers\\projet"/></div>
+      <label className="field-label">Projet Python · moteur d'exécution disponible</label><div className="project-input"><Folder size={16}/><input aria-label="Projet Python" value={props.project} onChange={e => props.setProject(e.target.value)} placeholder="C:\\chemin\\vers\\projet"/></div>
       <div className="project-source-actions"><button className="button secondary-button" onClick={props.onOpenLocal}><Folder size={13}/> Open Local Project</button><div className="github-clone-control"><input aria-label="URL GitHub public" value={props.cloneUrl} onChange={e => props.setCloneUrl(e.target.value)} placeholder="https://github.com/owner/repository"/><button className="button secondary-button" disabled={props.cloneBusy || !props.cloneUrl.trim()} onClick={props.onClone}>{props.cloneBusy ? <LoaderCircle size={13} className="spin"/> : <Code2 size={13}/>} Clone from GitHub</button></div></div>
       <div className="field-row"><div><label className="field-label">Modèle Ollama</label><div className="select-wrap"><select value={props.model} onChange={e => props.setModel(e.target.value)}><option>qwen2.5-coder:7b</option><option>qwen2.5-coder:14b</option><option>deepseek-coder:6.7b</option><option>codellama:7b</option></select><ChevronDown size={14}/></div></div><div><label className="field-label">Itérations</label><div className="number-control"><button aria-label="Diminuer itérations" onClick={() => props.setIterations(Math.max(1, props.iterations - 1))}>−</button><span>{props.iterations}</span><button aria-label="Augmenter itérations" onClick={() => props.setIterations(Math.min(5, props.iterations + 1))}>+</button></div></div><div><label className="field-label">Réparations</label><div className="number-control"><button aria-label="Diminuer réparations" onClick={() => props.setRepairs(Math.max(0, props.repairs - 1))}>−</button><span>{props.repairs}</span><button aria-label="Augmenter réparations" onClick={() => props.setRepairs(Math.min(5, props.repairs + 1))}>+</button></div></div></div>
       <div className="pipeline-hint"><div className="pipeline-node"><span>01</span><b>Analyste</b></div><i/><div className="pipeline-node"><span>02</span><b>Génération</b></div><i/><div className="pipeline-node"><span>03</span><b>Docker</b></div><i/><div className="pipeline-node"><span>04</span><b>Critique</b></div></div>
@@ -320,24 +404,50 @@ function Dashboard(props: any) {
   </div>;
 }
 
-function Workflow({ run, steps, busy, onCancel, onOpenReview }: any) {
-  const summary = run?.report || {};
-  return <section className="workflow-page"><div className="page-heading"><div><span className="eyebrow">AGENT ORCHESTRATION</span><h1>Workflow <em>multi-agent</em></h1><p>Étapes, transmissions et preuves issues du pipeline LangGraph existant.</p></div>{busy && <button className="button danger-ghost" onClick={onCancel}><Square size={13}/> Interrompre</button>}</div>
-    <div className="workflow-summary"><div><span>ÉTAT DU RUN</span><b className={`run-status ${run?.status || 'pending'}`}>{run?.status || 'En préparation'}</b></div><div><span>COUVERTURE</span><b>{summary.coverage_after != null ? `${Number(summary.coverage_after).toFixed(1)}%` : '—'}</b></div><div><span>TESTS GÉNÉRÉS</span><b>{summary.critic?.test_functions ?? '—'}</b></div><div><span>CRITIQUE</span><b>{summary.critic?.score ?? '—'}{summary.critic?.score != null ? '/100' : ''}</b></div></div>
-    <div className="workflow-content"><div className="timeline">{steps.map((step: EventItem, index: number) => { const state = workflowEventStatus(step.status); return <article className="timeline-row" key={`${step.node}-${step.iteration}-${index}`}><div className="timeline-track"><span className={`timeline-node ${state}`}>{state === 'running' ? <LoaderCircle size={15} className="spin"/> : state === 'completed' ? <Check size={14}/> : state === 'failed' ? <X size={14}/> : <Clock3 size={13}/>}</span>{index < steps.length - 1 && <i/>}</div><div className="timeline-card"><div><b>{nodeLabel[step.node] || step.node}</b><span className={`mini-state ${state}`}>{workflowEventLabel(step)}</span></div><p>{step.role || step.detail || `Étape ${step.node} du graphe LangGraph.`}</p><small>{step.output_summary ? JSON.stringify(step.output_summary) : step.detail || `Itération ${step.iteration ?? 0}`}</small></div></article>; })}{!steps.length && <div className="empty-editor"><Activity size={28}/><h3>Aucune étape pour l’instant</h3><p>Lance un run pour suivre les vrais agents et leurs événements.</p></div>}</div>
-      <aside className="workflow-evidence"><h3>Preuves du run</h3><div className="evidence-item"><span>Problem Ledger</span><b>{run?.ledger?.length ?? 0} problème(s)</b></div><div className="evidence-item"><span>Historique itérations</span><b>{run?.iteration_history?.length ?? 0}</b></div><div className="evidence-item"><span>Ollama / Docker</span><b>{run?.report?.configuration?.model || 'qwen2.5-coder:7b'} · {run?.report?.execution?.execution_status || '—'}</b></div><OllamaCallEvidence calls={summary.llm_usage?.calls || []}/><div className="evidence-item"><span>Raison d’arrêt</span><b>{summary.stop_reason || '—'}</b></div>{run?.proposals?.length > 0 && <button className="button primary-button full-button" onClick={onOpenReview}><Code2 size={14}/> Examiner les propositions</button>}</aside></div>
+function ProjectSidebar({ project, history, onSelect }: any) {
+  const paths: string[] = [...new Set<string>([project, ...history.map((item: any) => item.project)].filter(Boolean))];
+  return <div className="project-list">{paths.map(path => <button className={`project-row ${path === project ? 'selected' : ''}`} key={path} onClick={() => onSelect(path)}><Folder size={15}/><span><b>{PathName(path)}</b><small>{path}</small></span></button>)}{!paths.length && <div className="empty-small">Aucun projet chargé.</div>}</div>;
+}
+
+function ProjectsView({ project, history, onOpenLocal, cloneUrl, setCloneUrl, onClone, cloneBusy, onSelect }: any) {
+  const projects = [...new Set([project, ...history.map((item: any) => item.project)].filter(Boolean))];
+  return <section className="projects-page"><div className="page-heading"><div><span className="eyebrow">PROJECT LIBRARY</span><h1>Your <em>projects</em></h1><p>Projets locaux et dépôts ouverts récemment. L’exécution multi-agent est actuellement disponible pour Python.</p></div><button className="button primary-button" onClick={onOpenLocal}><Folder size={15}/> Ouvrir un dossier</button></div>
+    <div className="project-import glass-surface"><div><span className="eyebrow">GITHUB PUBLIC</span><h2>Connect a repository</h2><p>Clone en lecture initiale, puis sélectionne le dépôt pour lancer une analyse.</p></div><div className="github-clone-control"><input aria-label="URL GitHub public" value={cloneUrl} onChange={e => setCloneUrl(e.target.value)} placeholder="https://github.com/owner/repository"/><button className="button secondary-button" disabled={cloneBusy || !cloneUrl.trim()} onClick={onClone}>{cloneBusy ? <LoaderCircle size={14} className="spin"/> : <Code2 size={14}/>} Cloner le dépôt</button></div></div>
+    <div className="project-grid">{projects.map((path: string) => { const runs = history.filter((item: any) => item.project === path); const last = runs[0]; return <button className={`project-card glass-surface ${path === project ? 'selected' : ''}`} key={path} onClick={() => onSelect(path)}><div className="project-card-top"><span className="project-logo"><BrandMark/></span><span className="compatibility-badge"><i/> Python · prêt à analyser</span></div><h2>{PathName(path)}</h2><p className="project-path">{path}</p><div className="project-card-meta"><span><b>{runs.length || 0}</b> runs</span><span>{last ? <><i className={`status-dot ${last.status}`}/>{last.status}</> : 'Jamais analysé'}</span></div><span className="project-open">Ouvrir le workspace <ChevronRight size={15}/></span></button>; })}{!projects.length && <div className="empty-state glass-surface"><BrandMark/><h2>Start with a project</h2><p>Ouvre un dossier Python local ou clone un dépôt public pour commencer.</p><button className="button primary-button" onClick={onOpenLocal}><Plus size={14}/> Ajouter un projet</button></div>}</div>
   </section>;
 }
 
-function OllamaCallEvidence({ calls }: any) {
-  return <>{calls.map((call: any, index: number) => <div className="evidence-item" key={'ollama-' + index}>
-    <span>Ollama · {call.agent}</span>
-    <b>{call.duration_seconds == null ? call.outcome : call.duration_seconds + 's · ' + (call.prompt_chars ?? 0) + ' → ' + (call.response_chars ?? 0) + ' chars'}</b>
-  </div>)}</>;
+function CoverageView({ run, history, onOpenHistory }: any) {
+  const report = run?.report || {};
+  const before = typeof report.coverage_before === 'number' ? report.coverage_before : null;
+  const after = typeof report.coverage_after === 'number' ? report.coverage_after : null;
+  const branchBefore = typeof report.branch_coverage_before === 'number' ? report.branch_coverage_before : null;
+  const branchAfter = typeof report.branch_coverage_after === 'number' ? report.branch_coverage_after : null;
+  const delta = before !== null && after !== null ? after - before : null;
+  const hasCoverage = after !== null || before !== null;
+  const files = report.coverage_after_report?.files || report.coverage_before_report?.files || {};
+  return <section className="coverage-page"><div className="page-heading"><div><span className="eyebrow">MEASURED BY COVERAGE.PY</span><h1>Coverage <em>analytics</em></h1><p>{run ? `${PathName(run.project)} · run ${run.id}` : 'Sélectionne un run récent pour consulter ses mesures.'}</p></div><button className="button secondary-button" onClick={onOpenHistory}><History size={14}/> Historique des runs</button></div>
+    {hasCoverage ? <><div className="coverage-hero glass-surface"><div className="coverage-ring" style={{ '--coverage-value': `${after ?? before}%` } as React.CSSProperties}><div><b>{(after ?? before)?.toFixed(1)}<small>%</small></b><span>lignes</span></div></div><div className="coverage-overview"><span className="eyebrow">COUVERTURE LIGNES</span><h2>{delta === null ? 'Mesure disponible' : delta > 0 ? `+${delta.toFixed(1)} points` : `${delta.toFixed(1)} points`}</h2><p>Comparaison mesurée entre les tests de référence et le meilleur résultat du workflow.</p><div className="coverage-compare"><div><span>AVANT</span><b>{before === null ? 'n/d' : `${before.toFixed(1)}%`}</b></div><div className="compare-arrow">→</div><div><span>APRÈS</span><b>{after === null ? 'n/d' : `${after.toFixed(1)}%`}</b></div><div className="compare-delta"><span>GAIN</span><b>{delta === null ? 'n/d' : `${delta > 0 ? '+' : ''}${delta.toFixed(1)} pp`}</b></div></div></div></div>
+      <div className="coverage-metrics"><article className="glass-surface"><span>BRANCHES · AVANT</span><b>{branchBefore === null ? 'Non disponible' : `${branchBefore.toFixed(1)}%`}</b><small>Mesure du run de référence</small></article><article className="glass-surface"><span>BRANCHES · APRÈS</span><b>{branchAfter === null ? 'Non disponible' : `${branchAfter.toFixed(1)}%`}</b><small>Mesure du meilleur candidat</small></article><article className="glass-surface"><span>FICHIERS INSTRUMENTÉS</span><b>{Object.keys(files).length || 'Non disponible'}</b><small>{Object.keys(files).length ? 'Détails issus du rapport coverage' : 'Le rapport détaillé par fichier n’est pas exposé pour ce run'}</small></article></div>
+      <section className="coverage-files glass-surface"><div className="section-title"><div><span className="eyebrow">SOURCE EVIDENCE</span><h2>Détail par fichier</h2></div></div>{Object.keys(files).length ? <div className="coverage-file-list">{Object.entries(files).map(([name, detail]: [string, any]) => <div className="coverage-file-row" key={name}><code>{name}</code><span>{detail.summary?.percent_covered == null ? '—' : `${Number(detail.summary.percent_covered).toFixed(1)}%`}</span><div className="coverage-bar"><i style={{ width: `${Math.max(0, Math.min(100, Number(detail.summary?.percent_covered || 0)))}%` }}/></div><small>{detail.summary?.missing_lines ?? '—'} lignes manquantes</small></div>)}</div> : <div className="inline-empty">Aucun détail par fichier n’est présent dans le rapport sauvegardé. Les valeurs manquantes restent affichées comme indisponibles.</div>}</section>
+    </> : <div className="empty-state glass-surface"><Activity size={30}/><h2>Aucune mesure de couverture</h2><p>La couverture apparaîtra ici après un run qui a pu exécuter pytest et coverage.</p><span>{history.length ? `${history.length} runs présents dans l’historique` : 'Aucun run enregistré'}</span></div>}
+  </section>;
+}
+
+function SettingsView({ theme, setTheme, model, setModel, iterations, setIterations, repairs, setRepairs, timeout, setTimeout, backendStatus }: any) {
+  return <section className="settings-page"><div className="page-heading"><div><span className="eyebrow">PREFERENCES · LOCAL</span><h1>System <em>settings</em></h1><p>Réglages reliés à l’interface et aux paramètres acceptés par le backend.</p></div><span className={`service-chip ${backendStatus}`}><i/>{backendStatus === 'ready' ? 'Backend connecté' : backendStatus === 'offline' ? 'Backend hors ligne' : 'Vérification…'}</span></div>
+    <div className="settings-layout"><div className="settings-nav glass-surface"><a href="#appearance">Apparence</a><a href="#ai-model">Modèle IA</a><a href="#execution">Exécution</a><a href="#storage">Stockage & compatibilité</a></div><div className="settings-sections">
+      <section id="appearance" className="settings-card glass-surface"><div className="settings-heading"><span className="settings-icon violet"><Sun size={17}/></span><div><h2>Appearance</h2><p>Choisis une palette adaptée à ton environnement.</p></div></div><div className="segmented-control" role="group" aria-label="Thème de l’application">{(['light', 'dark', 'system'] as const).map(value => <button key={value} className={theme === value ? 'selected' : ''} aria-pressed={theme === value} onClick={() => setTheme(value)}>{value === 'light' ? 'Clair' : value === 'dark' ? 'Sombre' : 'Système'}</button>)}</div></section>
+      <section id="ai-model" className="settings-card glass-surface"><div className="settings-heading"><span className="settings-icon blue"><Sparkles size={17}/></span><div><h2>AI Model</h2><p>Le nom du modèle est transmis au workflow local. Disponibilité Ollama non vérifiée ici.</p></div></div><label className="settings-field">Modèle Ollama<select value={model} onChange={e => setModel(e.target.value)}><option>qwen2.5-coder:7b</option><option>qwen2.5-coder:14b</option><option>deepseek-coder:6.7b</option><option>codellama:7b</option></select></label></section>
+      <section id="execution" className="settings-card glass-surface"><div className="settings-heading"><span className="settings-icon cyan"><Terminal size={17}/></span><div><h2>Workflow & execution</h2><p>Ces valeurs sont envoyées au backend à chaque nouveau run.</p></div></div><div className="settings-controls"><label className="settings-field">Itérations maximum<input type="number" min={1} max={5} value={iterations} onChange={e => setIterations(Math.max(1, Math.min(5, Number(e.target.value) || 1)))}/></label><label className="settings-field">Tentatives de réparation<input type="number" min={0} max={5} value={repairs} onChange={e => setRepairs(Math.max(0, Math.min(5, Number(e.target.value) || 0)))}/></label><label className="settings-field">Timeout des tests (secondes)<input type="number" min={1} max={1800} value={timeout} onChange={e => setTimeout(Math.max(1, Math.min(1800, Number(e.target.value) || 1)))}/></label></div></section>
+      <section id="storage" className="settings-card glass-surface"><div className="settings-heading"><span className="settings-icon green"><Database size={17}/></span><div><h2>Storage & runtime</h2><p>Les runs et décisions restent dans le stockage local du backend desktop.</p></div></div><div className="runtime-facts"><span>Backend local<b>{backendStatus === 'ready' ? 'Connecté' : backendStatus === 'offline' ? 'Indisponible' : 'Inconnu'}</b></span><span>Exécution prise en charge<b>Python · pytest · Docker</b></span><span>Autres langages<b>Détectés, exécution non disponible</b></span><span>Ollama / Docker<b>Vérifiés au lancement du workflow</b></span></div></section>
+    </div></div>
+  </section>;
 }
 
 function HistoryView({ history, onOpen, onOpenResults }: any) {
-  return <section className="history-page"><div className="page-heading"><div><span className="eyebrow">PERSISTANCE SQLITE</span><h1>Historique des <em>runs</em></h1><p>Les exécutions et décisions sont enregistrées localement.</p></div><History size={28}/></div><div className="recent-table"><div className="table-head"><span>PROJET</span><span>RUN ID</span><span>STATUT</span><span>CRÉÉ</span><span/></div>{history.map((item: any) => <div className="history-row" key={item.id}><button className="table-row" onClick={() => onOpen(item.id)}><span><Folder size={14}/>{PathName(item.project)}</span><code>{item.id}</code><span><i className={`status-dot ${item.status}`}/>{item.status}</span><span>{new Date(item.created_at).toLocaleString()}</span><ChevronRight size={14}/></button><button className="history-results-button" onClick={() => onOpenResults(item.id)}>Test results</button></div>)}{!history.length && <div className="empty-table">Aucun run trouvé dans l’historique.</div>}</div></section>;
+  const metric = (value: unknown, digits = 1) => typeof value === 'number' && Number.isFinite(value) ? value.toFixed(digits) : '—';
+  return <section className="history-page"><div className="page-heading"><div><span className="eyebrow">PERSISTANCE SQLITE</span><h1>Historique des <em>runs</em></h1><p>Les exécutions et décisions sont enregistrées localement.</p></div><History size={28}/></div><div className="history-table"><div className="history-table-head"><span>PROJET · RUN</span><span>STATUT</span><span>DATE</span><span>DURÉE</span><span>COUVERTURE AVANT → APRÈS</span><span>GÉNÉRÉS</span><span/></div>{history.map((item: any) => <div className="history-row" key={item.id}><button className="history-entry" onClick={() => onOpen(item.id)}><span className="history-project"><Folder size={14}/><b>{PathName(item.project)}</b><code>{item.id}</code></span><span className="history-status"><i className={`status-dot ${item.status}`}/>{item.status}</span><span className="history-date">{item.created_at ? new Date(item.created_at).toLocaleString() : '—'}</span><span className="history-duration">{item.summary?.duration_seconds == null ? '—' : `${Number(item.summary.duration_seconds).toFixed(1)} s`}</span><span className="history-coverage">{item.summary?.coverage_before == null || item.summary?.coverage_after == null ? '—' : `${metric(item.summary.coverage_before)}% → ${metric(item.summary.coverage_after)}%`}</span><span className="history-generated">{typeof item.summary?.generated_tests === 'number' ? item.summary.generated_tests : '—'}</span><ChevronRight size={14}/></button><button className="history-results-button" onClick={() => onOpenResults(item.id)}>Test results</button></div>)}{!history.length && <div className="empty-table">Aucun run trouvé dans l’historique.</div>}</div></section>;
 }
 
 function ExecutionSummary({ result }: { result: Record<string, any> }) {
@@ -354,8 +464,8 @@ function ExecutionResultsView({ run, records, selectedId, onSelect, proposals, o
     <div className="execution-layout"><aside className="execution-history"><h2>Exécutions</h2>{records.filter((item: ExecutionRecord) => item.run_id === run?.id).map((item: ExecutionRecord) => <button key={item.id} className={item.id === selected?.id ? 'execution-history-item active' : 'execution-history-item'} onClick={() => onSelect(item.id)}><b>{item.source === 'workflow' ? (item.artifact?.startsWith('baseline/') ? 'Tests de référence' : 'Workflow Docker') : 'Preview Docker'}</b>{item.artifact && <small>{item.artifact}</small>}<small>{new Date(item.created_at).toLocaleString()}</small><span>{item.result?.passed ?? item.result?.passed_tests ?? 0} passed · {(item.result?.failed ?? item.result?.failed_tests ?? 0) + (item.result?.errors ?? 0)} failed</span></button>)}{!records.some((item: ExecutionRecord) => item.run_id === run?.id) && <div className="empty-small">Aucun résultat enregistré pour ce run.</div>}</aside>
       <div className="execution-detail">{selected ? <><div className="execution-detail-heading"><div><h2>{selected.source === 'workflow' ? 'Résultats du workflow' : 'Preview des propositions'}</h2><span>{new Date(selected.created_at).toLocaleString()} · code de sortie {result.exit_code ?? '—'}{result.timed_out ? ' · timeout' : ''}</span></div><span className={`execution-status ${result.exit_code === 0 ? 'passed' : 'failed'}`}>{result.exit_code === 0 ? 'PASSED' : 'FAILED'}</span></div>
         <ExecutionSummary result={result}/>
-        <div className="execution-section"><h3>Détail de chaque test ({cases.length}) · {cases.filter((test: any) => test.test_type === 'unit').length} unitaires · {cases.filter((test: any) => test.test_type === 'integration').length} intégration</h3>{cases.length ? <div className="case-list">{cases.map((test: any, index: number) => { const match = test.generated ? linked.find((proposal: Proposal) => proposal.name === test.name || test.name?.startsWith(`${proposal.name}[`)) : undefined; const kind = test.generated ? 'GÉNÉRÉ' : selected?.artifact?.startsWith('baseline/') ? 'RÉFÉRENCE' : 'EXISTANT'; return <article className={`case-row ${test.status}`} key={`${test.classname || test.file || ''}-${test.name}-${index}`}><div className="case-main"><span className={`case-status ${test.status}`}>{test.status.toUpperCase()}</span><code>{test.name}</code><span>{Number(test.duration_seconds || test.duration || 0).toFixed(3)} s</span><small>{kind} · {testTypeLabel(test.test_type)}</small></div>{test.message && <pre className="case-error">{test.message}</pre>}{match && <div className="case-actions"><span>Proposition liée : {match.name}</span><button onClick={() => onReview(match.id)}>Review</button><button disabled={test.status !== 'passed'} title={test.status !== 'passed' ? 'Acceptation désactivée : le test lié n’a pas réussi.' : undefined} onClick={() => onDecision(match.id, 'accepted')}>Accept</button><button onClick={() => onDecision(match.id, 'rejected')}>Reject</button></div>}</article>; })}</div> : <p className="empty-small">Le rapport pytest ne contient pas de cas détaillés pour cette exécution.</p>}</div>
-        {selected.proposal_ids?.length > 0 && <div className="execution-section"><h3>Propositions de tests reliées</h3><div className="proposal-links">{selected.proposal_ids.map((id: string) => { const proposal = proposals.find((item: Proposal) => item.id === id); const executed = cases.find((test: any) => test.generated && (test.name === proposal?.name || test.name?.startsWith(`${proposal?.name}[`))); const acceptAllowed = executed?.status === 'passed'; return <article key={id}><b>{proposal?.name || id}</b><span>{proposal?.decision || 'pending'} · {proposal?.target || ''}</span><button onClick={() => onReview(id)}>Ouvrir Test Review</button><button disabled={!acceptAllowed} title={!acceptAllowed ? 'Acceptation disponible uniquement après réussite du test généré.' : undefined} onClick={() => onDecision(id, 'accepted')}>Accept</button><button onClick={() => onDecision(id, 'rejected')}>Reject</button></article>; })}</div></div>}
+        <div className="execution-section"><h3>Détail de chaque test ({cases.length}) · {cases.filter((test: any) => test.test_type === 'unit').length} unitaires · {cases.filter((test: any) => test.test_type === 'integration').length} intégration</h3>{cases.length ? <div className="case-list">{cases.map((test: any, index: number) => { const match = test.generated ? linked.find((proposal: Proposal) => proposal.name === test.name || test.name?.startsWith(`${proposal.name}[`)) : undefined; const kind = test.generated ? 'GÉNÉRÉ' : selected?.artifact?.startsWith('baseline/') ? 'RÉFÉRENCE' : 'EXISTANT'; const acceptAllowed = test.status === 'passed' && proposalHasPassingEvidence(run, match); return <article className={`case-row ${test.status}`} key={`${test.classname || test.file || ''}-${test.name}-${index}`}><div className="case-main"><span className={`case-status ${test.status}`}>{test.status.toUpperCase()}</span><code>{test.name}</code><span>{Number(test.duration_seconds || test.duration || 0).toFixed(3)} s</span><small>{kind} · {testTypeLabel(test.test_type)}</small></div>{test.message && <pre className="case-error">{test.message}</pre>}{match && <div className="case-actions"><span>Proposition liée : {match.name}</span><button onClick={() => onReview(match.id)}>Review</button><button disabled={!acceptAllowed} title={!acceptAllowed ? 'Acceptation bloquée : le Critic et le résultat d’exécution doivent valider le test.' : undefined} onClick={() => onDecision(match.id, 'accepted')}>Accept</button><button onClick={() => onDecision(match.id, 'rejected')}>Reject</button></div>}</article>; })}</div> : <p className="empty-small">Le rapport pytest ne contient pas de cas détaillés pour cette exécution.</p>}</div>
+        {selected.proposal_ids?.length > 0 && <div className="execution-section"><h3>Propositions de tests reliées</h3><div className="proposal-links">{selected.proposal_ids.map((id: string) => { const proposal = proposals.find((item: Proposal) => item.id === id); const executed = cases.find((test: any) => test.generated && (test.name === proposal?.name || test.name?.startsWith(`${proposal?.name}[`))); const acceptAllowed = executed?.status === 'passed' && proposalHasPassingEvidence(run, proposal); return <article key={id}><b>{proposal?.name || id}</b><span>{proposal?.decision || 'pending'} · {proposal?.target || ''}</span><button onClick={() => onReview(id)}>Ouvrir Test Review</button><button disabled={!acceptAllowed} title={!acceptAllowed ? 'Acceptation disponible seulement après réussite du test et validation du Critic.' : undefined} onClick={() => onDecision(id, 'accepted')}>Accept</button><button onClick={() => onDecision(id, 'rejected')}>Reject</button></article>; })}</div></div>}
         {result.failure_details && <div className="execution-section"><h3>Résumé des erreurs</h3><pre className="case-error">{result.failure_details}</pre></div>}{result.output && <details className="execution-section"><summary>Sortie pytest complète / traceback</summary><pre className="pytest-log">{result.output}</pre></details>}
       </> : <div className="empty-editor"><CheckCheck size={30}/><h3>Aucun résultat</h3><p>Exécutez le workflow ou une preview Docker pour créer un rapport pytest.</p></div>}</div>
     </div>

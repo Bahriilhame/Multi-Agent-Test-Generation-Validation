@@ -358,12 +358,57 @@ class SmartTestService:
                     raise HTTPException(422, "Edit exactly one pytest test function per proposal")
                 if records[0]["id"] != proposal["id"].split("::")[-1]:
                     raise HTTPException(422, "Manual edits must keep the original test name")
+                if decision == "accepted":
+                    self._require_passing_validation(run_id, proposal, records[0]["code"])
                 proposal["proposed_code"] = records[0]["code"]
                 proposal["manual_edit"] = True
+            elif decision == "accepted":
+                self._require_passing_validation(run_id, proposal, None)
             proposal["decision"] = decision
             db.execute("UPDATE proposals SET payload=? WHERE run_id=? AND test_id=?", (json.dumps(proposal, ensure_ascii=False), run_id, test_id))
         self.store.audit(run_id, "proposal_decided", {"test_id": test_id, "decision": decision, "manual": bool(code)})
         return proposal
+
+    def _require_passing_validation(self, run_id: str, proposal: dict[str, Any], code: str | None) -> None:
+        """Accept only a proposal whose exact code passed an eligible run/preview."""
+        run = self.get_run(run_id)
+        if run["status"] != "completed":
+            raise HTTPException(409, "A proposal can be accepted only after its run completes successfully.")
+        report = run.get("report") or {}
+        critic = report.get("critic") or {}
+        execution = report.get("execution") or {}
+        passed = {str(value).split("[", 1)[0].split("::")[-1] for value in
+                  [*critic.get("generated_passed_tests", []), *execution.get("generated_passed_tests", [])]}
+        failed = {str(value).split("[", 1)[0].split("::")[-1] for value in
+                  [*critic.get("generated_failed_tests", []), *execution.get("generated_failed_tests", [])]}
+        name = proposal.get("name") or proposal.get("id", "").split("::")[-1]
+        if code is None or code == proposal.get("proposed_code"):
+            if (critic.get("accepted") is True and execution.get("exit_code") == 0
+                    and name in passed and name not in failed):
+                return
+            raise HTTPException(409, "Acceptance requires a Critic-approved run where this exact generated test passed.")
+
+        fingerprint = digest(code.encode("utf-8"))
+        with self.store.connect() as db:
+            rows = db.execute(
+                "SELECT proposal_ids,payload FROM execution_results WHERE run_id=? ORDER BY created_at DESC",
+                (run_id,),
+            ).fetchall()
+        for row in rows:
+            if proposal["id"] not in json.loads(row["proposal_ids"]):
+                continue
+            result = json.loads(row["payload"])
+            fingerprints = result.get("preview_code_fingerprints", {})
+            cases = result.get("test_cases", [])
+            exact_test_passed = any(
+                (case.get("name", "").split("[", 1)[0] == name)
+                and case.get("status") == "passed"
+                for case in cases
+            )
+            if (result.get("exit_code") == 0 and fingerprints.get(proposal["id"]) == fingerprint
+                    and exact_test_passed):
+                return
+        raise HTTPException(409, "Edited test code must pass a saved preview before it can be accepted.")
 
     def apply(self, run_id: str) -> dict[str, Any]:
         run = self.get_run(run_id)
@@ -517,17 +562,40 @@ class SmartTestService:
 
     def history(self) -> list[dict[str, Any]]:
         with self.store.connect() as db:
-            return [dict(row) for row in db.execute("SELECT * FROM runs ORDER BY created_at DESC LIMIT 200")]
+            rows = [dict(row) for row in db.execute("SELECT * FROM runs ORDER BY created_at DESC LIMIT 200")]
+        for row in rows:
+            run_dir = Path(row["run_dir"]) if row.get("run_dir") else None
+            report = self.read_json(run_dir / "report.json", {}) if run_dir else {}
+            critic = report.get("critic") or {}
+            execution = report.get("execution") or {}
+            timings = report.get("timings") or {}
+            row["summary"] = {
+                "coverage_before": report.get("coverage_before"),
+                "coverage_after": report.get("coverage_after"),
+                "generated_tests": critic.get("test_functions"),
+                "generated_passed": critic.get("generated_tests_passed"),
+                "generated_failed": critic.get("generated_tests_failed"),
+                "duration_seconds": timings.get("workflow_wall_seconds", report.get("duration_seconds")),
+            }
+        return rows
 
-    def preview(self, run_id: str, test_ids: list[str] | None = None, timeout: int = 120) -> dict[str, Any]:
+    def preview(self, run_id: str, test_ids: list[str] | None = None, timeout: int = 120, code: str | None = None) -> dict[str, Any]:
         from sandbox.generic_runner import run_in_docker
         run = self.get_run(run_id)
         project = self.authorize_project(run["project"])
         selected = [p for p in run["proposals"] if p["decision"] != "rejected" and (not test_ids or p["id"] in test_ids)]
         if not selected: raise HTTPException(409, "No tests selected for preview")
+        if code is not None and len(selected) != 1:
+            raise HTTPException(422, "Edited preview accepts exactly one selected proposal.")
+        selected_code: dict[str, str] = {}
+        if code is not None:
+            parsed = parse_tests(code, selected[0]["target"])
+            if len(parsed) != 1 or parsed[0]["id"] != selected[0]["id"].split("::")[-1]:
+                raise HTTPException(422, "Edited preview must contain exactly the selected test and preserve its name.")
+            selected_code[selected[0]["id"]] = parsed[0]["code"]
         imports = list(dict.fromkeys(imp for p in selected for imp in p.get("imports", [])))
         blocks = [
-            f"class {item['class_name']}:\n{textwrap.indent(textwrap.dedent(item['proposed_code']), '    ')}" if item.get("class_name") else item["proposed_code"]
+            f"class {item['class_name']}:\n{textwrap.indent(textwrap.dedent(selected_code.get(item['id'], item['proposed_code'])), '    ')}" if item.get("class_name") else selected_code.get(item["id"], item["proposed_code"])
             for item in selected
         ]
         candidate = ("\n".join(imports) + "\n\n" if imports else "") + "\n\n".join(blocks)
@@ -536,6 +604,10 @@ class SmartTestService:
         result = run_in_docker(project, self.data_dir / "previews" / run_id / uuid.uuid4().hex, candidate,
                                timeout_seconds=max(1, min(1800, int(timeout))), image=image)
         proposal_ids = [p["id"] for p in selected]
+        result["preview_code_fingerprints"] = {
+            item["id"]: digest(selected_code.get(item["id"], item["proposed_code"]).encode("utf-8"))
+            for item in selected
+        }
         result_id = uuid.uuid4().hex
         with self.store.connect() as db:
             db.execute("INSERT INTO execution_results(id,run_id,created_at,proposal_ids,payload) VALUES(?,?,?,?,?)",

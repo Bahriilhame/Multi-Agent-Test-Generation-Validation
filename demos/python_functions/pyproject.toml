@@ -1,2 +1,6 @@
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+  "smarttest_unit: tests marked as unit-level for SmartTest-AI reporting",
+  "smarttest_integration: tests traverse two or more real application layers",
+]

@@ -5,6 +5,10 @@ testpaths = ["tests"]
 python_files = ["test_*.py"]
 python_functions = ["test_*"]
 addopts = "-v"
+markers = [
+    "smarttest_unit: SmartTest-AI unit test",
+    "smarttest_integration: SmartTest-AI integration test crossing real project layers",
+]
 
 [tool.coverage.run]
 source = ["shop"]

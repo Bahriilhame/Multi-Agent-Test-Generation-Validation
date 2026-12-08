@@ -55,7 +55,7 @@ def _is_evidence_file(path: Path, run_dir: Path) -> bool:
     if len(parts) == 1:
         name = parts[0]
         return (
-            name in {"report.json", "report.md", "events.jsonl", "llm_calls.json", "agent_traces.jsonl"}
+            name in {"report.json", "report.md", "events.jsonl", "llm_calls.json", "agent_traces.jsonl", "iteration_history.json", "problem_ledger.json"}
             or name.startswith(("analysis_plan_", "critic_response_"))
         )
     if parts[0] in {"prompts", "generated_tests"}:
@@ -63,7 +63,11 @@ def _is_evidence_file(path: Path, run_dir: Path) -> bool:
     if parts[0] == "baseline":
         return (len(parts) >= 3 and parts[1] == "logs") or (len(parts) >= 4 and parts[1:3] == ("runtime", "results"))
     if parts[0].startswith(("iteration-", "repair-")):
-        return ("logs" in parts[1:] or "generated_tests" in parts[1:]) and "runtime" not in parts
+        return (
+            "logs" in parts[1:]
+            or "generated_tests" in parts[1:]
+            or len(parts) >= 3 and parts[1:3] == ("runtime", "results")
+        ) and "app" not in parts
     return False
 
 

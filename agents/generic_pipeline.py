@@ -1695,6 +1695,7 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
     semantic_dimensions: dict[str, float] = {}
     semantic_method = "unavailable"
     parsed_critic: dict[str, Any] = {}
+    validated_analyst_feedback: list[str] = []
     critic_schema_error = None
     critic_retry_error = None
     critic_llm_attempted = False
@@ -1836,10 +1837,21 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
         # are retained for audit but never become an unscoped repair command.
         if not generator_findings and execution.get("generation_errors"):
             feedback.append("Return a valid, non-duplicate pytest module based on the analyst plan; do not copy or repair existing project tests.")
-        if parsed_critic.get("feedback_for_analyst") and not any(
-            issue.get("category") in {"source_defect", "environment_defect"} for issue in parsed_critic.get("issues", [])
-        ):
-            feedback.append("Analyst follow-up: " + "; ".join(parsed_critic["feedback_for_analyst"][:6]))
+        # Free-form analyst directives are not evidence. Route only a validated,
+        # high-severity contract uncertainty that cites an exact source/test fact;
+        # unsupported/refuted LLM claims stay in the raw critic artifacts only.
+        analyst_contract_issues = [
+            issue for issue in parsed_critic.get("issues", [])
+            if issue.get("category") == "contract_uncertainty"
+            and issue.get("severity") in {"critical", "major"}
+            and issue.get("evidence")
+        ]
+        validated_analyst_feedback = [
+            f"Review unresolved contract in {issue['test_name']}: {issue['reason']} Evidence: {issue['evidence']}"
+            for issue in analyst_contract_issues[:3]
+        ]
+        if parsed_critic.get("feedback_for_analyst") and not validated_analyst_feedback:
+            feedback.append("Ignored free-form Analyst follow-up because no validated high-severity contract issue supported it.")
     except Exception as error:  # noqa: BLE001 - deterministic evidence still reaches the generator.
         critic_schema_error = f"{type(error).__name__}: {error}"
         semantic_method = (
@@ -1853,6 +1865,12 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
     threshold = float(state.get("min_quality_score", 70))
     if score < threshold:
         feedback.append(f"Combined quality score {score:.1f} is below the required {threshold:.1f}.")
+    semantic_threshold = float(state.get("min_semantic_score", 50.0))
+    if semantic_score is not None and semantic_score < semantic_threshold:
+        feedback.append(
+            f"Semantic Critic score {semantic_score:.1f} is below the minimum {semantic_threshold:.1f}; "
+            "a high execution/heuristic score cannot override this quality gate."
+        )
     before = state.get("coverage_before")
     after = state.get("coverage_after")
     branch_before = state.get("branch_coverage_before")
@@ -1902,7 +1920,9 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
     candidate_evaluated = bool(tests) and execution_status not in {
         "generation_error", "collection_error", "environment_error", "timeout", "runner_error",
     } and (generated_passed + generated_failed > 0 or execution_status in {"passed", "completed_with_failures"})
-    accepted = execution.get("exit_code") == 0 and candidate_evaluated and score >= threshold and semantic_score is not None and coverage_not_regressed and coverage_goal_met and not critic_blockers and not critic_uncertain
+    accepted = (execution.get("exit_code") == 0 and candidate_evaluated and score >= threshold
+                and semantic_score is not None and semantic_score >= semantic_threshold
+                and coverage_not_regressed and coverage_goal_met and not critic_blockers and not critic_uncertain)
     if semantic_score is None:
         feedback.append("Semantic critique was unavailable; deterministic execution diagnostics were retained for the next generation.")
     generated_names = set(execution.get("generated_failed_tests", []))
@@ -1978,11 +1998,18 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
         handoff_feedback.append("Add tests only for the remaining uncovered source lines/branches in the analyst plan; coverage data is not itself a behavior oracle.")
     effective_generator_feedback = generator_semantic_issues
     baseline_has_failures = bool((state.get("baseline_results") or {}).get("test_failures"))
-    effective_analyst_feedback = parsed_critic.get("feedback_for_analyst", []) if (
-        not baseline_has_failures
-        and not any(issue.get("category") in {"source_defect", "environment_defect"} for issue in parsed_critic.get("issues", []))
-    ) else []
-    result = validate_critic_assessment({"score": score, "assessment_status": "uncertain" if critic_uncertain else "evaluated" if candidate_evaluated else "not_evaluated_no_valid_suite", "heuristic_score": heuristic_score, "raw_heuristic_score": raw_heuristic_score, "semantic_score": semantic_score, "semantic_dimensions": semantic_dimensions, "semantic_independence_validation": parsed_critic.get("independence_validation"), "semantic_unsupported_issues": semantic_unsupported, "semantic_refuted_issues": parsed_critic.get("refuted_issues", []), "semantic_uncertain_issues": parsed_critic.get("uncertain_issues", []), "critic_schema_error": critic_schema_error, "critic_retry_error": critic_retry_error, "accepted": accepted, "test_functions": len(tests), "assertions": assertions, "generated_tests_passed": generated_passed, "generated_tests_failed": generated_failed, "generated_passed_tests": execution.get("generated_passed_tests", []), "generated_failed_tests": execution.get("generated_failed_tests", []), "execution_pass_rate": round(100 * executed_ratio, 2), "coverage_status": coverage_status, "coverage_goal_met": coverage_goal_met, "coverage_improved": coverage_improved, "feedback": feedback, "feedback_for_generator": effective_generator_feedback, "feedback_for_analyst": effective_analyst_feedback, "next_iteration_strategy": parsed_critic.get("next_iteration_strategy", ""), "issues": parsed_critic.get("issues", []), "method": semantic_method, "duration_seconds": critic_duration})
+    effective_analyst_feedback = validated_analyst_feedback if semantic_score is not None and not baseline_has_failures else []
+    if effective_generator_feedback:
+        effective_next_strategy = "Repair only the named, evidence-supported generated-test defects."
+    elif actionable_generated_names:
+        effective_next_strategy = "Repair the failed generated tests identified by pytest evidence."
+    elif effective_analyst_feedback:
+        effective_next_strategy = "Investigate the validated contract uncertainties before proposing further tests."
+    elif parsed_critic.get("refuted_issues"):
+        effective_next_strategy = "No repair routed: the Critic recommendations were contradicted by source or test evidence."
+    else:
+        effective_next_strategy = "No targeted repair is supported by the current evidence."
+    result = validate_critic_assessment({"score": score, "assessment_status": "uncertain" if critic_uncertain else "evaluated" if candidate_evaluated else "not_evaluated_no_valid_suite", "heuristic_score": heuristic_score, "raw_heuristic_score": raw_heuristic_score, "semantic_score": semantic_score, "semantic_minimum_score": semantic_threshold, "semantic_dimensions": semantic_dimensions, "semantic_independence_validation": parsed_critic.get("independence_validation"), "semantic_unsupported_issues": semantic_unsupported, "semantic_refuted_issues": parsed_critic.get("refuted_issues", []), "semantic_uncertain_issues": parsed_critic.get("uncertain_issues", []), "critic_schema_error": critic_schema_error, "critic_retry_error": critic_retry_error, "accepted": accepted, "test_functions": len(tests), "assertions": assertions, "generated_tests_passed": generated_passed, "generated_tests_failed": generated_failed, "generated_passed_tests": execution.get("generated_passed_tests", []), "generated_failed_tests": execution.get("generated_failed_tests", []), "execution_pass_rate": round(100 * executed_ratio, 2), "coverage_status": coverage_status, "coverage_goal_met": coverage_goal_met, "coverage_improved": coverage_improved, "feedback": feedback, "feedback_for_generator": effective_generator_feedback, "feedback_for_analyst": effective_analyst_feedback, "next_iteration_strategy": effective_next_strategy, "issues": parsed_critic.get("issues", []), "method": semantic_method, "duration_seconds": critic_duration})
     candidate = {
         "iteration": int(state.get("iteration", 0)) + 1,
         "generated_tests": code,
@@ -2028,7 +2055,7 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
         "semantic_independence_validation": parsed_critic.get("independence_validation"),
         "repair_targets": sorted(actionable_generated_names | set(critic_repair_targets)),
         "feedback_for_generator": feedback,
-        "next_iteration_strategy": parsed_critic.get("next_iteration_strategy", ""),
+        "next_iteration_strategy": effective_next_strategy,
         "accepted": accepted,
         "candidate_fingerprint": fingerprint,
         "test_file": state.get("generated_test_iteration_file"),
@@ -2044,10 +2071,10 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
         actions=["Classified each grounded issue and distinguished execution from semantic evidence", "Selected test repair targets", "Set next-iteration strategy"],
         output_summary={"score": score, "semantic_score": semantic_score, "accepted": accepted,
                         "repair_targets": iteration_record["repair_targets"], "feedback_count": len(feedback),
-                        "next_iteration_strategy": parsed_critic.get("next_iteration_strategy", "")},
+                        "next_iteration_strategy": effective_next_strategy},
         messages=[
             {"to": "generator", "type": "repair_and_improvement_feedback", "issues": [issue for issue in parsed_critic.get("issues", []) if issue.get("test_name") in {test.name for test in tests} and issue.get("category") == "test_defect" and issue.get("test_name") not in unrepairable_generated], "instructions": handoff_feedback[:12]},
-            {"to": "analyst", "type": "remaining_coverage_and_scenario_gaps", "instructions": parsed_critic.get("feedback_for_analyst", [])},
+            {"to": "analyst", "type": "remaining_coverage_and_scenario_gaps", "instructions": effective_analyst_feedback},
         ],
     )
     run_dir = state.get("run_dir")

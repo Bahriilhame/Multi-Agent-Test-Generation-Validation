@@ -18,22 +18,44 @@ def make_service(tmp_path: Path):
     (repo / "experiments" / "projects" / "project" / "run-1" / "generated_tests").mkdir(parents=True)
     (project / "tests").mkdir(parents=True)
     (project / "tests" / "test_current.py").write_text(
-        "import pytest\n\ndef test_existing():\n    assert 2 + 2 == 4\n\ndef test_changed():\n    assert 3 * 3 == 9\n",
+        "import pytest\n\ndef test_existing():\n    assert 2 + 2 == 4\n\ndef test_changed():\n    assert 2 * 2 == 4\n",
         encoding="utf-8",
     )
     service = SmartTestService(repo, tmp_path / "data")
     service.register_local_project(str(project))
     run_dir = repo / "experiments" / "projects" / "project" / "run-1"
     (run_dir / "generated_tests" / "test_generated_best.py").write_text(
-        "import pytest\n\ndef test_existing():\n    assert 2 + 2 == 4\n\ndef test_changed():\n    assert 3 * 3 == 10\n\ndef test_added():\n    assert 5 - 2 == 3\n",
+        "import pytest\n\ndef test_existing():\n    assert 2 + 2 == 4\n\ndef test_changed():\n    assert 3 * 3 == 9\n\ndef test_added():\n    assert 5 - 2 == 3\n",
         encoding="utf-8",
     )
-    (run_dir / "report.json").write_text(json.dumps({"configuration": {"docker_image": "smarttest-runner:latest"}}), encoding="utf-8")
+    (run_dir / "report.json").write_text(json.dumps({
+        "configuration": {"docker_image": "smarttest-runner:latest"},
+        "coverage_before": 50.0, "coverage_after": 75.0,
+        "timings": {"workflow_wall_seconds": 12.5},
+        "critic": {"accepted": True, "test_functions": 2, "generated_tests_passed": 2,
+                   "generated_tests_failed": 0, "generated_passed_tests": ["test_changed", "test_added"],
+                   "generated_failed_tests": []},
+        "execution": {"exit_code": 0, "generated_passed_tests": ["test_changed", "test_added"], "generated_failed_tests": []},
+    }), encoding="utf-8")
     (run_dir / "events.jsonl").write_text('{"node":"critic","status":"completed"}\n', encoding="utf-8")
     with service.store.connect() as db:
         db.execute("INSERT INTO runs(id,project,status,created_at,run_dir) VALUES(?,?,?,?,?)", ("run-1", str(project), "completed", "now", str(run_dir)))
     service._load_proposals("run-1", project, run_dir)
     return service, project, run_dir
+
+
+def test_history_includes_only_persisted_report_metrics(tmp_path):
+    service, _, _ = make_service(tmp_path)
+    history = service.history()
+    assert len(history) == 1
+    assert history[0]["summary"] == {
+        "coverage_before": 50.0,
+        "coverage_after": 75.0,
+        "generated_tests": 2,
+        "generated_passed": 2,
+        "generated_failed": 0,
+        "duration_seconds": 12.5,
+    }
 
 
 def test_ast_parser_detects_functions_classes_imports_fixtures_and_parametrize():
@@ -72,15 +94,40 @@ def test_modified_test_replaces_only_that_test_and_preserves_imports(tmp_path):
     content = (project / "tests" / "test_current.py").read_text(encoding="utf-8")
     assert content.startswith("import pytest")
     assert "def test_existing():\n    assert 2 + 2 == 4" in content
-    assert "assert 3 * 3 == 10" in content
+    assert "assert 3 * 3 == 9" in content
 
 
-def test_manual_edit_is_the_content_applied(tmp_path):
+def test_manual_edit_requires_and_uses_a_successful_preview(tmp_path, monkeypatch):
     service, project, _ = make_service(tmp_path)
     manual = "def test_added():\n    assert 12 // 3 == 4\n"
+    with pytest.raises(HTTPException) as error:
+        service.decide("run-1", "test_added", "accepted", manual)
+    assert error.value.status_code == 409
+    monkeypatch.setattr("sandbox.generic_runner.run_in_docker", lambda *args, **kwargs: {
+        "exit_code": 0, "execution_status": "passed", "generated_passed_tests": ["test_added"],
+        "test_cases": [{"name": "test_added", "status": "passed", "generated": True}],
+    })
+    service.preview("run-1", ["test_added"], code=manual)
     service.decide("run-1", "test_added", "accepted", manual)
     service.apply("run-1")
     assert "12 // 3 == 4" in (project / "tests" / "test_smarttest_generated.py").read_text(encoding="utf-8")
+
+
+def test_failed_or_unapproved_generated_test_cannot_be_accepted(tmp_path):
+    service, _, run_dir = make_service(tmp_path)
+    report_path = run_dir / "report.json"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    report["critic"]["accepted"] = False
+    report["critic"]["generated_passed_tests"] = []
+    report["critic"]["generated_failed_tests"] = ["test_added"]
+    report["execution"]["exit_code"] = 1
+    report["execution"]["generated_passed_tests"] = []
+    report["execution"]["generated_failed_tests"] = ["test_added"]
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    with pytest.raises(HTTPException) as error:
+        service.decide("run-1", "test_added", "accepted")
+    assert error.value.status_code == 409
+    assert "passed" in error.value.detail
 
 
 def test_manual_edit_cannot_rename_proposal(tmp_path):

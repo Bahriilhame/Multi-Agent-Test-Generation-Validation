@@ -862,6 +862,51 @@ def test_critic_findings_block_acceptance_and_target_the_next_iteration(monkeypa
     assert "Expected value contradicts" in result["critic_feedback"]
 
 
+def test_refuted_critic_claims_are_not_routed_to_the_analyst(tmp_path, monkeypatch):
+    code = """def test_average_negative():
+    assert average([-2, -4, -6]) == -4
+
+def test_clamp_inside_range():
+    assert clamp(5, 3, 7) == 5
+"""
+    response = json.dumps({
+        "score": 43,
+        "dimensions": {"contract": 10, "assertions": 6, "edge_cases": 2, "independence": 25},
+        "issues": [
+            {"test_name": "test_average_negative", "severity": "minor", "category": "test_defect",
+             "evidence": "assert average([-2, -4, -6]) == -4", "reason": "Expected value is incorrect.",
+             "suggestion": "assert average([-2, -4, -6]) == -4"},
+            {"test_name": "test_clamp_inside_range", "severity": "minor", "category": "test_defect",
+             "evidence": "assert clamp(5, 3, 7) == 5", "reason": "Expected value is incorrect.",
+             "suggestion": "assert clamp(5, 3, 7) == 5"},
+        ],
+        "feedback_for_analyst": ["Review the source and change expected values."],
+        "summary": "Review the candidate.",
+    })
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", lambda *_args, **_kwargs: response)
+    result = critic_node({
+        "run_dir": str(tmp_path),
+        "generated_tests": code,
+        "source_context": "def average(values): return sum(values) / len(values)\ndef clamp(value, lower, upper): return max(lower, min(value, upper))",
+        "execution_result": {"execution_status": "passed", "exit_code": 0, "passed": 2, "failed": 0,
+                             "errors": 0, "generated_passed": 2, "generated_failed": 0,
+                             "generated_passed_tests": ["test_average_negative", "test_clamp_inside_range"],
+                             "generated_failed_tests": []},
+        "coverage_available": False,
+        "min_quality_score": 70,
+    })
+    critique = result["critic_result"]
+    assert critique["semantic_refuted_issues"]
+    assert critique["semantic_score"] == 43
+    assert critique["accepted"] is False
+    assert any("below the minimum 50.0" in item for item in critique["feedback"])
+    assert critique["feedback_for_analyst"] == []
+    assert not any("Analyst follow-up:" in item for item in critique["feedback"])
+    assert critique["next_iteration_strategy"].startswith("No repair routed")
+    analyst_message = next(message for message in result["agent_trace"]["messages"] if message["to"] == "analyst")
+    assert analyst_message["instructions"] == []
+
+
 def test_full_coverage_does_not_imply_tests_are_accepted(tmp_path):
     result = finalize_node({
         "run_dir": str(tmp_path),

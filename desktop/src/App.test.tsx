@@ -12,6 +12,7 @@ const run = { id: 'run-abc', project: 'C:\\Users\\m\\project', status: 'complete
 
 describe('SmartTest-AI Desktop shell', () => {
   beforeEach(() => {
+    window.localStorage.clear();
     const socket = class { onmessage: any; onerror: any; close() {} };
     vi.stubGlobal('WebSocket', socket);
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -34,6 +35,59 @@ describe('SmartTest-AI Desktop shell', () => {
     expect(await screen.findByText('Configurer le workflow')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Lancer le workflow/i })).toBeInTheDocument();
     expect(screen.getByLabelText('Projet Python')).toHaveValue('C:\\repo');
+  });
+
+  it('renders only observed dashboard metrics and persists the appearance choice', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/health')) return Response.json({ status: 'ok', repo_root: 'C:\\repo' });
+      if (url.endsWith('/runs') && init?.method !== 'POST') return Response.json([
+        { id: 'r1', project: 'C:\\repo\\alpha', status: 'completed', created_at: '2026-12-01T00:00:00Z', summary: { coverage_before: 50, coverage_after: 80, generated_tests: 3, generated_passed: 3, generated_failed: 0, duration_seconds: 45 } },
+        { id: 'r2', project: 'C:\\repo\\beta', status: 'completed', created_at: '2026-12-02T00:00:00Z', summary: { coverage_before: 55, coverage_after: 60, generated_tests: 2, generated_passed: 1, generated_failed: 1, duration_seconds: 90 } },
+      ]);
+      return Response.json({ status: 'ok' });
+    }));
+    render(<App/>);
+    await screen.findByText('Configurer le workflow');
+    const stats = document.querySelector('.dashboard-stats');
+    expect(stats).toHaveTextContent('PROJETS2');
+    expect(stats).toHaveTextContent('RUNS2');
+    expect(stats).toHaveTextContent('5');
+    expect(stats).toHaveTextContent('4 / 1');
+    expect(stats).toHaveTextContent('70.0%');
+    fireEvent.click(screen.getByRole('button', { name: 'Passer au thème clair' }));
+    expect(document.querySelector('.app-shell')).toHaveClass('theme-light');
+    expect(window.localStorage.getItem('smarttest-theme')).toBe('light');
+    fireEvent.click(screen.getByTitle('Historique des runs'));
+    expect(await screen.findByText('COUVERTURE AVANT → APRÈS')).toBeInTheDocument();
+    expect(screen.getByText('50.0% → 80.0%')).toBeInTheDocument();
+    expect(screen.getByText('45.0 s')).toBeInTheDocument();
+  });
+
+  it('opens settings and coverage analytics without inventing unavailable measurements', async () => {
+    render(<App/>);
+    await screen.findByText('Configurer le workflow');
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    expect(await screen.findByRole('heading', { name: /System settings/i })).toBeInTheDocument();
+    expect(screen.getByRole('group', { name: 'Thème de l’application' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Coverage Analytics' }));
+    expect(await screen.findByRole('heading', { name: /Coverage analytics/i })).toBeInTheDocument();
+    expect(screen.getByText('Aucune mesure de couverture')).toBeInTheDocument();
+  });
+
+  it('restores the latest persisted active run after the desktop view reloads', async () => {
+    const active = { ...run, id: 'run-live', status: 'running', proposals: [], events: [{ node: 'analyst', status: 'started', iteration: 0, detail: 'Inspection démarrée' }] };
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/health')) return Response.json({ status: 'ok', repo_root: 'C:\\repo' });
+      if (url.endsWith('/runs') && init?.method !== 'POST') return Response.json([{ id: active.id, project: active.project, status: active.status }]);
+      if (url.endsWith('/runs/run-live')) return Response.json(active);
+      return Response.json({ status: 'ok' });
+    }));
+    render(<App/>);
+    expect(await screen.findByRole('heading', { name: 'AI Workflow' })).toBeInTheDocument();
+    expect((await screen.findAllByText('Inspection démarrée')).length).toBeGreaterThan(0);
+    expect(fetch).not.toHaveBeenCalledWith(expect.stringContaining('/api/runs'), expect.objectContaining({ method: 'POST' }));
   });
 
   it('starts a real API run and opens Test Review when proposals arrive', async () => {
@@ -89,6 +143,24 @@ describe('SmartTest-AI Desktop shell', () => {
     expect(screen.getAllByRole('button', { name: 'Accept' }).length).toBeGreaterThan(0);
     expect(screen.getAllByRole('button', { name: 'Accept' }).every(button => (button as HTMLButtonElement).disabled)).toBe(true);
     expect(screen.getAllByRole('button', { name: 'Reject' }).length).toBeGreaterThan(0);
+  });
+
+  it('blocks accepting a passing preview when the selected run failed Critic validation', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/health')) return Response.json({ status: 'ok', repo_root: 'C:\\repo' });
+      if (url.endsWith('/runs') && init?.method !== 'POST') return Response.json([]);
+      if (url.endsWith('/runs') && init?.method === 'POST') return Response.json({ run_id: 'run-abc' });
+      if (url.endsWith('/runs/run-abc')) return Response.json({ ...run, report: { ...run.report, critic: { accepted: false, generated_passed_tests: ['test_new'], generated_failed_tests: [] }, execution: { exit_code: 0, generated_passed_tests: ['test_new'], generated_failed_tests: [] } } });
+      if (url.endsWith('/runs/run-abc/execution-results')) return Response.json([{ id: 'passing-preview', run_id: 'run-abc', source: 'preview', created_at: '2026-12-02T10:00:00Z', proposal_ids: ['test_new'], result: { exit_code: 0, passed: 1, failed: 0, test_cases: [{ name: 'test_new', status: 'passed', generated: true }] } }]);
+      return Response.json({ status: 'ok' });
+    }));
+    render(<App/>);
+    fireEvent.click(await screen.findByRole('button', { name: /Lancer le workflow/i }));
+    fireEvent.click(await screen.findByTitle('Test Execution Results'));
+    const accepts = await screen.findAllByRole('button', { name: 'Accept' });
+    expect(accepts.length).toBeGreaterThan(0);
+    expect(accepts.every(button => (button as HTMLButtonElement).disabled)).toBe(true);
   });
 
   it('shows partial Docker and critic stages as finished with their real outcome', async () => {
