@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import App from './App';
 
 vi.mock('@monaco-editor/react', () => ({
-  DiffEditor: (props: any) => <div data-testid="diff-editor">{props.modified}</div>,
+  DiffEditor: (props: any) => <div data-testid="diff-editor" data-readonly={String(Boolean(props.options?.readOnly))}>{props.modified}</div>,
   Editor: (props: any) => <div data-testid="editor">{props.value}</div>,
 }));
 
@@ -143,6 +143,64 @@ describe('SmartTest-AI Desktop shell', () => {
     expect(screen.getAllByRole('button', { name: 'Accept' }).length).toBeGreaterThan(0);
     expect(screen.getAllByRole('button', { name: 'Accept' }).every(button => (button as HTMLButtonElement).disabled)).toBe(true);
     expect(screen.getAllByRole('button', { name: 'Reject' }).length).toBeGreaterThan(0);
+  });
+
+  it('opens versioned Human-in-the-Loop controls and runs only the Docker preview endpoint', async () => {
+    const humanRun = { ...run, proposals: [{ ...proposal, ai_generated_code: proposal.proposed_code, code_revision: 0, edit_history: [] }] };
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/health')) return Response.json({ status: 'ok', repo_root: 'C:\\repo' });
+      if (url.endsWith('/runs') && init?.method !== 'POST') return Response.json([{ id: 'run-abc', project: humanRun.project, status: 'completed', created_at: '2026-12-02T10:00:00Z', summary: {}, human_review: { edits: 1, executions: 2 } }]);
+      if (url.endsWith('/runs/run-abc')) return Response.json(humanRun);
+      if (url.endsWith('/runs/run-abc/execution-results')) return Response.json([]);
+      if (url.endsWith('/runs/run-abc/preview')) return Response.json({ id: 'preview-1', exit_code: 0, passed: 1, failed: 0, duration_seconds: .3, test_cases: [{ name: 'test_new', status: 'passed', generated: true }] });
+      return Response.json({ status: 'ok' });
+    }));
+    render(<App/>);
+    fireEvent.click(await screen.findByRole('button', { name: 'History' }));
+    await screen.findByText('run-abc', { selector: 'code' });
+    fireEvent.click(screen.getByText('run-abc', { selector: 'code' }).closest('button')!);
+    expect(await screen.findByText(/AI Generated · v0/)).toBeInTheDocument();
+    expect(screen.getByTestId('diff-editor')).toHaveAttribute('data-readonly', 'true');
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Test' }));
+    expect(screen.getByTestId('diff-editor')).toHaveAttribute('data-readonly', 'false');
+    fireEvent.click(screen.getByRole('button', { name: /Run Test/i }));
+    await waitFor(() => expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/runs/run-abc/preview'), expect.objectContaining({ method: 'POST' })));
+    expect(fetch).not.toHaveBeenCalledWith(expect.stringMatching(/\/api\/runs$/), expect.objectContaining({ method: 'POST' }));
+    expect(screen.getByRole('button', { name: 'Save Changes' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Reset' })).toBeDisabled();
+  });
+
+  it('polls targeted Critic revalidation and permits per-version acceptance on an initially failed run', async () => {
+    const humanProposal = { ...proposal, manual_edit: true, ai_generated_code: proposal.proposed_code, code_revision: 1, critic_validation: null };
+    let runData: any = { ...run, status: 'failed', proposals: [humanProposal], audit: [] };
+    const proof = { revision: 1, fingerprint: 'test-fingerprint', accepted: true, score: 82, method: 'semantic_critic', summary: 'Evidence-backed and relevant.' };
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/health')) return Response.json({ status: 'ok', repo_root: 'C:\\repo' });
+      if (url.endsWith('/runs') && init?.method !== 'POST') return Response.json([{ id: 'run-abc', project: run.project, status: 'failed', created_at: '2026-12-02T10:00:00Z', human_review: { edits: 1, executions: 1 } }]);
+      if (url.endsWith('/runs/run-abc')) return Response.json(runData);
+      if (url.endsWith('/runs/run-abc/execution-results')) return Response.json([{ id: 'manual-preview', run_id: 'run-abc', source: 'preview', created_at: '2026-12-02T10:00:00Z', proposal_ids: ['test_new'], result: { exit_code: 0, preview_code_revisions: { test_new: 1 }, passed: 1, failed: 0, test_cases: [{ name: 'test_new', status: 'passed', generated: true }] } }]);
+      if (url.endsWith('/proposals/test_new/revalidate') && init?.method === 'POST') return Response.json({ job_id: 'job-1', test_id: 'test_new', status: 'queued', phase: 'queued', progress: 0 });
+      if (url.endsWith('/revalidations/job-1')) { runData = { ...runData, proposals: [{ ...humanProposal, critic_validation: proof }] }; return Response.json({ job_id: 'job-1', test_id: 'test_new', status: 'completed', progress: 100, duration_seconds: .4, validation: proof, logs: ['semantic review complete'] }); }
+      if (url.endsWith('/proposals/test_new/decision') && init?.method === 'POST') { runData = { ...runData, proposals: [{ ...humanProposal, critic_validation: proof, decision: 'accepted' }] }; return Response.json(runData.proposals[0]); }
+      if (url.endsWith('/apply') && init?.method === 'POST') return Response.json({ tests: ['test_new'], snapshot: 'snapshot-123' });
+      return Response.json({ status: 'ok' });
+    }));
+    render(<App/>);
+    fireEvent.click(await screen.findByRole('button', { name: 'History' }));
+    await screen.findByText('run-abc', { selector: 'code' });
+    fireEvent.click(screen.getByText('run-abc', { selector: 'code' }).closest('button')!);
+    fireEvent.click(await screen.findByRole('button', { name: 'Revalidate relevance' }));
+    expect(await screen.findByText(/Critique-Pertinence · completed/)).toBeInTheDocument();
+    const accept = screen.getByRole('button', { name: 'Accepter' });
+    expect(accept).toBeEnabled();
+    fireEvent.click(accept);
+    expect(await screen.findByRole('button', { name: /Appliquer \(1\)/ })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: /Appliquer \(1\)/ }));
+    await waitFor(() => expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/runs/run-abc/apply'), expect.objectContaining({ method: 'POST' })));
+    expect(fetch).not.toHaveBeenCalledWith(expect.stringMatching(/\/api\/runs$/), expect.objectContaining({ method: 'POST' }));
+    expect(fetch).not.toHaveBeenCalledWith(expect.stringContaining('/preview'), expect.anything());
   });
 
   it('blocks accepting a passing preview when the selected run failed Critic validation', async () => {

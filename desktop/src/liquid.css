@@ -207,3 +207,17 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 }
 @media (max-width: 700px) { .top-tabs .top-tab:not(.active) { display: none; }.dashboard-stats { grid-template-columns: repeat(2,minmax(0,1fr)); }.dashboard-agent-list { grid-template-columns: repeat(2,minmax(0,1fr)); }.welcome-line { min-height: 210px; }.welcome-glyph { width: 95px; transform: scale(.76); transform-origin: right center; }.welcome-line h1 { font-size: 29px; }.coverage-hero { align-items: flex-start; flex-direction: column; }.coverage-ring { width: 130px; height: 130px; }.coverage-ring:before { width: 110px; height: 110px; }.coverage-ring b { font-size: 27px; }.coverage-metrics { grid-template-columns: 1fr; }.coverage-file-row { grid-template-columns: minmax(0,1fr) 45px; }.coverage-file-row .coverage-bar { grid-column: 1/-1; grid-row: 2; }.coverage-file-row>small { grid-column: 1/-1; }.settings-layout { grid-template-columns: 1fr; }.settings-nav { position: static; display: flex; overflow-x: auto; }.settings-nav a { white-space: nowrap; }.settings-controls, .runtime-facts { grid-template-columns: 1fr; }.workflow-summary { grid-template-columns: repeat(2,1fr); }.workflow-summary>div:nth-child(2) { border-right: 0; }.workflow-summary>div { padding: 9px 13px; }.workflow-evidence { grid-template-columns: 1fr; }.workflow-evidence h3, .workflow-evidence .full-button { grid-column: auto; }.execution-layout { grid-template-columns: 1fr; }.execution-summary { grid-template-columns: repeat(2,1fr); }.review-footer { align-items: flex-start; flex-direction: column; }.review-buttons { flex-wrap: wrap; }.hero-actions { flex-wrap: wrap; }.project-grid { grid-template-columns: 1fr; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; } }
+.review-origin { border: 1px solid var(--glass-border); border-radius: 999px; padding: 4px 9px; color: var(--accent-cyan); font-size: 10px; font-weight: 650; white-space: nowrap; }
+.review-origin.human { color: #b69aff; border-color: rgba(182,154,255,.35); }
+.editor-tab-actions { gap: 10px; }
+.review-footer { align-items: flex-start; flex-wrap: wrap; }
+.review-buttons { flex-wrap: wrap; justify-content: flex-end; }
+.review-buttons .button { white-space: nowrap; }
+.theme-light .review-origin { color: #376bd3; }
+.theme-light .review-origin.human { color: #7045bd; }
+.stale-evidence { color: var(--accent-amber) !important; }
+.revalidation-panel { padding: 10px 14px; display: flex; flex-direction: column; gap: 7px; color: var(--ink-secondary); font-size: 11px; }
+.revalidation-panel progress { width: min(560px, 100%); height: 7px; accent-color: var(--accent-cyan); }
+.revalidation-heading { display: flex; gap: 12px; align-items: center; color: var(--ink); }
+.revalidation-warning { color: var(--accent-amber); margin: 2px 0; }
+.revalidation-panel .result-output { padding: 6px 0; max-height: 180px; overflow: auto; }

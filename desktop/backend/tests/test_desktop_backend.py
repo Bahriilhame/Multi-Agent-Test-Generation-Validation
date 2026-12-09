@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -10,6 +12,16 @@ from fastapi.testclient import TestClient
 from desktop.backend.app.core import SmartTestService, parse_tests, safe_path as checked_path
 from desktop.backend.app.main import app
 from sandbox.generic_runner import _pytest_test_cases
+
+
+def wait_revalidation(service: SmartTestService, run_id: str, job_id: str, timeout: float = 4):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        job = service.get_revalidation_job(run_id, job_id)
+        if job["status"] not in {"queued", "running"}:
+            return job
+        time.sleep(.02)
+    raise AssertionError("Revalidation did not finish before the test deadline")
 
 
 def make_service(tmp_path: Path):
@@ -107,10 +119,162 @@ def test_manual_edit_requires_and_uses_a_successful_preview(tmp_path, monkeypatc
         "exit_code": 0, "execution_status": "passed", "generated_passed_tests": ["test_added"],
         "test_cases": [{"name": "test_added", "status": "passed", "generated": True}],
     })
-    service.preview("run-1", ["test_added"], code=manual)
+    with pytest.raises(HTTPException) as error:
+        service.preview("run-1", ["test_added"], code=manual)
+    assert error.value.status_code == 409
+    service.save_proposal_edit("run-1", "test_added", manual)
+    preview = service.preview("run-1", ["test_added"])
+    assert preview["preview_code_revisions"]["test_added"] == 1
+    monkeypatch.setattr("tools.ollama_json.ask_llm_json", lambda *args, **kwargs: json.dumps({
+        "score": 80, "dimensions": {"contract": 20, "assertions": 20, "edge_cases": 20, "independence": 20},
+        "issues": [], "summary": "Relevant assertion and isolated test.", "feedback_for_generator": [],
+        "feedback_for_analyst": [], "next_iteration_strategy": "None",
+    }))
+    job = service.revalidate_proposal("run-1", "test_added")
+    result = wait_revalidation(service, "run-1", job["job_id"])
+    assert result["status"] == "completed"
+    assert result["validation"]["accepted"] is True
+    assert result["prompt_chars"] < 12_000
+    assert result["duration_seconds"] >= 0
+    with service.store.connect() as db:
+        db.execute("UPDATE runs SET status='failed' WHERE id='run-1'")
     service.decide("run-1", "test_added", "accepted", manual)
     service.apply("run-1")
     assert "12 // 3 == 4" in (project / "tests" / "test_smarttest_generated.py").read_text(encoding="utf-8")
+
+
+def test_revalidation_timeout_keeps_deterministic_evidence_and_allows_audited_human_review(tmp_path, monkeypatch):
+    service, _, _ = make_service(tmp_path)
+    service.save_proposal_edit("run-1", "test_added", "def test_added():\n    assert 12 // 3 == 4\n")
+    monkeypatch.setattr("sandbox.generic_runner.run_in_docker", lambda *args, **kwargs: {"exit_code": 0, "duration_seconds": .1, "test_cases": [{"name": "test_added", "status": "passed", "generated": True}]})
+    service.preview("run-1", ["test_added"])
+    import httpx
+    monkeypatch.setattr("tools.ollama_json.ask_llm_json", lambda *args, **kwargs: (_ for _ in ()).throw(httpx.ReadTimeout("slow local model")))
+    started = service.revalidate_proposal("run-1", "test_added")
+    result = wait_revalidation(service, "run-1", started["job_id"])
+    assert result["status"] == "human_review_required"
+    assert result["validation"]["accepted"] is False
+    assert result["deterministic"]["eligible"] is True
+    confirmed = service.human_validate_proposal("run-1", started["job_id"], "Reviewed against implementation contract")
+    assert confirmed["validation"]["method"] == "human_review"
+    assert confirmed["validation"]["human_note"] == "Reviewed against implementation contract"
+    service.decide("run-1", "test_added", "accepted")
+    assert next(p for p in service.proposals("run-1") if p["id"] == "test_added")["decision"] == "accepted"
+
+
+def test_revalidation_http_endpoint_returns_job_instead_of_propagating_ollama_timeout(tmp_path, monkeypatch):
+    service, _, _ = make_service(tmp_path)
+    service.save_proposal_edit("run-1", "test_added", "def test_added():\n    assert 12 // 3 == 4\n")
+    monkeypatch.setattr("sandbox.generic_runner.run_in_docker", lambda *args, **kwargs: {"exit_code": 0, "test_cases": [{"name": "test_added", "status": "passed"}]})
+    service.preview("run-1", ["test_added"])
+    import httpx
+    monkeypatch.setattr("tools.ollama_json.ask_llm_json", lambda *args, **kwargs: (_ for _ in ()).throw(httpx.ReadTimeout("read timeout")))
+    monkeypatch.setattr("desktop.backend.app.main.service", service)
+    client = TestClient(app)
+    response = client.post("/api/runs/run-1/proposals/test_added/revalidate")
+    assert response.status_code == 200
+    result = wait_revalidation(service, "run-1", response.json()["job_id"])
+    assert result["status"] == "human_review_required"
+    assert result["validation"]["deterministic"]["pytest_passed"] is True
+
+
+def test_invalid_semantic_json_falls_back_to_human_review_without_acceptance(tmp_path, monkeypatch):
+    service, _, _ = make_service(tmp_path)
+    service.save_proposal_edit("run-1", "test_added", "def test_added():\n    assert 12 // 3 == 4\n")
+    monkeypatch.setattr("sandbox.generic_runner.run_in_docker", lambda *args, **kwargs: {"exit_code": 0, "test_cases": [{"name": "test_added", "status": "passed"}]})
+    service.preview("run-1", ["test_added"])
+    monkeypatch.setattr("tools.ollama_json.ask_llm_json", lambda *args, **kwargs: "not valid JSON")
+    job = service.revalidate_proposal("run-1", "test_added")
+    result = wait_revalidation(service, "run-1", job["job_id"])
+    assert result["status"] == "human_review_required"
+    assert "JSON" in result["llm_error"] or "json" in result["llm_error"].lower()
+    with pytest.raises(HTTPException) as error:
+        service.decide("run-1", "test_added", "accepted")
+    assert error.value.status_code == 409
+
+
+def test_revalidation_can_be_cancelled_while_ollama_is_running(tmp_path, monkeypatch):
+    service, _, _ = make_service(tmp_path)
+    service.save_proposal_edit("run-1", "test_added", "def test_added():\n    assert 12 // 3 == 4\n")
+    monkeypatch.setattr("sandbox.generic_runner.run_in_docker", lambda *args, **kwargs: {"exit_code": 0, "test_cases": [{"name": "test_added", "status": "passed"}]})
+    service.preview("run-1", ["test_added"])
+    entered = threading.Event()
+    def slow_llm(*args, cancel_event=None, **kwargs):
+        entered.set()
+        assert cancel_event.wait(3)
+        raise InterruptedError("cancelled")
+    monkeypatch.setattr("tools.ollama_json.ask_llm_json", slow_llm)
+    job = service.revalidate_proposal("run-1", "test_added")
+    assert entered.wait(2)
+    cancelled = service.cancel_revalidation("run-1", job["job_id"])
+    assert cancelled["status"] == "cancelled"
+    time.sleep(.05)
+    assert service.get_revalidation_job("run-1", job["job_id"])["status"] == "cancelled"
+
+
+def test_edit_during_revalidation_discards_old_critic_response(tmp_path, monkeypatch):
+    service, _, _ = make_service(tmp_path)
+    service.save_proposal_edit("run-1", "test_added", "def test_added():\n    assert 12 // 3 == 4\n")
+    monkeypatch.setattr("sandbox.generic_runner.run_in_docker", lambda *args, **kwargs: {"exit_code": 0, "test_cases": [{"name": "test_added", "status": "passed"}]})
+    service.preview("run-1", ["test_added"])
+    entered, release = threading.Event(), threading.Event()
+    raw = json.dumps({"score": 80, "dimensions": {"contract": 20, "assertions": 20, "edge_cases": 20, "independence": 20}, "issues": [], "summary": "Relevant", "feedback_for_generator": [], "feedback_for_analyst": [], "next_iteration_strategy": "None"})
+    def gated_llm(*args, **kwargs):
+        entered.set()
+        assert release.wait(3)
+        return raw
+    monkeypatch.setattr("tools.ollama_json.ask_llm_json", gated_llm)
+    job = service.revalidate_proposal("run-1", "test_added")
+    assert entered.wait(2)
+    service.save_proposal_edit("run-1", "test_added", "def test_added():\n    assert 15 // 3 == 5\n")
+    release.set()
+    result = wait_revalidation(service, "run-1", job["job_id"])
+    assert result["status"] == "stale"
+    assert next(p for p in service.proposals("run-1") if p["id"] == "test_added")["critic_validation"] is None
+
+
+def test_interrupted_revalidation_recovers_to_human_review_after_service_restart(tmp_path):
+    service, _, _ = make_service(tmp_path)
+    payload = {"revision": 1, "fingerprint": "fp", "progress": 65, "deterministic": {"eligible": True}, "logs": ["Critic running"]}
+    with service.store.connect() as db:
+        db.execute("INSERT INTO revalidation_jobs(id,run_id,test_id,status,created_at,updated_at,payload) VALUES(?,?,?,?,?,?,?)", ("job-restart", "run-1", "test_added", "running", "now", "now", json.dumps(payload)))
+    restarted = SmartTestService(service.repo_root, service.data_dir)
+    job = restarted.get_revalidation_job("run-1", "job-restart")
+    assert job["status"] == "human_review_required"
+    assert "redémarré" in job["llm_error"]
+
+
+def test_edit_versions_invalidate_critic_and_keep_audit_history(tmp_path):
+    service, _, _ = make_service(tmp_path)
+    first = service.save_proposal_edit("run-1", "test_added", "def test_added():\n    assert 8 // 2 == 4\n")
+    first["critic_validation"] = {"accepted": True, "revision": 1, "fingerprint": "old"}
+    with service.store.connect() as db:
+        db.execute("UPDATE proposals SET payload=? WHERE run_id=? AND test_id=?", (json.dumps(first), "run-1", "test_added"))
+    second = service.save_proposal_edit("run-1", "test_added", "def test_added():\n    assert 9 // 3 == 3\n")
+    assert second["ai_generated_code"] == "def test_added():\n    assert 5 - 2 == 3"
+    assert second["code_revision"] == 2
+    assert second["critic_validation"] is None
+    assert [entry["revision"] for entry in second["edit_history"]] == [0, 1]
+    assert second["decision"] == "pending"
+    with pytest.raises(HTTPException) as error:
+        service.decide("run-1", "test_added", "accepted")
+    assert error.value.status_code == 409
+    assert service.get_run("run-1")["audit"][-1]["action"] == "proposal_edit_saved"
+
+
+def test_edit_and_reset_are_available_through_desktop_api(tmp_path, monkeypatch):
+    service, _, _ = make_service(tmp_path)
+    monkeypatch.setattr("desktop.backend.app.main.service", service)
+    client = TestClient(app)
+    saved = client.put("/api/runs/run-1/proposals/test_added", json={"code": "def test_added():\n    assert 6 // 2 == 3\n"})
+    assert saved.status_code == 200
+    assert saved.json()["manual_edit"] is True
+    assert saved.json()["code_revision"] == 1
+    reset = client.post("/api/runs/run-1/proposals/test_added/reset")
+    assert reset.status_code == 200
+    assert reset.json()["manual_edit"] is False
+    assert reset.json()["code_revision"] == 2
+    assert [event["action"] for event in service.get_run("run-1")["audit"]][-2:] == ["proposal_edit_saved", "proposal_reset"]
 
 
 def test_failed_or_unapproved_generated_test_cannot_be_accepted(tmp_path):

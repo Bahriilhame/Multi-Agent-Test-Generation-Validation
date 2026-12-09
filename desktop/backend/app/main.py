@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Query
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -18,7 +18,7 @@ DATA_DIR = Path(os.getenv("SMARTTEST_DESKTOP_DATA", Path.home() / ".smarttest-ai
 service = SmartTestService(REPO_ROOT, DATA_DIR)
 app = FastAPI(title="SmartTest-AI Desktop API", version="0.1.0")
 app.add_middleware(CORSMiddleware, allow_origins=["http://127.0.0.1:5173", "http://localhost:5173", "file://", "null"],
-                   allow_credentials=False, allow_methods=["GET", "POST"], allow_headers=["Content-Type", "Authorization"])
+                   allow_credentials=False, allow_methods=["GET", "POST", "PUT"], allow_headers=["Content-Type", "Authorization"])
 
 
 @app.middleware("http")
@@ -51,6 +51,14 @@ class PreviewRequest(BaseModel):
     test_ids: list[str] | None = None
     timeout: int = Field(default=120, ge=1, le=1800)
     code: str | None = Field(default=None, max_length=100_000)
+
+
+class EditRequest(BaseModel):
+    code: str = Field(min_length=1, max_length=100_000)
+
+
+class HumanValidationRequest(BaseModel):
+    note: str = Field(default="", max_length=1000)
 
 
 class CloneRequest(BaseModel):
@@ -135,6 +143,36 @@ def cancel_run(run_id: str):
 @app.post("/api/runs/{run_id}/proposals/{test_id}/decision")
 def decide(run_id: str, test_id: str, payload: DecisionRequest):
     return service.decide(run_id, test_id, payload.decision, payload.code, payload.confirm_delete)
+
+
+@app.put("/api/runs/{run_id}/proposals/{test_id}")
+def save_proposal(run_id: str, test_id: str, payload: EditRequest):
+    return service.save_proposal_edit(run_id, test_id, payload.code)
+
+
+@app.post("/api/runs/{run_id}/proposals/{test_id}/reset")
+def reset_proposal(run_id: str, test_id: str):
+    return service.reset_proposal_edit(run_id, test_id)
+
+
+@app.post("/api/runs/{run_id}/proposals/{test_id}/revalidate")
+def revalidate_proposal(run_id: str, test_id: str, retry: bool = Query(default=False)):
+    return service.revalidate_proposal(run_id, test_id, retry_unavailable=retry)
+
+
+@app.get("/api/runs/{run_id}/revalidations/{job_id}")
+def get_revalidation(run_id: str, job_id: str):
+    return service.get_revalidation_job(run_id, job_id)
+
+
+@app.post("/api/runs/{run_id}/revalidations/{job_id}/cancel")
+def cancel_revalidation(run_id: str, job_id: str):
+    return service.cancel_revalidation(run_id, job_id)
+
+
+@app.post("/api/runs/{run_id}/revalidations/{job_id}/human-validation")
+def human_validate_revalidation(run_id: str, job_id: str, payload: HumanValidationRequest):
+    return service.human_validate_proposal(run_id, job_id, payload.note)
 
 
 @app.post("/api/runs/{run_id}/apply")

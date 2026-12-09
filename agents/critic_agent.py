@@ -9,11 +9,11 @@ import re
 from pathlib import Path
 from typing import Any
 
-from tools.llm_client import ask_llm
+from tools.llm_client import REQUEST_TIMEOUT_SECONDS, ask_llm
 
 
 CRITIC_VERSION = "semantic-review-v2"
-CRITIC_TIMEOUT_SECONDS = float(os.getenv("OLLAMA_CRITIC_TIMEOUT_SECONDS", "120"))
+CRITIC_TIMEOUT_SECONDS = float(os.getenv("OLLAMA_CRITIC_TIMEOUT_SECONDS", str(REQUEST_TIMEOUT_SECONDS)))
 
 
 def _execution_failure_facts(output: str) -> list[dict[str, str]]:

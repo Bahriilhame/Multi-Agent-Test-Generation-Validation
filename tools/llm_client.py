@@ -16,11 +16,23 @@ BASE_URL = os.getenv(
     "OLLAMA_BASE_URL",
     "http://localhost:11434"
 )
-REQUEST_TIMEOUT_SECONDS = float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "180"))
-RETRY_TIMEOUT_SECONDS = float(os.getenv("OLLAMA_RETRY_TIMEOUT_SECONDS", "360"))
-MAX_RETRIES = int(os.getenv("OLLAMA_MAX_RETRIES", "1"))
+REQUEST_TIMEOUT_SECONDS = float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "600"))
+RETRY_TIMEOUT_SECONDS = float(os.getenv("OLLAMA_RETRY_TIMEOUT_SECONDS", "600"))
+MAX_RETRIES = int(os.getenv("OLLAMA_MAX_RETRIES", "0"))
 MAX_OUTPUT_TOKENS = int(os.getenv("OLLAMA_NUM_PREDICT", "512"))
+NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", "4096"))
+KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "30m")
+# This machine's measured sweet spot is its four physical CPU cores; override per host if needed.
+NUM_THREAD = int(os.getenv("OLLAMA_NUM_THREAD", "4"))
 logger = logging.getLogger(__name__)
+
+
+def ollama_runtime_options() -> dict[str, int | str]:
+    """Return one shared set of resource options for every Ollama agent."""
+    options: dict[str, int | str] = {"num_ctx": NUM_CTX, "keep_alive": KEEP_ALIVE}
+    if NUM_THREAD > 0:
+        options["num_thread"] = NUM_THREAD
+    return options
 
 
 def get_llm(timeout_seconds: float | None = None, max_output_tokens: int | None = None):
@@ -32,6 +44,7 @@ def get_llm(timeout_seconds: float | None = None, max_output_tokens: int | None 
         base_url=BASE_URL,
         temperature=0,
         num_predict=max_output_tokens or MAX_OUTPUT_TOKENS,
+        **ollama_runtime_options(),
         client_kwargs={"timeout": request_timeout},
         async_client_kwargs={"timeout": request_timeout},
     )

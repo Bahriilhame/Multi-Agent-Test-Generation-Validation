@@ -16,6 +16,7 @@ import time
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
+import os
 from typing import Any
 
 from fastapi import HTTPException
@@ -34,6 +35,7 @@ class Store:
                 CREATE TABLE IF NOT EXISTS execution_results(id TEXT PRIMARY KEY, run_id TEXT NOT NULL, created_at TEXT NOT NULL, proposal_ids TEXT NOT NULL, payload TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS snapshots(id TEXT PRIMARY KEY, run_id TEXT NOT NULL, kind TEXT NOT NULL, created_at TEXT NOT NULL, manifest TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, action TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS revalidation_jobs(id TEXT PRIMARY KEY, run_id TEXT NOT NULL, test_id TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, payload TEXT NOT NULL);
             """)
 
     def connect(self):
@@ -137,7 +139,26 @@ class SmartTestService:
         self.store = Store(self.data_dir / "desktop.sqlite3")
         self.processes: dict[str, subprocess.Popen] = {}
         self.lock = threading.RLock()
+        # Keep this CPU-bound local model to one active workload per desktop backend.
+        # Ollama queues competing generations and makes each UI run appear stalled.
+        self.ollama_workload_lock = threading.Lock()
+        self.revalidation_cancellations: dict[str, threading.Event] = {}
+        self.revalidation_semaphore = threading.Semaphore(1)
+        self._recover_interrupted_revalidations()
         self.allowed_roots = [self.repo_root, Path.home(), self.data_dir]
+
+    def _recover_interrupted_revalidations(self):
+        with self.store.connect() as db:
+            jobs = db.execute("SELECT * FROM revalidation_jobs WHERE status IN ('queued','running')").fetchall()
+            for row in jobs:
+                payload = json.loads(row["payload"])
+                can_review = bool((payload.get("deterministic") or {}).get("eligible"))
+                status = "human_review_required" if can_review else "failed"
+                phase = "human_review_required" if can_review else "interrupted"
+                message = "Le backend a redémarré pendant la revue; les vérifications déterministes ont été conservées." if can_review else "Le backend a redémarré avant la fin des vérifications déterministes."
+                payload.update({"phase": phase, "progress": 100, "llm_error": message, "logs": [*payload.get("logs", []), message]})
+                db.execute("UPDATE revalidation_jobs SET status=?,updated_at=?,payload=? WHERE id=?", (status, now(), json.dumps(payload, ensure_ascii=False), row["id"]))
+                db.execute("INSERT INTO audit(run_id,action,payload,created_at) VALUES(?,?,?,?)", (row["run_id"], "proposal_revalidation_llm_unavailable" if can_review else "proposal_revalidation_failed", json.dumps({"job_id": row["id"], "test_id": row["test_id"], **payload}, ensure_ascii=False), now()))
 
     @staticmethod
     def validate_compatible_project(path: Path) -> Path:
@@ -201,11 +222,17 @@ class SmartTestService:
 
     def start_run(self, payload: dict[str, Any]) -> str:
         project = self.authorize_project(payload["project"])
+        if not self.ollama_workload_lock.acquire(blocking=False):
+            raise HTTPException(409, "Une exécution Ollama est déjà en cours. Attendez sa fin avant de lancer un autre workflow.")
         run_id = uuid.uuid4().hex[:16]
-        with self.store.connect() as db:
-            db.execute("INSERT INTO runs(id,project,status,created_at) VALUES(?,?,?,?)", (run_id, str(project), "queued", now()))
-        thread = threading.Thread(target=self._run_pipeline, args=(run_id, project, payload), daemon=True)
-        thread.start()
+        try:
+            with self.store.connect() as db:
+                db.execute("INSERT INTO runs(id,project,status,created_at) VALUES(?,?,?,?)", (run_id, str(project), "queued", now()))
+            thread = threading.Thread(target=self._run_pipeline, args=(run_id, project, payload), daemon=True)
+            thread.start()
+        except Exception:
+            self.ollama_workload_lock.release()
+            raise
         return run_id
 
     def _run_pipeline(self, run_id: str, project: Path, payload: dict[str, Any]):
@@ -255,6 +282,7 @@ class SmartTestService:
         finally:
             with self.lock:
                 self.processes.pop(run_id, None)
+            self.ollama_workload_lock.release()
 
     def _load_proposals(self, run_id: str, project: Path, run_dir: Path):
         candidates = [run_dir / "generated_tests" / "test_generated_best.py", run_dir / "generated_tests" / "test_generated_final.py"]
@@ -277,7 +305,8 @@ class SmartTestService:
             item.update({"status": status, "decision": "pending", "original_code": old["code"] if old else "",
                          "target": target, "source_fingerprint": old["fingerprint"] if old else None,
                          "target_file_fingerprint": digest(current_files[target]) if target in current_files else None,
-                         "proposed_code": item["code"], "origin": "SmartTest-AI agents"})
+                         "proposed_code": item["code"], "ai_generated_code": item["code"], "code_revision": 0,
+                         "edit_history": [], "critic_validation": None, "origin": "SmartTest-AI agents"})
             payloads.append(item)
         report = self.read_json(run_dir / "report.json", {})
         # Omission from a generated candidate is not an instruction to delete a
@@ -318,6 +347,10 @@ class SmartTestService:
         result["ledger"] = self.read_json(run_dir / "problem_ledger.json", []) if run_dir else []
         result["critic_responses"] = [p.read_text(encoding="utf-8", errors="replace") for p in sorted(run_dir.glob("critic_response_iteration-*.txt"))] if run_dir else []
         result["proposals"] = self.proposals(run_id)
+        with self.store.connect() as db:
+            result["audit"] = [{**dict(event), "payload": json.loads(event["payload"])} for event in
+                               db.execute("SELECT id,action,payload,created_at FROM audit WHERE run_id=? ORDER BY id", (run_id,))]
+        result["events"].extend(self._revalidation_events(result["audit"]))
         result["logs"] = (self.data_dir / "logs" / f"{run_id}.log").read_text(encoding="utf-8", errors="replace")[-60000:] if (self.data_dir / "logs" / f"{run_id}.log").is_file() else ""
         return result
 
@@ -339,6 +372,293 @@ class SmartTestService:
             rows = db.execute("SELECT payload FROM proposals WHERE run_id=?", (run_id,)).fetchall()
         return [json.loads(row[0]) for row in rows]
 
+    def save_proposal_edit(self, run_id: str, test_id: str, code: str) -> dict[str, Any]:
+        run = self.get_run(run_id)
+        if run["status"] not in {"completed", "failed"}: raise HTTPException(409, "Tests can be edited after the workflow stops.")
+        records = parse_tests(code)
+        with self.store.connect() as db:
+            row = db.execute("SELECT payload FROM proposals WHERE run_id=? AND test_id=?", (run_id, test_id)).fetchone()
+            if not row: raise HTTPException(404, "Test proposal not found")
+            proposal = json.loads(row[0])
+            if proposal["status"] in {"unchanged", "deleted"}: raise HTTPException(409, "This proposal cannot be edited.")
+            if len(records) != 1 or records[0]["id"] != proposal["id"].split("::")[-1]:
+                raise HTTPException(422, "Edit exactly one pytest test and preserve its name.")
+            clean_code = records[0]["code"]
+            old_code = proposal["proposed_code"]
+            if clean_code != old_code:
+                old_revision = int(proposal.get("code_revision", 0))
+                proposal.setdefault("edit_history", []).append({"revision": old_revision, "code": old_code,
+                    "fingerprint": digest(old_code.encode()), "saved_at": now(), "source": "previous_version"})
+                proposal["code_revision"] = old_revision + 1
+                proposal["proposed_code"] = clean_code
+                proposal["imports"] = list(dict.fromkeys([*proposal.get("imports", []), *records[0].get("imports", [])]))
+                proposal["manual_edit"] = clean_code != proposal.get("ai_generated_code", old_code)
+                proposal["critic_validation"] = None
+                proposal["decision"] = "pending"
+                db.execute("UPDATE proposals SET payload=? WHERE run_id=? AND test_id=?", (json.dumps(proposal, ensure_ascii=False), run_id, test_id))
+        if clean_code != old_code:
+            self.store.audit(run_id, "proposal_edit_saved", {"test_id": test_id, "revision": proposal["code_revision"], "fingerprint": digest(clean_code.encode())})
+        return proposal
+
+    def reset_proposal_edit(self, run_id: str, test_id: str) -> dict[str, Any]:
+        proposal = next((item for item in self.proposals(run_id) if item["id"] == test_id), None)
+        if not proposal: raise HTTPException(404, "Test proposal not found")
+        restored = self.save_proposal_edit(run_id, test_id, proposal.get("ai_generated_code", proposal["proposed_code"]))
+        self.store.audit(run_id, "proposal_reset", {"test_id": test_id, "revision": restored.get("code_revision", 0)})
+        return restored
+
+    def revalidate_proposal(self, run_id: str, test_id: str, retry_unavailable: bool = False) -> dict[str, Any]:
+        run = self.get_run(run_id)
+        proposal = next((item for item in run["proposals"] if item["id"] == test_id), None)
+        if not proposal: raise HTTPException(404, "Test proposal not found")
+        code = proposal["proposed_code"]
+        fingerprint = digest(code.encode())
+        evidence = next((record["result"] for record in self.execution_results(run_id)
+            if test_id in record["proposal_ids"] and record["result"].get("exit_code") == 0
+            and record["result"].get("preview_code_fingerprints", {}).get(test_id) == fingerprint
+            and record["result"].get("preview_code_revisions", {}).get(test_id, 0) == proposal.get("code_revision", 0)
+            and any(case.get("name", "").split("[", 1)[0].split("::")[-1] == proposal["name"] and case.get("status") == "passed" for case in record["result"].get("test_cases", []))), None)
+        if not evidence: raise HTTPException(409, "Run the latest saved test version successfully before revalidating its relevance.")
+        existing = proposal.get("critic_validation") or {}
+        if existing.get("fingerprint") == fingerprint and existing.get("revision") == proposal.get("code_revision", 0) and (existing.get("llm_status") == "completed" or existing.get("method") == "deterministic_block" or existing.get("method") == "human_review" and not retry_unavailable):
+            return {"test_id": test_id, "status": "completed", "cached": True, "validation": existing}
+        with self.store.connect() as db:
+            statuses = "'queued','running'" if retry_unavailable else "'queued','running','human_review_required'"
+            active = db.execute(f"SELECT * FROM revalidation_jobs WHERE run_id=? AND test_id=? AND status IN ({statuses}) ORDER BY created_at DESC LIMIT 1", (run_id, test_id)).fetchone()
+            if active: return {"job_id": active["id"], "test_id": test_id, "status": active["status"], **json.loads(active["payload"])}
+        if not self.ollama_workload_lock.acquire(blocking=False):
+            raise HTTPException(409, "Un appel Ollama est déjà en cours. Réessayez la revalidation après la fin du workflow actif.")
+        job_id = uuid.uuid4().hex
+        payload = {"revision": proposal.get("code_revision", 0), "fingerprint": fingerprint, "progress": 0, "phase": "queued", "logs": ["Revalidation ciblée en attente."], "deterministic": None}
+        try:
+            with self.store.connect() as db:
+                db.execute("INSERT INTO revalidation_jobs(id,run_id,test_id,status,created_at,updated_at,payload) VALUES(?,?,?,?,?,?,?)", (job_id, run_id, test_id, "queued", now(), now(), json.dumps(payload, ensure_ascii=False)))
+            cancel = threading.Event()
+            with self.lock: self.revalidation_cancellations[job_id] = cancel
+            self.store.audit(run_id, "proposal_revalidation_started", {"job_id": job_id, "test_id": test_id, "revision": payload["revision"]})
+            threading.Thread(target=self._run_revalidation, args=(job_id, run_id, test_id, cancel), daemon=True).start()
+        except Exception:
+            self.ollama_workload_lock.release()
+            raise
+        return {"job_id": job_id, "test_id": test_id, "status": "queued", **payload}
+
+    def _save_revalidation_job(self, job_id: str, status: str, payload: dict[str, Any], *, event: str | None = None):
+        with self.store.connect() as db:
+            row = db.execute("SELECT run_id,test_id,status FROM revalidation_jobs WHERE id=?", (job_id,)).fetchone()
+            if not row: return
+            if row["status"] == "cancelled" and status != "cancelled": return
+            db.execute("UPDATE revalidation_jobs SET status=?,updated_at=?,payload=? WHERE id=?", (status, now(), json.dumps(payload, ensure_ascii=False), job_id))
+        if event: self.store.audit(row["run_id"], event, {"job_id": job_id, "test_id": row["test_id"], **payload})
+
+    def get_revalidation_job(self, run_id: str, job_id: str) -> dict[str, Any]:
+        with self.store.connect() as db:
+            row = db.execute("SELECT * FROM revalidation_jobs WHERE id=? AND run_id=?", (job_id, run_id)).fetchone()
+        if not row: raise HTTPException(404, "Revalidation job not found")
+        return {"job_id": row["id"], "run_id": row["run_id"], "test_id": row["test_id"], "status": row["status"], "created_at": row["created_at"], "updated_at": row["updated_at"], **json.loads(row["payload"])}
+
+    def cancel_revalidation(self, run_id: str, job_id: str) -> dict[str, Any]:
+        job = self.get_revalidation_job(run_id, job_id)
+        if job["status"] not in {"queued", "running"}: raise HTTPException(409, "Revalidation job is already finished")
+        with self.lock:
+            event = self.revalidation_cancellations.get(job_id)
+            if event: event.set()
+        job["status"] = "cancelled"
+        job["phase"] = "cancelled"
+        job["logs"] = [*job.get("logs", []), "Annulation demandée par l’utilisateur."]
+        self._save_revalidation_job(job_id, "cancelled", {key: value for key, value in job.items() if key not in {"job_id", "run_id", "test_id", "created_at", "updated_at", "status"}}, event="proposal_revalidation_cancelled")
+        return self.get_revalidation_job(run_id, job_id)
+
+    def human_validate_proposal(self, run_id: str, job_id: str, note: str = "") -> dict[str, Any]:
+        job = self.get_revalidation_job(run_id, job_id)
+        if job["status"] != "human_review_required": raise HTTPException(409, "Human confirmation is available only when the semantic LLM review is unavailable.")
+        if not (job.get("deterministic") or {}).get("eligible"): raise HTTPException(409, "Deterministic checks did not authorize human relevance confirmation.")
+        run = self.get_run(run_id)
+        proposal = next((item for item in run["proposals"] if item["id"] == job["test_id"]), None)
+        if not proposal or proposal.get("code_revision", 0) != job.get("revision") or digest(proposal["proposed_code"].encode()) != job.get("fingerprint"):
+            raise HTTPException(409, "The proposal changed; validate its latest revision instead.")
+        evidence = self._passing_preview(run_id, proposal)
+        if not evidence: raise HTTPException(409, "A passing Docker execution of the latest revision is still required.")
+        validation = {"revision": job["revision"], "fingerprint": job["fingerprint"], "accepted": True, "method": "human_review",
+            "llm_status": "unavailable", "deterministic": job.get("deterministic"), "summary": "Pertinence confirmée explicitement par un humain après vérification des preuves déterministes.", "human_note": note[:1000], "validated_at": now()}
+        proposal["critic_validation"] = validation
+        with self.store.connect() as db: db.execute("UPDATE proposals SET payload=? WHERE run_id=? AND test_id=?", (json.dumps(proposal, ensure_ascii=False), run_id, proposal["id"]))
+        payload = {**job, "status": "completed_human", "phase": "human_confirmed", "progress": 100, "validation": validation, "logs": [*job.get("logs", []), "Pertinence confirmée par l’utilisateur; preuve Docker vérifiée."], "completed_at": now()}
+        self._save_revalidation_job(job_id, "completed_human", {key: value for key, value in payload.items() if key not in {"job_id", "run_id", "test_id", "created_at", "updated_at", "status"}}, event="proposal_human_relevance_confirmed")
+        return self.get_revalidation_job(run_id, job_id)
+
+    def _passing_preview(self, run_id: str, proposal: dict[str, Any]) -> dict[str, Any] | None:
+        fingerprint = digest(proposal["proposed_code"].encode())
+        for record in self.execution_results(run_id):
+            result = record["result"]
+            if proposal["id"] in record["proposal_ids"] and result.get("exit_code") == 0 and result.get("preview_code_fingerprints", {}).get(proposal["id"]) == fingerprint and result.get("preview_code_revisions", {}).get(proposal["id"], 0) == proposal.get("code_revision", 0) and any(case.get("name", "").split("[", 1)[0].split("::")[-1] == proposal["name"] and case.get("status") == "passed" for case in result.get("test_cases", [])):
+                return result
+        return None
+
+    def _run_revalidation(self, job_id: str, run_id: str, test_id: str, cancel: threading.Event):
+        started = time.monotonic()
+        acquired = False
+        try:
+            while not cancel.is_set() and not acquired:
+                acquired = self.revalidation_semaphore.acquire(timeout=.2)
+            if cancel.is_set(): return
+            run = self.get_run(run_id)
+            proposal = next((item for item in run["proposals"] if item["id"] == test_id), None)
+            if not proposal: raise ValueError("Proposal not found")
+            code = proposal["proposed_code"]
+            fingerprint = digest(code.encode())
+            evidence = self._passing_preview(run_id, proposal)
+            if not evidence: raise ValueError("Latest version has no successful Docker preview")
+            deterministic = self._deterministic_relevance(run, proposal, evidence)
+            payload = {"revision": proposal.get("code_revision", 0), "fingerprint": fingerprint, "progress": 25, "phase": "deterministic_review", "deterministic": deterministic, "logs": ["Vérification AST, assertions, exécution et doublons terminée."]}
+            self._save_revalidation_job(job_id, "running", payload, event="proposal_revalidation_progress")
+            if cancel.is_set(): return
+            if not deterministic["eligible"]:
+                validation = {"revision": payload["revision"], "fingerprint": fingerprint, "accepted": False, "method": "deterministic_block", "deterministic": deterministic, "summary": "Les preuves déterministes ne permettent pas la validation." , "validated_at": now()}
+                proposal["critic_validation"] = validation
+                with self.store.connect() as db: db.execute("UPDATE proposals SET payload=? WHERE run_id=? AND test_id=?", (json.dumps(proposal, ensure_ascii=False), run_id, test_id))
+                payload.update({"progress": 100, "phase": "deterministic_block", "validation": validation, "logs": [*payload["logs"], "Revalidation bloquée par les preuves déterministes."]})
+                self._save_revalidation_job(job_id, "completed", payload, event="proposal_revalidation_finished")
+                return
+            payload.update({"progress": 45, "phase": "semantic_critic", "logs": [*payload["logs"], "Critique-Pertinence examine uniquement le test ciblé et son contexte source."]})
+            self._save_revalidation_job(job_id, "running", payload, event="critic_revalidation_started")
+            project = self.authorize_project(run["project"])
+            source_context = self._targeted_source_context(project, proposal, code)
+            if cancel.is_set(): return
+            prompt = self._relevance_prompt(proposal, code, source_context, evidence, deterministic)
+            payload.update({"progress": 65, "prompt_chars": len(prompt), "source_chars": len(source_context), "logs": [*payload["logs"], f"Prompt ciblé: {len(prompt)} caractères; contexte source: {len(source_context)} caractères."]})
+            self._save_revalidation_job(job_id, "running", payload, event="proposal_revalidation_progress")
+            report = run.get("report") or {}
+            from tools.critic_schema import validate_critic_response
+            from tools.ollama_json import ask_llm_json
+            revalidation_timeout = max(30, min(1800, int(os.getenv("SMARTTEST_REVALIDATION_TIMEOUT_SECONDS", "300"))))
+            raw = ask_llm_json(prompt, timeout_seconds=revalidation_timeout, wall_timeout_seconds=revalidation_timeout, max_output_tokens=300, model_name=(report.get("configuration") or {}).get("model"), cancel_event=cancel)
+            if cancel.is_set(): return
+            critic = validate_critic_response(raw, code, evidence, source_context=source_context)
+            minimum = (report.get("critic") or {}).get("semantic_minimum_score", 70)
+            blockers = any(issue.get("severity") in {"critical", "major"} and issue.get("category") in {"test_defect", "source_defect", "environment_defect"} for issue in critic["issues"])
+            validation = {"revision": proposal.get("code_revision", 0), "fingerprint": fingerprint, "accepted": critic["score"] >= minimum and not blockers and not critic["uncertain_issues"], "method": "semantic_critic", "llm_status": "completed", "score": critic["score"], "dimensions": critic["dimensions"], "issues": critic["issues"], "unsupported_issues": critic["unsupported_issues"], "summary": critic["summary"], "deterministic": deterministic, "duration_seconds": round(time.monotonic() - started, 2), "validated_at": now()}
+            current = next((item for item in self.proposals(run_id) if item["id"] == test_id), None)
+            if not current or current.get("code_revision", 0) != proposal.get("code_revision", 0) or digest(current["proposed_code"].encode()) != fingerprint:
+                payload.update({"progress": 100, "phase": "stale", "logs": [*payload["logs"], "Le test a changé pendant la revalidation; cette réponse périmée est ignorée."]})
+                self._save_revalidation_job(job_id, "stale", payload, event="proposal_revalidation_stale")
+                return
+            current["critic_validation"] = validation
+            with self.store.connect() as db: db.execute("UPDATE proposals SET payload=? WHERE run_id=? AND test_id=?", (json.dumps(current, ensure_ascii=False), run_id, test_id))
+            payload.update({"progress": 100, "phase": "completed", "validation": validation, "duration_seconds": validation["duration_seconds"], "logs": [*payload["logs"], f"Revalidation terminée en {validation['duration_seconds']} s · score {validation['score']}."]})
+            self._save_revalidation_job(job_id, "completed", payload, event="proposal_critic_revalidated")
+        except InterruptedError as exc:
+            if cancel.is_set(): return
+            self._llm_unavailable(job_id, run_id, test_id, str(exc), started)
+        except Exception as exc:
+            from httpx import TimeoutException
+            if cancel.is_set(): return
+            if isinstance(exc, (TimeoutError, TimeoutException, ConnectionError, OSError)) or exc.__class__.__module__.startswith(("httpx", "httpcore")):
+                self._llm_unavailable(job_id, run_id, test_id, f"{type(exc).__name__}: {exc}", started)
+            else:
+                self._llm_unavailable(job_id, run_id, test_id, f"Critic error: {type(exc).__name__}: {exc}", started)
+        finally:
+            if acquired: self.revalidation_semaphore.release()
+            with self.lock: self.revalidation_cancellations.pop(job_id, None)
+            self.ollama_workload_lock.release()
+
+    def _llm_unavailable(self, job_id: str, run_id: str, test_id: str, error: str, started: float):
+        job = self.get_revalidation_job(run_id, job_id)
+        if job["status"] == "cancelled": return
+        payload = {key: value for key, value in job.items() if key not in {"job_id", "run_id", "test_id", "created_at", "updated_at", "status"}}
+        if not (payload.get("deterministic") or {}).get("eligible"):
+            payload.update({"phase": "failed", "progress": 100, "llm_error": error[:1200], "duration_seconds": round(time.monotonic() - started, 2), "logs": [*payload.get("logs", []), error[:500]]})
+            self._save_revalidation_job(job_id, "failed", payload, event="proposal_revalidation_failed")
+            return
+        payload.update({"phase": "human_review_required", "progress": 100, "llm_error": error[:1200], "duration_seconds": round(time.monotonic() - started, 2), "logs": [*payload.get("logs", []), f"Critique sémantique indisponible : {error[:500]}", "Les preuves déterministes sont conservées; confirmation humaine explicite disponible."]})
+        validation = {"revision": job["revision"], "fingerprint": job["fingerprint"], "accepted": False, "method": "deterministic_pending_human", "llm_status": "unavailable", "deterministic": job.get("deterministic"), "llm_error": error[:1200], "duration_seconds": payload["duration_seconds"], "summary": "Pertinence en attente d’une confirmation humaine.", "validated_at": now()}
+        with self.store.connect() as db:
+            row = db.execute("SELECT payload FROM proposals WHERE run_id=? AND test_id=?", (run_id, test_id)).fetchone()
+            if row:
+                proposal = json.loads(row[0])
+                if proposal.get("code_revision", 0) == job["revision"] and digest(proposal["proposed_code"].encode()) == job["fingerprint"]:
+                    proposal["critic_validation"] = validation
+                    db.execute("UPDATE proposals SET payload=? WHERE run_id=? AND test_id=?", (json.dumps(proposal, ensure_ascii=False), run_id, test_id))
+        payload["validation"] = validation
+        self._save_revalidation_job(job_id, "human_review_required", payload, event="proposal_revalidation_llm_unavailable")
+
+    def _deterministic_relevance(self, run: dict[str, Any], proposal: dict[str, Any], evidence: dict[str, Any]) -> dict[str, Any]:
+        tree = ast.parse(proposal["proposed_code"])
+        tests = [node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_")]
+        assertions = sum(isinstance(node, ast.Assert) or isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "raises" for test in tests for node in ast.walk(test))
+        normalized = []
+        for test in tests:
+            clone = ast.fix_missing_locations(ast.parse(ast.unparse(test)))
+            for node in ast.walk(clone):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)): node.name = "test_case"
+            normalized.append(ast.dump(clone, include_attributes=False))
+        duplicates = []
+        project = self.authorize_project(run["project"])
+        for path in (project / "tests").rglob("test_*.py") if (project / "tests").is_dir() else []:
+            try:
+                if path.is_symlink() or path == project / proposal.get("target", "") or path.stat().st_size > 200_000: continue
+            except OSError: continue
+            try:
+                for record in parse_tests(path.read_text(encoding="utf-8", errors="replace"), str(path)):
+                    prior_tree = ast.parse(record["code"])
+                    for node in ast.walk(prior_tree):
+                        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)): node.name = "test_case"
+                    prior = ast.dump(prior_tree, include_attributes=False)
+                    if prior in normalized: duplicates.append(record["id"])
+            except (HTTPException, OSError, SyntaxError): continue
+        case = next((item for item in evidence.get("test_cases", []) if item.get("name", "").split("[", 1)[0].split("::")[-1] == proposal["name"]), {})
+        coverage = evidence.get("coverage")
+        if isinstance(coverage, dict): coverage = (coverage.get("totals") or {}).get("percent_covered")
+        return {"syntax_valid": True, "test_count": len(tests), "assertions": assertions, "duplicate_tests": sorted(set(duplicates)), "pytest_passed": case.get("status") == "passed" and evidence.get("exit_code") == 0, "coverage": coverage, "eligible": bool(tests) and assertions > 0 and not duplicates and case.get("status") == "passed" and evidence.get("exit_code") == 0}
+
+    def _targeted_source_context(self, project: Path, proposal: dict[str, Any], code: str) -> str:
+        try:
+            tree = ast.parse(code)
+            names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)} | {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+        except SyntaxError: return ""
+        blocks = []
+        scanned = 0
+        for path in project.rglob("*.py"):
+            if path.is_symlink() or any(part in {".git", ".venv", "venv", "site-packages", "node_modules", "tests", "__pycache__"} for part in path.parts): continue
+            scanned += 1
+            if scanned > 500: break
+            try:
+                if path.stat().st_size > 150_000: continue
+            except OSError: continue
+            try: tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, SyntaxError): continue
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name in names:
+                    snippet = "\n".join(lines[node.lineno - 1:getattr(node, "end_lineno", node.lineno)])
+                    blocks.append(f"# {path.relative_to(project).as_posix()}\n{snippet[:1800]}")
+                    if sum(map(len, blocks)) >= 6000: break
+            if sum(map(len, blocks)) >= 6000: break
+        return "\n\n".join(blocks)[:6000]
+
+    @staticmethod
+    def _relevance_prompt(proposal: dict[str, Any], code: str, source: str, evidence: dict[str, Any], deterministic: dict[str, Any]) -> str:
+        test_case = next((case for case in evidence.get("test_cases", []) if case.get("name", "").split("[", 1)[0].split("::")[-1] == proposal["name"]), {})
+        compact_evidence = {
+            "exit_code": evidence.get("exit_code"),
+            "execution_status": evidence.get("execution_status"),
+            "test_case": {
+                "name": test_case.get("name", proposal["name"]),
+                "status": test_case.get("status"),
+                "duration_seconds": test_case.get("duration_seconds"),
+                "message": str(test_case.get("message") or "")[:300],
+            },
+        }
+        if evidence.get("failure_details"):
+            compact_evidence["failure_details"] = str(evidence["failure_details"])[:500]
+        return ("You are Critique-Pertinence. Review only this one pytest test for semantic relevance against the source. Do not infer correctness from passing execution or coverage. Return only JSON: {\"score\":0-100,\"dimensions\":{\"contract\":0-25,\"assertions\":0-25,\"edge_cases\":0-25,\"independence\":0-25},\"issues\":[{\"test_name\":\"exact test name\",\"severity\":\"critical|major|minor\",\"category\":\"test_defect|source_defect|environment_defect|contract_uncertainty\",\"evidence\":\"exact substring from test or execution\",\"reason\":\"factual\",\"suggestion\":\"action\"}],\"summary\":\"short\",\"feedback_for_generator\":[],\"feedback_for_analyst\":[],\"next_iteration_strategy\":\"short\"}. Dimensions must sum to score; use [] if no grounded issue.\n"
+                f"TEST {proposal['name']}:\n{code[:3500]}\nSOURCE (only referenced definitions):\n{source[:6000]}\n"
+                f"LATEST PASSING PYTEST EVIDENCE:\n{json.dumps(compact_evidence, ensure_ascii=False, separators=(',', ':'))[:800]}\n"
+                f"DETERMINISTIC CHECKS:\n{json.dumps(deterministic, ensure_ascii=False)}\nTotal prompt bounded to one test and relevant evidence; cite exact evidence.")
+
+    def _revalidation_events(self, audit: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        actions = {"proposal_revalidation_started": "started", "proposal_revalidation_progress": "partial", "critic_revalidation_started": "started", "proposal_critic_revalidated": "completed", "proposal_revalidation_llm_unavailable": "partial", "proposal_revalidation_cancelled": "cancelled", "proposal_human_relevance_confirmed": "completed", "proposal_revalidation_finished": "completed", "proposal_revalidation_failed": "failed", "proposal_revalidation_stale": "cancelled"}
+        return [{"timestamp": event["created_at"], "node": "critic", "status": actions[event["action"]], "detail": f"{event['action']} · {event['payload'].get('test_id', '')} · {event['payload'].get('phase', '')}", "role": "Critique-Pertinence", "output_summary": event["payload"], "revalidation": True} for event in audit if event["action"] in actions]
+
     def decide(self, run_id: str, test_id: str, decision: str, code: str | None = None, confirm_delete: bool = False) -> dict[str, Any]:
         if decision not in {"accepted", "rejected", "pending"}:
             raise HTTPException(422, "Decision must be accepted, rejected or pending")
@@ -358,10 +678,10 @@ class SmartTestService:
                     raise HTTPException(422, "Edit exactly one pytest test function per proposal")
                 if records[0]["id"] != proposal["id"].split("::")[-1]:
                     raise HTTPException(422, "Manual edits must keep the original test name")
+                if records[0]["code"] != proposal["proposed_code"]:
+                    raise HTTPException(409, "Save manual edits through the versioned proposal endpoint before deciding.")
                 if decision == "accepted":
                     self._require_passing_validation(run_id, proposal, records[0]["code"])
-                proposal["proposed_code"] = records[0]["code"]
-                proposal["manual_edit"] = True
             elif decision == "accepted":
                 self._require_passing_validation(run_id, proposal, None)
             proposal["decision"] = decision
@@ -372,8 +692,6 @@ class SmartTestService:
     def _require_passing_validation(self, run_id: str, proposal: dict[str, Any], code: str | None) -> None:
         """Accept only a proposal whose exact code passed an eligible run/preview."""
         run = self.get_run(run_id)
-        if run["status"] != "completed":
-            raise HTTPException(409, "A proposal can be accepted only after its run completes successfully.")
         report = run.get("report") or {}
         critic = report.get("critic") or {}
         execution = report.get("execution") or {}
@@ -382,7 +700,17 @@ class SmartTestService:
         failed = {str(value).split("[", 1)[0].split("::")[-1] for value in
                   [*critic.get("generated_failed_tests", []), *execution.get("generated_failed_tests", [])]}
         name = proposal.get("name") or proposal.get("id", "").split("::")[-1]
-        if code is None or code == proposal.get("proposed_code"):
+        human_modified = proposal.get("manual_edit") or proposal.get("proposed_code") != proposal.get("ai_generated_code", proposal.get("proposed_code"))
+        if human_modified:
+            fingerprint = digest(proposal["proposed_code"].encode("utf-8"))
+            validation = proposal.get("critic_validation") or {}
+            if validation.get("accepted") is not True or validation.get("revision") != proposal.get("code_revision", 0) or validation.get("fingerprint") != fingerprint:
+                raise HTTPException(409, "The latest human-modified version must pass relevance revalidation before acceptance.")
+            code = proposal["proposed_code"]
+        else:
+            if run["status"] != "completed":
+                raise HTTPException(409, "AI-generated proposals require a successfully completed initial run.")
+        if not human_modified and (code is None or code == proposal.get("proposed_code")):
             if (critic.get("accepted") is True and execution.get("exit_code") == 0
                     and name in passed and name not in failed):
                 return
@@ -406,6 +734,7 @@ class SmartTestService:
                 for case in cases
             )
             if (result.get("exit_code") == 0 and fingerprints.get(proposal["id"]) == fingerprint
+                    and result.get("preview_code_revisions", {}).get(proposal["id"], 0) == proposal.get("code_revision", 0)
                     and exact_test_passed):
                 return
         raise HTTPException(409, "Edited test code must pass a saved preview before it can be accepted.")
@@ -577,6 +906,8 @@ class SmartTestService:
                 "generated_failed": critic.get("generated_tests_failed"),
                 "duration_seconds": timings.get("workflow_wall_seconds", report.get("duration_seconds")),
             }
+            with self.store.connect() as db:
+                row["human_review"] = dict(db.execute("SELECT SUM(CASE WHEN action='proposal_edit_saved' THEN 1 ELSE 0 END) AS edits, SUM(CASE WHEN action='proposal_preview_finished' THEN 1 ELSE 0 END) AS executions, SUM(CASE WHEN action IN ('proposal_critic_revalidated','proposal_revalidation_llm_unavailable','proposal_human_relevance_confirmed') THEN 1 ELSE 0 END) AS revalidations, MAX(CASE WHEN action IN ('proposal_edit_saved','proposal_preview_finished','proposal_critic_revalidated','proposal_revalidation_llm_unavailable','proposal_human_relevance_confirmed') THEN created_at END) AS last_activity FROM audit WHERE run_id=?", (row["id"],)).fetchone())
         return rows
 
     def preview(self, run_id: str, test_ids: list[str] | None = None, timeout: int = 120, code: str | None = None) -> dict[str, Any]:
@@ -592,6 +923,8 @@ class SmartTestService:
             parsed = parse_tests(code, selected[0]["target"])
             if len(parsed) != 1 or parsed[0]["id"] != selected[0]["id"].split("::")[-1]:
                 raise HTTPException(422, "Edited preview must contain exactly the selected test and preserve its name.")
+            if parsed[0]["code"] != selected[0]["proposed_code"]:
+                raise HTTPException(409, "Save the edited test before running its preview.")
             selected_code[selected[0]["id"]] = parsed[0]["code"]
         imports = list(dict.fromkeys(imp for p in selected for imp in p.get("imports", [])))
         blocks = [
@@ -608,13 +941,15 @@ class SmartTestService:
             item["id"]: digest(selected_code.get(item["id"], item["proposed_code"]).encode("utf-8"))
             for item in selected
         }
+        result["preview_code_revisions"] = {item["id"]: int(item.get("code_revision", 0)) for item in selected}
+        result["review_origin"] = "human_modified" if any(item.get("manual_edit") for item in selected) else "ai_generated"
         result_id = uuid.uuid4().hex
         with self.store.connect() as db:
             db.execute("INSERT INTO execution_results(id,run_id,created_at,proposal_ids,payload) VALUES(?,?,?,?,?)",
                        (result_id, run_id, now(), json.dumps(proposal_ids), json.dumps(result, ensure_ascii=False)))
         result["id"] = result_id
         result["proposal_ids"] = proposal_ids
-        self.store.audit(run_id, "preview_finished", {"result_id": result_id, "selected": proposal_ids, "exit_code": result.get("exit_code"), "timed_out": result.get("timed_out")})
+        self.store.audit(run_id, "proposal_preview_finished", {"result_id": result_id, "selected": proposal_ids, "revisions": result["preview_code_revisions"], "review_origin": result["review_origin"], "exit_code": result.get("exit_code"), "timed_out": result.get("timed_out")})
         return result
 
     def execution_results(self, run_id: str) -> list[dict[str, Any]]:

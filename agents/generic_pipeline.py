@@ -144,8 +144,8 @@ def _bounded_llm_timeout(state: dict[str, Any], requested: int) -> int:
     return max(10, min(requested, int(remaining)))
 
 
-def _bounded_repair_timeout(state: dict[str, Any], default_seconds: int = 90) -> int:
-    """Keep schema/code repair calls short; deterministic fallback remains available."""
+def _bounded_repair_timeout(state: dict[str, Any], default_seconds: int = 600) -> int:
+    """Let repair calls use the configured model budget; don't retry on a false short deadline."""
     return _bounded_llm_timeout(state, max(10, int(os.getenv("SMARTTEST_LLM_REPAIR_TIMEOUT_SECONDS", str(default_seconds)))))
 
 
@@ -560,7 +560,7 @@ def plan_node(state: dict[str, Any]) -> dict[str, Any]:
                 + state.get("existing_tests_context", "")[:900]
             )
             (prompt_dir / f"analyst_repair_iteration-{iteration}.txt").write_text(repair_prompt, encoding="utf-8")
-            repair_timeout = _bounded_llm_timeout(state, min(timeout, int(os.getenv("SMARTTEST_ANALYST_REPAIR_TIMEOUT_SECONDS", "90"))))
+            repair_timeout = _bounded_llm_timeout(state, min(timeout, int(os.getenv("SMARTTEST_ANALYST_REPAIR_TIMEOUT_SECONDS", "600"))))
             persisted_calls = _record_llm_call(run_dir, "analyst_json_repair", iteration, prompt_chars=len(repair_prompt), max_output_tokens=400)
             repaired_raw = _timed_llm_call(ask_llm_json, repair_prompt, run_dir=run_dir, call_number=persisted_calls, timeout_seconds=repair_timeout, wall_timeout_seconds=repair_timeout + 10, max_output_tokens=400)
             llm_calls += 1
