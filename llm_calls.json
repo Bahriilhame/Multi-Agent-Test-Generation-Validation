@@ -1,5 +1,5 @@
 {
-  "total": 314,
+  "total": 324,
   "calls": [
     {
       "agent": "critic",
@@ -1570,6 +1570,136 @@
       "agent": "critic",
       "iteration": 0,
       "timestamp": "2026-11-26T21:15:08.888977+00:00"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-12-09T11:30:15.985847+00:00",
+      "duration_seconds": 0.0,
+      "outcome": "failed",
+      "attempt": 1,
+      "prompt_chars": 4816,
+      "response_chars": null,
+      "max_output_tokens": 650,
+      "output_tokens": null,
+      "error_type": "RuntimeError"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-12-09T11:30:16.234562+00:00",
+      "duration_seconds": 0.0,
+      "outcome": "failed",
+      "attempt": 1,
+      "prompt_chars": 4843,
+      "response_chars": null,
+      "max_output_tokens": 650,
+      "output_tokens": null,
+      "error_type": "RuntimeError"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-12-09T11:30:16.640660+00:00",
+      "duration_seconds": 0.0,
+      "outcome": "completed",
+      "attempt": 1,
+      "prompt_chars": 4819,
+      "response_chars": 150,
+      "max_output_tokens": 650,
+      "output_tokens": null,
+      "error_type": null
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-12-09T11:30:16.681367+00:00",
+      "duration_seconds": 0.0,
+      "outcome": "completed",
+      "attempt": 1,
+      "prompt_chars": 4819,
+      "response_chars": 150,
+      "max_output_tokens": 650,
+      "output_tokens": null,
+      "error_type": null
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-12-09T11:30:16.725184+00:00",
+      "duration_seconds": 0.0,
+      "outcome": "completed",
+      "attempt": 1,
+      "prompt_chars": 4821,
+      "response_chars": 355,
+      "max_output_tokens": 650,
+      "output_tokens": null,
+      "error_type": null
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-12-09T11:34:15.293258+00:00",
+      "duration_seconds": 0.0,
+      "outcome": "failed",
+      "attempt": 1,
+      "prompt_chars": 4816,
+      "response_chars": null,
+      "max_output_tokens": 650,
+      "output_tokens": null,
+      "error_type": "RuntimeError"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-12-09T11:34:15.445307+00:00",
+      "duration_seconds": 0.0,
+      "outcome": "failed",
+      "attempt": 1,
+      "prompt_chars": 4843,
+      "response_chars": null,
+      "max_output_tokens": 650,
+      "output_tokens": null,
+      "error_type": "RuntimeError"
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-12-09T11:34:15.752560+00:00",
+      "duration_seconds": 0.0,
+      "outcome": "completed",
+      "attempt": 1,
+      "prompt_chars": 4819,
+      "response_chars": 150,
+      "max_output_tokens": 650,
+      "output_tokens": null,
+      "error_type": null
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-12-09T11:34:15.779193+00:00",
+      "duration_seconds": 0.0,
+      "outcome": "completed",
+      "attempt": 1,
+      "prompt_chars": 4819,
+      "response_chars": 150,
+      "max_output_tokens": 650,
+      "output_tokens": null,
+      "error_type": null
+    },
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-12-09T11:34:15.808127+00:00",
+      "duration_seconds": 0.0,
+      "outcome": "completed",
+      "attempt": 1,
+      "prompt_chars": 4821,
+      "response_chars": 355,
+      "max_output_tokens": 650,
+      "output_tokens": null,
+      "error_type": null
     }
   ]
 }

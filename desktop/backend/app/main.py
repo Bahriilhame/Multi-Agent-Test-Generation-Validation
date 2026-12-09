@@ -185,6 +185,11 @@ def preview(run_id: str, payload: PreviewRequest):
     return service.preview(run_id, payload.test_ids, payload.timeout, payload.code)
 
 
+@app.post("/api/runs/{run_id}/candidate-validation")
+def validate_candidate(run_id: str, timeout: int = Query(default=180, ge=1, le=1800)):
+    return service.validate_candidate(run_id, timeout)
+
+
 @app.get("/api/runs/{run_id}/execution-results")
 def execution_results(run_id: str):
     return service.execution_results(run_id)

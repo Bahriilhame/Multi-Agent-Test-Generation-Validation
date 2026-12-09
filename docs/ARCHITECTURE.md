@@ -4,6 +4,8 @@
 
 `python main.py` remains the initial checkout demonstration. `platform_cli.py run SOURCE` invokes the project-generic LangGraph workflow. The latter uses these nodes:
 
+Each generic run stores LangGraph checkpoints in `workflow.sqlite` under its run directory. If the process is interrupted before a final report is written, resume from the saved project snapshot with `python platform_cli.py run --resume-run RUN_ID`. Resume checks the project fingerprint and continues from the last committed graph step; it does not rerun completed agents. Completed runs and modified snapshots are refused.
+
 ```text
 analyze/detect/coverage → generator → isolated validation → relevance critic
                                       ↑                         │

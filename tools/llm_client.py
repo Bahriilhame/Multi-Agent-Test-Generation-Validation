@@ -4,6 +4,7 @@ import logging
 import httpx
 from dotenv import load_dotenv
 from langchain_ollama import ChatOllama
+from tools.llm_usage import capture_response_usage
 
 load_dotenv()
 
@@ -64,6 +65,7 @@ def ask_llm(
         async def invoke_with_deadline() -> str:
             llm = get_llm(timeout_seconds=timeout_seconds, max_output_tokens=max_output_tokens)
             response = await asyncio.wait_for(llm.ainvoke(prompt), timeout=wall_timeout_seconds)
+            capture_response_usage(response)
             return response.content
 
         try:
@@ -83,6 +85,7 @@ def ask_llm(
         llm = get_llm(timeout_seconds=timeout_seconds)
         try:
             response = llm.invoke(prompt)
+            capture_response_usage(response)
             return response.content
         except httpx.ReadTimeout as error:
             last_error = error

@@ -33,6 +33,7 @@ from agents.generic_pipeline import (
 )
 from experiments.review_project_run import review as review_project_run
 from graph import generic_workflow
+from graph.state import TestingState
 from sandbox.dependency_image import build_project_image
 from sandbox.generic_runner import (
     _failure_details,
@@ -49,6 +50,41 @@ from tools.prompt_templates import build_analyst_prompt
 from tools.agent_contracts import extract_test_types, validate_generated_test_types
 from tools.problem_ledger import build_problem_ledger
 from ui.live_status import read_events, summarize_events
+
+
+def test_langgraph_state_schema_preserves_cli_quality_and_execution_options():
+    assert {
+        "mutation_testing", "max_mutants", "require_test_type_markers", "min_quality_score",
+        "max_repair_attempts", "workflow_timeout_seconds", "max_llm_calls", "workflow_elapsed_seconds",
+    }.issubset(TestingState.__annotations__)
+
+
+def test_generic_langgraph_workflow_resumes_after_sqlite_checkpoint(tmp_path, monkeypatch):
+    from langgraph.checkpoint.sqlite import SqliteSaver
+
+    calls = []
+    monkeypatch.setattr(generic_workflow, "analyze_node", lambda _state: calls.append("analyze") or {"stage": "analyzed"})
+    monkeypatch.setattr(generic_workflow, "plan_node", lambda _state: calls.append("analyst") or {"stage": "planned"})
+    monkeypatch.setattr(generic_workflow, "generate_node", lambda _state: calls.append("generator") or {"generated_tests": "def test_x(): assert True", "stage": "generated"})
+    monkeypatch.setattr(generic_workflow, "execute_node", lambda _state: calls.append("validation") or {"execution_result": {"exit_code": 0}, "stage": "executed"})
+    monkeypatch.setattr(generic_workflow, "critic_node", lambda _state: calls.append("critic") or {"accepted": True, "stage": "criticized"})
+    monkeypatch.setattr(generic_workflow, "finalize_node", lambda _state: calls.append("finalize") or {"final_report": {"status": "ACCEPTED"}, "stage": "completed"})
+    database = tmp_path / "workflow.sqlite"
+    config = {"configurable": {"thread_id": "resume-regression"}}
+    initial = {"run_dir": str(tmp_path), "iteration": 0, "max_iterations": 1, "max_repair_attempts": 0,
+               "llm_calls": 0, "max_llm_calls": 4, "accepted": False}
+    with SqliteSaver.from_conn_string(str(database)) as saver:
+        saver.setup()
+        interrupted = generic_workflow.build_generic_workflow(checkpointer=saver, interrupt_before=["analyst"])
+        interrupted.invoke(initial, config)
+        assert calls == ["analyze"]
+    with SqliteSaver.from_conn_string(str(database)) as saver:
+        saver.setup()
+        resumed = generic_workflow.build_generic_workflow(checkpointer=saver)
+        assert resumed.get_state(config).next == ("analyst",)
+        result = resumed.invoke(None, config)
+        assert result["final_report"]["status"] == "ACCEPTED"
+    assert calls == ["analyze", "analyst", "generator", "validation", "critic", "finalize"]
 
 
 def test_generated_test_code_requires_assertive_pytest_function():
@@ -256,11 +292,11 @@ def test_critic_still_reviews_and_routes_pytest_failures(monkeypatch):
         "coverage_before": 10,
         "coverage_after": 10,
     })
-    assert not calls  # Objective pytest failures use deterministic diagnostics without a slow critic LLM call.
+    assert calls  # Passing and failing cases both receive semantic review; objective failures still block acceptance.
     assert result["accepted"] is False
     assert result["critic_result"]["heuristic_score"] <= 49
     assert result["critic_result"]["raw_heuristic_score"] > 49
-    assert "skipped because pytest" in result["critic_result"]["method"] or "objective diagnostics retained" in result["critic_result"]["method"]
+    assert "objective diagnostics retained" in result["critic_result"]["method"]
     assert "assertion failed" in result["critic_feedback"]
 
 
@@ -273,9 +309,11 @@ def test_critic_retries_once_when_model_returns_invalid_json(tmp_path, monkeypat
     })
     answers = iter(["{invalid JSON", valid])
     prompts = []
+    call_options = []
 
-    def fake_review(prompt, **_kwargs):
+    def fake_review(prompt, **kwargs):
         prompts.append(prompt)
+        call_options.append(kwargs)
         return next(answers)
 
     monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", fake_review)
@@ -291,6 +329,8 @@ def test_critic_retries_once_when_model_returns_invalid_json(tmp_path, monkeypat
     assert '"dimensions":{"contract":0,"assertions":0,"edge_cases":0,"independence":0}' in prompts[1]
     assert '"feedback_for_generator":[]' in prompts[1]
     assert "EXECUTION AND BASELINE EVIDENCE" in prompts[1]
+    assert call_options[1]["max_output_tokens"] == 450
+    assert "Use at most one concise" in prompts[1]
     assert "critic_prompt[-5_000:]" not in prompts[1]
     assert result["critic_result"]["semantic_score"] == 85
     assert "Critic response" in result["critic_result"]["critic_retry_error"]
@@ -668,7 +708,7 @@ def test_analyst_repairs_invalid_structured_response_before_fallback(tmp_path, m
     assert (tmp_path / "run" / "prompts" / "analyst_response_iteration-0_repair.json").is_file()
 
 
-def test_analyst_repair_uses_short_deadline_then_keeps_deterministic_plan(tmp_path, monkeypatch):
+def test_analyst_repair_uses_configured_deadline_then_keeps_deterministic_plan(tmp_path, monkeypatch):
     (tmp_path / "app.py").write_text("def parse(value):\n    if value < 0: raise ValueError()\n    return value\n", encoding="utf-8")
     calls = []
     def fake_llm(prompt, **kwargs):
@@ -685,8 +725,8 @@ def test_analyst_repair_uses_short_deadline_then_keeps_deterministic_plan(tmp_pa
         "iteration": 0, "llm_timeout_seconds": 600, "llm_calls": 0, "max_llm_calls": 8,
     })
     assert len(calls) == 2
-    assert calls[1][1]["timeout_seconds"] == 90
-    assert calls[1][1]["wall_timeout_seconds"] == 100
+    assert calls[1][1]["timeout_seconds"] == 600
+    assert calls[1][1]["wall_timeout_seconds"] == 610
     assert calls[1][1]["max_output_tokens"] == 400
     assert result["analysis_plan"]["test_plan"][0]["test_type"] == "unit"
     usage = json.loads((tmp_path / "run" / "llm_calls.json").read_text(encoding="utf-8"))
@@ -1220,7 +1260,7 @@ def test_critic_rejects_false_claim_about_explicit_value_error_assertion():
     })
     parsed = validate_critic_response(response, test_source)
     assert parsed["issues"] == []
-    assert len(parsed["unsupported_issues"]) == 1
+    assert len(parsed["refuted_issues"]) == 1
 
 
 def test_critic_rejects_noop_expected_value_and_existing_zero_division_check():
@@ -1245,7 +1285,44 @@ def test_critic_rejects_noop_expected_value_and_existing_zero_division_check():
     })
     parsed = validate_critic_response(response, test_source)
     assert parsed["issues"] == []
-    assert len(parsed["unsupported_issues"]) == 2
+    assert len(parsed["refuted_issues"]) == 2
+    assert parsed["unsupported_issues"] == []
+
+
+def test_historical_math_service_critic_false_positives_are_refuted_and_route_to_review(tmp_path, monkeypatch):
+    source = ("class Calculator:\n"
+              "    def divide(self, numerator: float, denominator: float) -> float:\n"
+              "        if denominator == 0:\n            raise ZeroDivisionError('denominator cannot be zero')\n"
+              "        return numerator / denominator\n")
+    tests = ("import pytest\n"
+             "def test_divide_positive_values(calculator):\n    assert calculator.divide(10, 2) == 5\n"
+             "def test_divide_negative_values(calculator):\n    assert calculator.divide(-10, -2) == 5\n"
+             "def test_divide_by_zero(calculator):\n    with pytest.raises(ZeroDivisionError):\n        calculator.divide(10, 0)\n")
+    response = {"score": 15, "dimensions": {"contract": 5, "assertions": 5, "edge_cases": 5, "independence": 0},
+                "issues": [
+                    {"test_name": "test_divide_positive_values", "severity": "major", "category": "test_defect",
+                     "evidence": "assert calculator.divide(10, 2) == 5", "reason": "Incorrect expected value. The function should return 5, not 5.",
+                     "suggestion": "Change expected value to 5."},
+                    {"test_name": "test_divide_negative_values", "severity": "major", "category": "test_defect",
+                     "evidence": "assert calculator.divide(-10, -2) == 5", "reason": "Incorrect expected value. The function should return -5, not 5.",
+                     "suggestion": "Change expected value to -5."},
+                    {"test_name": "test_divide_by_zero", "severity": "major", "category": "test_defect",
+                     "evidence": "with pytest.raises(ZeroDivisionError):", "reason": "Test does not verify the correct exception message.",
+                     "suggestion": "Add assertion to check the exception message."},
+                ]}
+    execution = {"execution_status": "passed", "exit_code": 0, "generated_passed": 3, "generated_failed": 0,
+                 "generated_passed_tests": ["test_divide_positive_values", "test_divide_negative_values", "test_divide_by_zero"]}
+    parsed = validate_critic_response(json.dumps(response), tests, execution, source_context=source)
+    assert {item["test_name"] for item in parsed["refuted_issues"]} == {"test_divide_positive_values", "test_divide_negative_values"}
+    assert not any(item["test_name"] in {"test_divide_positive_values", "test_divide_negative_values"} for item in parsed["unsupported_issues"])
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", lambda *_a, **_k: json.dumps(response))
+    review = critic_node({"run_dir": str(tmp_path), "iteration": 0, "generated_tests": tests, "source_context": source,
+                          "execution_result": execution, "coverage_available": False, "llm_calls": 0, "max_llm_calls": 8})
+    assert review["accepted"] is False
+    assert review["critic_uncertain"] is True
+    assert review["critic_result"]["assessment_status"] == "uncertain"
+    assert review["critic_repair_targets"] == []
+    assert "critic_false_diagnostic" in review["critic_result"]["next_iteration_strategy"] or review["critic_result"]["critic_evidence_conflict"]["requires_human_review"]
 
 
 def test_critic_deterministically_refutes_unsupported_expected_value_change_from_passing_test():
@@ -1275,7 +1352,7 @@ def test_critic_rejects_self_contradictory_repair_that_repeats_existing_assertio
     })
     parsed = validate_critic_response(response, source, {"generated_passed_tests": ["test_divide_negative_values"]})
     assert parsed["issues"] == []
-    assert len(parsed["unsupported_issues"]) == 1
+    assert len(parsed["refuted_issues"]) == 1
 
 
 @pytest.mark.parametrize(("numerator", "denominator", "expected", "false_expected"), [
@@ -1306,6 +1383,93 @@ def test_critic_supports_a_real_wrong_oracle_from_source_expression():
     assert parsed["issues"][0]["category"] == "test_defect"
     assert parsed["issues"][0]["confidence"] == "medium"
     assert parsed["uncertain_issues"] == []
+
+
+def test_critic_refutes_exception_claim_using_source_branch_and_passing_pytest_evidence():
+    source = "def clamp(value, lower, upper):\n    if lower > upper:\n        raise ValueError('invalid bounds')\n    return value\n"
+    tests = "import pytest\ndef test_invalid_bounds():\n    with pytest.raises(ValueError):\n        clamp(value=0, lower=1, upper=0)\n"
+    report = {"score": 25, "dimensions": {"contract": 0, "assertions": 0, "edge_cases": 0, "independence": 25},
+              "issues": [{"test_name": "test_invalid_bounds", "severity": "critical", "category": "test_defect",
+                          "evidence": "clamp(value=0, lower=1, upper=0)",
+                          "reason": "The function does not raise a ValueError for these test inputs.",
+                          "suggestion": "Add an assertion that it raises ValueError."}]}
+    parsed = validate_critic_response(json.dumps(report), tests,
+                                      {"generated_passed_tests": ["test_invalid_bounds"]}, source_context=source)
+    assert parsed["issues"] == []
+    assert len(parsed["refuted_issues"]) == 1
+    assert "satisfies source condition" in parsed["refuted_issues"][0]["validation"]
+
+
+def test_low_critic_score_conflicting_with_passed_branch_proof_requires_review_not_rejection(tmp_path, monkeypatch):
+    source = "def clamp(value, lower, upper):\n    if lower > upper:\n        raise ValueError('invalid bounds')\n    return value\n"
+    tests = "import pytest\ndef test_invalid_bounds():\n    with pytest.raises(ValueError):\n        clamp(value=0, lower=1, upper=0)\n"
+    response = {"score": 25, "dimensions": {"contract": 0, "assertions": 0, "edge_cases": 0, "independence": 25},
+                "issues": [{"test_name": "test_invalid_bounds", "severity": "critical", "category": "test_defect",
+                            "evidence": "clamp(value=0, lower=1, upper=0)",
+                            "reason": "The function does not raise a ValueError for these test inputs.",
+                            "suggestion": "Add an assertion that it raises ValueError."}]}
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", lambda *_a, **_k: json.dumps(response))
+    review = critic_node({"run_dir": str(tmp_path), "iteration": 0, "generated_tests": tests, "source_context": source,
+                          "execution_result": {"execution_status": "passed", "exit_code": 0, "generated_passed": 1,
+                                               "generated_failed": 0, "generated_passed_tests": ["test_invalid_bounds"]},
+                          "coverage_available": False, "llm_calls": 0, "max_llm_calls": 8})
+    assert review["accepted"] is False
+    assert review["critic_uncertain"] is True
+    assert review["critic_result"]["assessment_status"] == "uncertain"
+    assert review["critic_result"]["critic_evidence_conflict"]["requires_human_review"] is True
+    assert review["critic_repair_targets"] == []
+
+
+def test_historical_python_functions_false_branch_critic_requires_review_not_rejection(tmp_path, monkeypatch):
+    source = ("def clamp(value, lower, upper):\n"
+              "    if lower > upper:\n        raise ValueError('lower must not exceed upper')\n"
+              "    return max(lower, min(value, upper))\n")
+    tests = ("import pytest\n"
+             "def test_smarttest_clamp_branch_1():\n"
+             "    with pytest.raises(ValueError):\n"
+             "        clamp(value=0, lower=1, upper=0)\n")
+    response = {"score": 0, "dimensions": {"contract": 0, "assertions": 0, "edge_cases": 0, "independence": 25},
+                "issues": [{"test_name": "test_smarttest_clamp_branch_1", "severity": "critical",
+                            "category": "test_defect", "evidence": "clamp(value=0, lower=1, upper=0)",
+                            "reason": "The test does not cover the case where the upper bound is less than the lower bound, which is an invalid contract for clamp.",
+                            "suggestion": "Remove the test or adjust it to handle the invalid contract."}]}
+    execution = {"execution_status": "passed", "exit_code": 0, "generated_passed": 1, "generated_failed": 0,
+                 "generated_passed_tests": ["test_smarttest_clamp_branch_1"], "generated_failed_tests": [],
+                 "coverage": {"totals": {"percent_covered": 100.0, "percent_branches_covered": 100.0}}}
+    parsed = validate_critic_response(json.dumps(response), tests, execution, source_context=source)
+    assert parsed["issues"] == []
+    assert len(parsed["refuted_issues"]) == 1
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", lambda *_a, **_k: json.dumps(response))
+    review = critic_node({"run_dir": str(tmp_path), "iteration": 0, "generated_tests": tests, "source_context": source,
+                          "execution_result": execution, "coverage_available": False, "llm_calls": 0, "max_llm_calls": 8})
+    assert review["accepted"] is False
+    assert review["critic_uncertain"] is True
+    assert review["critic_result"]["assessment_status"] == "uncertain"
+    assert review["critic_repair_targets"] == []
+    assert review["critic_result"]["critic_evidence_conflict"]["requires_human_review"] is True
+
+
+def test_historical_python_functions_unsupported_critic_claim_cannot_auto_reject(tmp_path, monkeypatch):
+    source = "def clamp(value, lower, upper):\n    if lower > upper:\n        raise ValueError('lower must not exceed upper')\n    return max(lower, min(value, upper))\n"
+    tests = ("import pytest\n"
+             "def test_smarttest_clamp_branch_1():\n"
+             "    with pytest.raises(ValueError):\n"
+             "        clamp(value=None, lower=1, upper=0)\n")
+    response = {"score": 25, "dimensions": {"contract": 0, "assertions": 0, "edge_cases": 0, "independence": 25},
+                "issues": [{"test_name": "test_smarttest_clamp_branch_1", "severity": "critical", "category": "test_defect",
+                            "evidence": "The test checks for a ValueError when calling clamp with None as the value, but the function does not raise a ValueError when the value is None.",
+                            "reason": "The function does not handle None as a valid input.",
+                            "suggestion": "Add a check for None in the function and raise ValueError."}]}
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", lambda *_a, **_k: json.dumps(response))
+    review = critic_node({"run_dir": str(tmp_path), "iteration": 0, "generated_tests": tests, "source_context": source,
+                          "execution_result": {"execution_status": "passed", "exit_code": 0, "generated_passed": 1,
+                                               "generated_failed": 0, "generated_passed_tests": ["test_smarttest_clamp_branch_1"]},
+                          "coverage_available": False, "llm_calls": 0, "max_llm_calls": 8})
+    assert review["critic_result"]["semantic_unsupported_issues"]
+    assert review["critic_uncertain"] is True
+    assert review["critic_result"]["assessment_status"] == "uncertain"
+    assert review["accepted"] is False
+    assert review["critic_repair_targets"] == []
 
 
 def test_critic_marks_unproven_expected_value_claim_as_uncertain():

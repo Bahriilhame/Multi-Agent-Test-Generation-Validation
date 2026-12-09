@@ -7,6 +7,7 @@ def build_analyst_prompt(
     *, project_name: str, source: str, existing_tests: str,
     uncovered: list[dict], baseline: dict, previous_plan: dict | None = None,
     iteration: int = 0, previous_execution: dict | None = None, critic_feedback: list[str] | None = None,
+    project_intelligence: str = "",
 ) -> str:
     """Specialist prompt for producing an actionable, evidence-based test plan."""
     phase = "initial project analysis" if iteration == 0 else "iteration re-analysis"
@@ -37,6 +38,9 @@ CURRENT ITERATION EXECUTION:
 
 UNCOVERED COVERAGE DETAILS:
 {_compact_uncovered(uncovered, max_chars=1100)}
+
+DETERMINISTIC PROJECT INTELLIGENCE (facts are labeled; do not promote uncertainty into a contract):
+{project_intelligence[:5000]}
 
 PREVIOUS PLAN (preserve completed useful work; reprioritize only from new evidence):
 {json.dumps(previous_plan or {}, ensure_ascii=False)[:1000]}
@@ -110,6 +114,7 @@ def build_generic_generation_prompt(
     repair_targets: list[str] | None = None,
     passing_generated_tests: list[str] | None = None,
     analysis_plan: dict | None = None,
+    project_intelligence: str = "",
     iteration: int = 0,
     generation_mode: str | None = None,
     full_suite_repair: bool = False,
@@ -135,6 +140,9 @@ Return only Python test code, under 600 tokens. Available tools used by the syst
 Existing tests (avoid duplicating covered behaviors):
 Existing test function names (never repeat these): {", ".join((existing_test_names or [])[:100])}
 Reusable pytest fixtures from the project (use these; never redefine or shadow them): {", ".join((existing_fixture_names or [])[:50]) or "none discovered"}
+Fixture visibility is resolved for the generated module at `tests/smarttest_generated`. Fixtures defined only inside another test module are not reusable from this generated module. If fixture availability is uncertain, avoid depending on it and use a self-contained isolated setup.
+Deterministic project inventory and visibility facts:
+{project_intelligence[:3500]}
 {existing_tests[:4500]}
 Baseline failures from pre-existing tests (diagnostic only; never copy, repair, or reproduce them as generated tests):
 {baseline_diagnostics[:800] or "none"}
@@ -151,7 +159,7 @@ Source context:
 """
 
 
-def build_generic_critic_prompt(*, source: str, task_context: str, tests: str, execution: dict | None = None, analysis_plan: dict | None = None, iteration: int = 0, history: list[dict] | None = None) -> str:
+def build_generic_critic_prompt(*, source: str, task_context: str, tests: str, execution: dict | None = None, analysis_plan: dict | None = None, iteration: int = 0, history: list[dict] | None = None, project_intelligence: str = "") -> str:
     return f"""You are Critique-Pertinence, a senior independent QA reviewer. Your responsibility is to diagnose and improve the suite, not merely accept/reject it. This is iteration {iteration + 1}. Review code, plan, full execution evidence, optional mutation results and prior changes. Classify each issue as test defect, source defect, environment/dependency defect, or unresolved contract. Preserve passing tests; give the generator exact names/evidence/fixes. Tell the analyst which gaps remain. Never recommend altering production code to make a test pass. Check that every generated test has an explicit unit/integration marker and that the label matches the observed boundary: unit isolates one component; integration exercises an actual interaction between project components. Passing pytest and increased coverage do not by themselves prove the classification or relevance.
 Return only compact JSON matching this schema (all keys required):
 {{"score":0,"dimensions":{{"contract":0,"assertions":0,"edge_cases":0,"independence":0}},"issues":[{{"test_name":"exact test function name or test suite/pytest collection","severity":"critical|major|minor","category":"test_defect|source_defect|environment_defect|contract_uncertainty","evidence":"exact non-empty substring from test code or execution evidence","reason":"short factual issue","suggestion":"short fix"}}],"summary":"short summary","feedback_for_generator":["actionable instruction"],"feedback_for_analyst":["remaining target"],"next_iteration_strategy":"one directive"}}
@@ -168,6 +176,9 @@ GENERATED TESTS:
 
 ANALYST PLAN:
 {json.dumps(analysis_plan or {}, ensure_ascii=False)[:1800]}
+
+DETERMINISTIC PROJECT INTELLIGENCE (visible fixtures, symbols, branches and uncertainty):
+{project_intelligence[:3000]}
 
 COMPLETE OBJECTIVE EXECUTION EVIDENCE (JUnit, collection, failures, environment and coverage):
 {json.dumps(execution or {}, ensure_ascii=False)[:5000]}

@@ -347,6 +347,7 @@ class SmartTestService:
         result["ledger"] = self.read_json(run_dir / "problem_ledger.json", []) if run_dir else []
         result["critic_responses"] = [p.read_text(encoding="utf-8", errors="replace") for p in sorted(run_dir.glob("critic_response_iteration-*.txt"))] if run_dir else []
         result["proposals"] = self.proposals(run_id)
+        result["candidate_validation"] = self._latest_candidate_validation(run_id, result["proposals"])
         with self.store.connect() as db:
             result["audit"] = [{**dict(event), "payload": json.loads(event["payload"])} for event in
                                db.execute("SELECT id,action,payload,created_at FROM audit WHERE run_id=? ORDER BY id", (run_id,))]
@@ -370,7 +371,10 @@ class SmartTestService:
     def proposals(self, run_id: str) -> list[dict[str, Any]]:
         with self.store.connect() as db:
             rows = db.execute("SELECT payload FROM proposals WHERE run_id=?", (run_id,)).fetchall()
-        return [json.loads(row[0]) for row in rows]
+        proposals = [json.loads(row[0]) for row in rows]
+        for proposal in proposals:
+            proposal["current_fingerprint"] = digest(proposal.get("proposed_code", "").encode("utf-8"))
+        return proposals
 
     def save_proposal_edit(self, run_id: str, test_id: str, code: str) -> dict[str, Any]:
         run = self.get_run(run_id)
@@ -380,7 +384,7 @@ class SmartTestService:
             row = db.execute("SELECT payload FROM proposals WHERE run_id=? AND test_id=?", (run_id, test_id)).fetchone()
             if not row: raise HTTPException(404, "Test proposal not found")
             proposal = json.loads(row[0])
-            if proposal["status"] in {"unchanged", "deleted"}: raise HTTPException(409, "This proposal cannot be edited.")
+            if proposal["status"] in {"unchanged", "deleted", "applied"}: raise HTTPException(409, "This proposal cannot be edited after Apply; create a new review run for further changes.")
             if len(records) != 1 or records[0]["id"] != proposal["id"].split("::")[-1]:
                 raise HTTPException(422, "Edit exactly one pytest test and preserve its name.")
             clean_code = records[0]["code"]
@@ -411,13 +415,14 @@ class SmartTestService:
         run = self.get_run(run_id)
         proposal = next((item for item in run["proposals"] if item["id"] == test_id), None)
         if not proposal: raise HTTPException(404, "Test proposal not found")
+        if proposal.get("status") == "applied": raise HTTPException(409, "This test was already applied; start a new review run to change it.")
         code = proposal["proposed_code"]
         fingerprint = digest(code.encode())
         evidence = next((record["result"] for record in self.execution_results(run_id)
-            if test_id in record["proposal_ids"] and record["result"].get("exit_code") == 0
+            if test_id in record["proposal_ids"]
             and record["result"].get("preview_code_fingerprints", {}).get(test_id) == fingerprint
             and record["result"].get("preview_code_revisions", {}).get(test_id, 0) == proposal.get("code_revision", 0)
-            and any(case.get("name", "").split("[", 1)[0].split("::")[-1] == proposal["name"] and case.get("status") == "passed" for case in record["result"].get("test_cases", []))), None)
+            and any(case.get("generated") and case.get("name", "").split("[", 1)[0].split("::")[-1] == proposal["name"] and case.get("status") == "passed" for case in record["result"].get("test_cases", []))), None)
         if not evidence: raise HTTPException(409, "Run the latest saved test version successfully before revalidating its relevance.")
         existing = proposal.get("critic_validation") or {}
         if existing.get("fingerprint") == fingerprint and existing.get("revision") == proposal.get("code_revision", 0) and (existing.get("llm_status") == "completed" or existing.get("method") == "deterministic_block" or existing.get("method") == "human_review" and not retry_unavailable):
@@ -490,9 +495,159 @@ class SmartTestService:
         fingerprint = digest(proposal["proposed_code"].encode())
         for record in self.execution_results(run_id):
             result = record["result"]
-            if proposal["id"] in record["proposal_ids"] and result.get("exit_code") == 0 and result.get("preview_code_fingerprints", {}).get(proposal["id"]) == fingerprint and result.get("preview_code_revisions", {}).get(proposal["id"], 0) == proposal.get("code_revision", 0) and any(case.get("name", "").split("[", 1)[0].split("::")[-1] == proposal["name"] and case.get("status") == "passed" for case in result.get("test_cases", [])):
+            if proposal["id"] in record["proposal_ids"] and result.get("preview_code_fingerprints", {}).get(proposal["id"]) == fingerprint and result.get("preview_code_revisions", {}).get(proposal["id"], 0) == proposal.get("code_revision", 0) and any(case.get("generated") and case.get("name", "").split("[", 1)[0].split("::")[-1] == proposal["name"] and case.get("status") == "passed" for case in result.get("test_cases", [])):
                 return result
         return None
+
+    @staticmethod
+    def _candidate_manifest(proposals: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
+        manifest = [{
+            "id": item["id"],
+            "code_fingerprint": digest(item["proposed_code"].encode("utf-8")),
+            "code_revision": int(item.get("code_revision", 0)),
+            "target": item.get("target", ""),
+        } for item in sorted(proposals, key=lambda proposal: proposal["id"])]
+        fingerprint = digest(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+        return fingerprint, manifest
+
+    def _latest_candidate_validation(self, run_id: str, proposals: list[dict[str, Any]]) -> dict[str, Any] | None:
+        accepted = [item for item in proposals if item.get("decision") == "accepted" and item.get("status") not in {"unchanged", "applied", "deleted"}]
+        if not accepted:
+            return None
+        fingerprint, _ = self._candidate_manifest(accepted)
+        with self.store.connect() as db:
+            rows = db.execute("SELECT payload FROM execution_results WHERE run_id=? ORDER BY created_at DESC", (run_id,)).fetchall()
+        for row in rows:
+            result = json.loads(row["payload"])
+            review = result.get("candidate_validation")
+            if review and review.get("candidate_fingerprint") == fingerprint:
+                return review
+        return None
+
+    def validate_candidate(self, run_id: str, timeout: int = 180) -> dict[str, Any]:
+        """Execute the exact currently accepted proposal set together and save its versioned decision evidence."""
+        run = self.get_run(run_id)
+        accepted = [item for item in run["proposals"] if item.get("decision") == "accepted" and item.get("status") not in {"unchanged", "applied", "deleted"}]
+        if not accepted:
+            raise HTTPException(409, "Accept at least one test proposal before validating the candidate set.")
+        fingerprint, manifest = self._candidate_manifest(accepted)
+        run_critic = (run.get("report") or {}).get("critic") or {}
+        run_execution = (run.get("report") or {}).get("execution") or {}
+        run_passed = {str(value).split("[", 1)[0].split("::")[-1] for value in
+                      [*run_critic.get("generated_passed_tests", []), *run_execution.get("generated_passed_tests", [])]}
+        run_failed = {str(value).split("[", 1)[0].split("::")[-1] for value in
+                      [*run_critic.get("generated_failed_tests", []), *run_execution.get("generated_failed_tests", [])]}
+        for proposal in accepted:
+            validation = proposal.get("critic_validation") or {}
+            fingerprint_code = digest(proposal["proposed_code"].encode("utf-8"))
+            individual_current = (validation.get("accepted") is True
+                                  and validation.get("revision") == proposal.get("code_revision", 0)
+                                  and validation.get("fingerprint") == fingerprint_code)
+            modified = bool(proposal.get("manual_edit") or proposal.get("proposed_code") != proposal.get("ai_generated_code", proposal.get("proposed_code")))
+            initial_current = (not modified and run.get("status") == "completed" and run_critic.get("accepted") is True
+                               and run_execution.get("exit_code") == 0 and proposal.get("name") in run_passed
+                               and proposal.get("name") not in run_failed)
+            if individual_current:
+                if not self._passing_preview(run_id, proposal):
+                    raise HTTPException(409, f"Run the latest version of {proposal.get('name', proposal['id'])} successfully before group validation.")
+            elif not initial_current:
+                action = "Revalidate relevance" if self._passing_preview(run_id, proposal) else "Run this test, then revalidate relevance"
+                raise HTTPException(409, f"{action} for {proposal.get('name', proposal['id'])} before group validation.")
+        result = self.preview(run_id, [item["id"] for item in accepted], timeout=max(1, min(1800, int(timeout))))
+        generated_cases = [case for case in result.get("test_cases", []) if case.get("generated")]
+        cases_by_name: dict[str, list[dict[str, Any]]] = {}
+        for case in generated_cases:
+            case_name = case.get("name", "").split("[", 1)[0].split("::")[-1]
+            cases_by_name.setdefault(case_name, []).append(case)
+        per_test = {}
+        for proposal in accepted:
+            cases = cases_by_name.get(proposal.get("name"), [])
+            case = next((item for item in cases if item.get("status") != "passed"), cases[0] if cases else None)
+            per_test[proposal["id"]] = {
+                "name": proposal.get("name"), "status": case.get("status", "not_collected") if case else "not_collected",
+                "parameterized_cases": len(cases),
+                "phase": case.get("phase") if case else "collection_or_mapping_error",
+                "failure_category": case.get("failure_category") if case else "unresolved",
+            }
+        passed = sum(item["status"] == "passed" for item in per_test.values())
+        total = len(accepted)
+        pass_rate = round(100 * passed / max(1, total), 2)
+        test_nodes = []
+        assertions = 0
+        weak_assertions = 0
+        meaningful_tests = 0
+        for proposal in accepted:
+            try:
+                tree = ast.parse(proposal.get("proposed_code", ""))
+            except SyntaxError:
+                continue
+            nodes = [node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_")]
+            test_nodes.extend(nodes)
+        for test in test_nodes:
+            assertions_in_test = [node for node in ast.walk(test) if isinstance(node, ast.Assert)]
+            assertions += len(assertions_in_test)
+            strong = False
+            for assertion in assertions_in_test:
+                expr = assertion.test
+                weak = isinstance(expr, ast.Constant) and expr.value is True
+                weak = weak or isinstance(expr, ast.Compare) and all(isinstance(part, ast.Constant) for part in [expr.left, *expr.comparators])
+                weak_assertions += int(weak)
+                strong = strong or not weak
+            meaningful_tests += int(strong)
+        execution_score = round(100 * pass_rate / 100, 2)
+        assertion_ratio = min(1.0, assertions / max(1, len(test_nodes)))
+        meaningful_ratio = meaningful_tests / max(1, len(test_nodes))
+        technical_score = round(100 * (0.45 * (pass_rate / 100) + 0.35 * assertion_ratio + 0.20 * meaningful_ratio), 2)
+        run_critic = (run.get("report") or {}).get("critic") or {}
+        semantic_scores = []
+        semantic_sources = {}
+        for proposal in accepted:
+            modified = bool(proposal.get("manual_edit") or proposal.get("proposed_code") != proposal.get("ai_generated_code", proposal.get("proposed_code")))
+            validation = proposal.get("critic_validation") or {}
+            if validation.get("accepted") is True and validation.get("revision") == proposal.get("code_revision", 0) and validation.get("fingerprint") == digest(proposal["proposed_code"].encode("utf-8")) and isinstance(validation.get("score"), (int, float)):
+                semantic_scores.append(float(validation["score"]))
+                semantic_sources[proposal["id"]] = "individual_revalidation"
+            elif not modified and run_critic.get("accepted") is True and isinstance(run_critic.get("semantic_score"), (int, float)):
+                semantic_scores.append(float(run_critic["semantic_score"]))
+                semantic_sources[proposal["id"]] = "unchanged_initial_candidate_review"
+            else:
+                semantic_sources[proposal["id"]] = "not_individually_scored"
+        candidate_semantic_score = round(sum(semantic_scores) / len(semantic_scores), 2) if len(semantic_scores) == total else None
+        candidate_score = round(0.75 * technical_score + 0.25 * candidate_semantic_score, 2) if candidate_semantic_score is not None else None
+        valid = result.get("exit_code") == 0 and passed == total and all(item.get("status") == "passed" for item in per_test.values())
+        review = {
+            "status": "passed" if valid else "failed",
+            "accepted": valid,
+            "candidate_fingerprint": fingerprint,
+            "manifest": manifest,
+            "proposal_ids": [item["id"] for item in accepted],
+            "validated_at": now(),
+            "execution_result_id": result.get("id"),
+            "execution_pass_rate": pass_rate,
+            "candidate_technical_score": technical_score,
+            "candidate_semantic_score": candidate_semantic_score,
+            "candidate_score": candidate_score,
+            "score_components": {"execution_pass_rate": pass_rate, "assertions_per_test_ratio": round(assertion_ratio * 100, 2),
+                                 "meaningful_test_ratio": round(meaningful_ratio * 100, 2), "technical_weights": {"execution": 0.45, "assertions": 0.35, "meaningful_tests": 0.20},
+                                 "global_weights": {"technical": 0.75, "semantic": 0.25}},
+            "score_note": "Technical = 45% per-test Docker pass rate + 35% capped assertions/test + 20% tests with non-trivial assertions. Global = 75% technical + 25% semantic. Global stays null until each accepted test has current individual relevance or inherited approval and score.",
+            "historical_run_score": run_critic.get("score"),
+            "individual_relevance_sources": semantic_sources,
+            "line_coverage": (result.get("coverage") or {}).get("totals", {}).get("percent_covered"),
+            "branch_coverage": (result.get("coverage") or {}).get("totals", {}).get("percent_branches_covered"),
+            "assertions": assertions,
+            "weak_assertions": weak_assertions,
+            "mutation_score": None,
+            "mutation_status": "not_run_for_candidate",
+            "tests": per_test,
+            "error": None if valid else "The exact accepted candidate did not pass completely in the grouped Docker preview.",
+        }
+        result["candidate_validation"] = review
+        result["candidate_manifest_fingerprint"] = fingerprint
+        with self.store.connect() as db:
+            db.execute("UPDATE execution_results SET payload=? WHERE id=?", (json.dumps(result, ensure_ascii=False), result["id"]))
+        self.store.audit(run_id, "candidate_validation_finished", {"candidate_fingerprint": fingerprint, "status": review["status"], "proposal_ids": review["proposal_ids"], "candidate_score": candidate_score, "result_id": result["id"]})
+        return {**review, "execution": result}
 
     def _run_revalidation(self, job_id: str, run_id: str, test_id: str, cancel: threading.Event):
         started = time.monotonic()
@@ -605,10 +760,10 @@ class SmartTestService:
                     prior = ast.dump(prior_tree, include_attributes=False)
                     if prior in normalized: duplicates.append(record["id"])
             except (HTTPException, OSError, SyntaxError): continue
-        case = next((item for item in evidence.get("test_cases", []) if item.get("name", "").split("[", 1)[0].split("::")[-1] == proposal["name"]), {})
+        case = next((item for item in evidence.get("test_cases", []) if item.get("generated") and item.get("name", "").split("[", 1)[0].split("::")[-1] == proposal["name"]), {})
         coverage = evidence.get("coverage")
         if isinstance(coverage, dict): coverage = (coverage.get("totals") or {}).get("percent_covered")
-        return {"syntax_valid": True, "test_count": len(tests), "assertions": assertions, "duplicate_tests": sorted(set(duplicates)), "pytest_passed": case.get("status") == "passed" and evidence.get("exit_code") == 0, "coverage": coverage, "eligible": bool(tests) and assertions > 0 and not duplicates and case.get("status") == "passed" and evidence.get("exit_code") == 0}
+        return {"syntax_valid": True, "test_count": len(tests), "assertions": assertions, "duplicate_tests": sorted(set(duplicates)), "pytest_passed": case.get("status") == "passed", "suite_exit_code": evidence.get("exit_code"), "coverage": coverage, "eligible": bool(tests) and assertions > 0 and not duplicates and case.get("status") == "passed"}
 
     def _targeted_source_context(self, project: Path, proposal: dict[str, Any], code: str) -> str:
         try:
@@ -637,9 +792,9 @@ class SmartTestService:
 
     @staticmethod
     def _relevance_prompt(proposal: dict[str, Any], code: str, source: str, evidence: dict[str, Any], deterministic: dict[str, Any]) -> str:
-        test_case = next((case for case in evidence.get("test_cases", []) if case.get("name", "").split("[", 1)[0].split("::")[-1] == proposal["name"]), {})
+        test_case = next((case for case in evidence.get("test_cases", []) if case.get("generated") and case.get("name", "").split("[", 1)[0].split("::")[-1] == proposal["name"]), {})
         compact_evidence = {
-            "exit_code": evidence.get("exit_code"),
+            "suite_exit_code": evidence.get("exit_code"),
             "execution_status": evidence.get("execution_status"),
             "test_case": {
                 "name": test_case.get("name", proposal["name"]),
@@ -648,9 +803,7 @@ class SmartTestService:
                 "message": str(test_case.get("message") or "")[:300],
             },
         }
-        if evidence.get("failure_details"):
-            compact_evidence["failure_details"] = str(evidence["failure_details"])[:500]
-        return ("You are Critique-Pertinence. Review only this one pytest test for semantic relevance against the source. Do not infer correctness from passing execution or coverage. Return only JSON: {\"score\":0-100,\"dimensions\":{\"contract\":0-25,\"assertions\":0-25,\"edge_cases\":0-25,\"independence\":0-25},\"issues\":[{\"test_name\":\"exact test name\",\"severity\":\"critical|major|minor\",\"category\":\"test_defect|source_defect|environment_defect|contract_uncertainty\",\"evidence\":\"exact substring from test or execution\",\"reason\":\"factual\",\"suggestion\":\"action\"}],\"summary\":\"short\",\"feedback_for_generator\":[],\"feedback_for_analyst\":[],\"next_iteration_strategy\":\"short\"}. Dimensions must sum to score; use [] if no grounded issue.\n"
+        return ("You are Critique-Pertinence. Review only this one pytest test for semantic relevance against the source. Other tests in the same Docker run may fail: judge this named test by its own pytest case status and do not treat the suite exit code as this test's failure. Do not infer semantic correctness from passing execution or coverage. Return only JSON: {\"score\":0-100,\"dimensions\":{\"contract\":0-25,\"assertions\":0-25,\"edge_cases\":0-25,\"independence\":0-25},\"issues\":[{\"test_name\":\"exact test name\",\"severity\":\"critical|major|minor\",\"category\":\"test_defect|source_defect|environment_defect|contract_uncertainty\",\"evidence\":\"exact substring from test or execution\",\"reason\":\"factual\",\"suggestion\":\"action\"}],\"summary\":\"short\",\"feedback_for_generator\":[],\"feedback_for_analyst\":[],\"next_iteration_strategy\":\"short\"}. Dimensions must sum to score; use [] if no grounded issue.\n"
                 f"TEST {proposal['name']}:\n{code[:3500]}\nSOURCE (only referenced definitions):\n{source[:6000]}\n"
                 f"LATEST PASSING PYTEST EVIDENCE:\n{json.dumps(compact_evidence, ensure_ascii=False, separators=(',', ':'))[:800]}\n"
                 f"DETERMINISTIC CHECKS:\n{json.dumps(deterministic, ensure_ascii=False)}\nTotal prompt bounded to one test and relevant evidence; cite exact evidence.")
@@ -666,6 +819,8 @@ class SmartTestService:
             row = db.execute("SELECT payload FROM proposals WHERE run_id=? AND test_id=?", (run_id, test_id)).fetchone()
             if not row: raise HTTPException(404, "Test proposal not found")
             proposal = json.loads(row[0])
+            if proposal.get("status") == "applied":
+                raise HTTPException(409, "An applied test cannot be reviewed again in this run.")
             if proposal["status"] == "unchanged":
                 raise HTTPException(409, "Unchanged tests are not proposals to apply")
             if decision == "accepted" and proposal["status"] == "deleted" and not confirm_delete:
@@ -690,8 +845,23 @@ class SmartTestService:
         return proposal
 
     def _require_passing_validation(self, run_id: str, proposal: dict[str, Any], code: str | None) -> None:
-        """Accept only a proposal whose exact code passed an eligible run/preview."""
+        """Require current per-test semantic and Docker evidence, regardless of other test outcomes."""
         run = self.get_run(run_id)
+        name = proposal.get("name") or proposal.get("id", "").split("::")[-1]
+        modified = bool(proposal.get("manual_edit") or proposal.get("proposed_code") != proposal.get("ai_generated_code", proposal.get("proposed_code")))
+        fingerprint = digest(proposal["proposed_code"].encode("utf-8"))
+        validation = proposal.get("critic_validation") or {}
+        individual_current = (
+            validation.get("accepted") is True
+            and validation.get("revision") == proposal.get("code_revision", 0)
+            and validation.get("fingerprint") == fingerprint
+        )
+        if individual_current:
+            if not self._passing_preview(run_id, proposal):
+                raise HTTPException(409, "The exact latest test version must have a passing Docker result before acceptance.")
+            return
+        if modified:
+            raise HTTPException(409, "The latest human-modified version must pass relevance revalidation and Docker before acceptance.")
         report = run.get("report") or {}
         critic = report.get("critic") or {}
         execution = report.get("execution") or {}
@@ -699,54 +869,34 @@ class SmartTestService:
                   [*critic.get("generated_passed_tests", []), *execution.get("generated_passed_tests", [])]}
         failed = {str(value).split("[", 1)[0].split("::")[-1] for value in
                   [*critic.get("generated_failed_tests", []), *execution.get("generated_failed_tests", [])]}
-        name = proposal.get("name") or proposal.get("id", "").split("::")[-1]
-        human_modified = proposal.get("manual_edit") or proposal.get("proposed_code") != proposal.get("ai_generated_code", proposal.get("proposed_code"))
-        if human_modified:
-            fingerprint = digest(proposal["proposed_code"].encode("utf-8"))
-            validation = proposal.get("critic_validation") or {}
-            if validation.get("accepted") is not True or validation.get("revision") != proposal.get("code_revision", 0) or validation.get("fingerprint") != fingerprint:
-                raise HTTPException(409, "The latest human-modified version must pass relevance revalidation before acceptance.")
-            code = proposal["proposed_code"]
-        else:
-            if run["status"] != "completed":
-                raise HTTPException(409, "AI-generated proposals require a successfully completed initial run.")
-        if not human_modified and (code is None or code == proposal.get("proposed_code")):
-            if (critic.get("accepted") is True and execution.get("exit_code") == 0
-                    and name in passed and name not in failed):
-                return
-            raise HTTPException(409, "Acceptance requires a Critic-approved run where this exact generated test passed.")
-
-        fingerprint = digest(code.encode("utf-8"))
-        with self.store.connect() as db:
-            rows = db.execute(
-                "SELECT proposal_ids,payload FROM execution_results WHERE run_id=? ORDER BY created_at DESC",
-                (run_id,),
-            ).fetchall()
-        for row in rows:
-            if proposal["id"] not in json.loads(row["proposal_ids"]):
-                continue
-            result = json.loads(row["payload"])
-            fingerprints = result.get("preview_code_fingerprints", {})
-            cases = result.get("test_cases", [])
-            exact_test_passed = any(
-                (case.get("name", "").split("[", 1)[0] == name)
-                and case.get("status") == "passed"
-                for case in cases
-            )
-            if (result.get("exit_code") == 0 and fingerprints.get(proposal["id"]) == fingerprint
-                    and result.get("preview_code_revisions", {}).get(proposal["id"], 0) == proposal.get("code_revision", 0)
-                    and exact_test_passed):
-                return
-        raise HTTPException(409, "Edited test code must pass a saved preview before it can be accepted.")
+        if (run.get("status") == "completed" and critic.get("accepted") is True
+                and execution.get("exit_code") == 0 and name in passed and name not in failed):
+            return
+        raise HTTPException(409, "This test needs a passing Docker execution and current individual relevance validation before acceptance.")
 
     def apply(self, run_id: str) -> dict[str, Any]:
+        with self.lock:
+            return self._apply_locked(run_id)
+
+    def _apply_locked(self, run_id: str) -> dict[str, Any]:
         run = self.get_run(run_id)
         if run["status"] not in {"completed", "failed"}:
             raise HTTPException(409, "Wait for the pipeline to finish before applying tests")
         project = self.authorize_project(run["project"])
-        proposals = [p for p in run["proposals"] if p["decision"] == "accepted" and p["status"] != "unchanged"]
+        proposals = [p for p in run["proposals"] if p["decision"] == "accepted" and p["status"] not in {"unchanged", "applied", "deleted"}]
         if not proposals:
+            previously_applied = [p for p in run["proposals"] if p.get("status") == "applied"]
+            if previously_applied:
+                previous = next((event["payload"] for event in reversed(run.get("audit", [])) if event["action"] == "apply_completed"), {})
+                return {"status": "already_applied", "files": [], "tests": [], "applied_tests": previous.get("applied_tests", []), "snapshot": previous.get("snapshot"), "verification": previous.get("verification")}
             raise HTTPException(409, "No accepted test proposals to apply")
+        fingerprint, _ = self._candidate_manifest(proposals)
+        candidate_validation = run.get("candidate_validation") or {}
+        if (candidate_validation.get("status") != "passed"
+                or candidate_validation.get("accepted") is not True
+                or candidate_validation.get("candidate_fingerprint") != fingerprint
+                or set(candidate_validation.get("proposal_ids", [])) != {item["id"] for item in proposals}):
+            raise HTTPException(409, "Validate the exact accepted test set together in Docker before Apply. Any edit or decision change makes that validation stale.")
         current_tests, current_files = test_index(project)
         touched: dict[str, bytes] = {}
         additions: dict[str, list[dict[str, Any]]] = {}
@@ -786,7 +936,10 @@ class SmartTestService:
             parse_tests(merged, relative)
             planned[relative] = merged.encode("utf-8")
         for relative, original in touched.items():
-            source = original.decode("utf-8")
+            # A file can receive both new proposals and replacements/deletions.
+            # Start from the staged addition merge so later edits do not
+            # overwrite the new tests with the original workspace bytes.
+            source = planned.get(relative, original).decode("utf-8")
             records = parse_tests(source, relative)
             lines = source.splitlines()
             replacements = []
@@ -833,8 +986,46 @@ class SmartTestService:
             for proposal in proposals:
                 proposal["status"] = "applied" if proposal["status"] != "deleted" else "deleted"
                 db.execute("UPDATE proposals SET payload=? WHERE run_id=? AND test_id=?", (json.dumps(proposal, ensure_ascii=False), run_id, proposal["id"]))
-        self.store.audit(run_id, "apply_completed", {"files": written, "tests": [p["id"] for p in proposals]})
-        return {"status": "applied", "files": written, "tests": [p["id"] for p in proposals], "snapshot": snapshot_before}
+        verification_result = None
+        verification_id = None
+        try:
+            from sandbox.generic_runner import run_in_docker
+            image = (run.get("report", {}).get("configuration") or {}).get("docker_image") or "smarttest-runner:latest"
+            verification_result = run_in_docker(project, self.data_dir / "apply-verification" / run_id / uuid.uuid4().hex,
+                                                "", timeout_seconds=180, image=image)
+        except Exception as exc:
+            verification_result = {"exit_code": None, "execution_status": "runner_error", "output": f"Post-Apply Docker verification failed: {type(exc).__name__}: {exc}", "test_cases": [], "coverage": None}
+        verification_result["source"] = "apply_verification"
+        verification_result["applied_files"] = written
+        verification_id = uuid.uuid4().hex
+        applied_ids = [item["id"] for item in proposals]
+        with self.store.connect() as db:
+            db.execute("INSERT INTO execution_results(id,run_id,created_at,proposal_ids,payload) VALUES(?,?,?,?,?)",
+                       (verification_id, run_id, now(), json.dumps(applied_ids), json.dumps(verification_result, ensure_ascii=False)))
+        case_by_name: dict[str, list[dict[str, Any]]] = {}
+        for case in verification_result.get("test_cases", []):
+            normalized = case.get("name", "").split("[", 1)[0].split("::")[-1]
+            case_by_name.setdefault(normalized, []).append(case)
+        applied_tests = [{
+            "id": proposal["id"], "name": proposal.get("name", proposal["id"]), "destination": proposal["target"],
+            "status": next((case.get("status") for case in case_by_name.get(proposal.get("name"), []) if case.get("status") != "passed"),
+                           "passed" if case_by_name.get(proposal.get("name")) else "not_collected"),
+        } for proposal in proposals]
+        verification = {"result_id": verification_id, "status": verification_result.get("execution_status"),
+                        "exit_code": verification_result.get("exit_code"), "passed": verification_result.get("passed"),
+                        "failed": verification_result.get("failed"), "duration_seconds": verification_result.get("duration_seconds"),
+                        "coverage": verification_result.get("coverage"), "output": verification_result.get("output", "")[-12000:],
+                        "candidate_scores": {
+                            key: candidate_validation.get(key) for key in (
+                                "line_coverage", "branch_coverage", "candidate_technical_score",
+                                "candidate_semantic_score", "candidate_score", "score_components", "score_note",
+                            )
+                        },
+                        "tests": applied_tests}
+        self.store.audit(run_id, "apply_completed", {"files": written, "tests": applied_ids, "applied_tests": applied_tests,
+                                                       "snapshot": snapshot_before, "verification": verification})
+        return {"status": "applied", "files": written, "tests": applied_ids, "applied_tests": applied_tests,
+                "verification": verification, "snapshot": snapshot_before}
 
     def _snapshot(self, run_id: str, project: Path, kind: str, files: list[str]) -> str:
         snapshot_id = uuid.uuid4().hex
@@ -907,14 +1098,14 @@ class SmartTestService:
                 "duration_seconds": timings.get("workflow_wall_seconds", report.get("duration_seconds")),
             }
             with self.store.connect() as db:
-                row["human_review"] = dict(db.execute("SELECT SUM(CASE WHEN action='proposal_edit_saved' THEN 1 ELSE 0 END) AS edits, SUM(CASE WHEN action='proposal_preview_finished' THEN 1 ELSE 0 END) AS executions, SUM(CASE WHEN action IN ('proposal_critic_revalidated','proposal_revalidation_llm_unavailable','proposal_human_relevance_confirmed') THEN 1 ELSE 0 END) AS revalidations, MAX(CASE WHEN action IN ('proposal_edit_saved','proposal_preview_finished','proposal_critic_revalidated','proposal_revalidation_llm_unavailable','proposal_human_relevance_confirmed') THEN created_at END) AS last_activity FROM audit WHERE run_id=?", (row["id"],)).fetchone())
+                row["human_review"] = dict(db.execute("SELECT SUM(CASE WHEN action='proposal_edit_saved' THEN 1 ELSE 0 END) AS edits, SUM(CASE WHEN action IN ('proposal_preview_finished','candidate_validation_finished') THEN 1 ELSE 0 END) AS executions, SUM(CASE WHEN action='candidate_validation_finished' THEN 1 ELSE 0 END) AS candidate_validations, SUM(CASE WHEN action IN ('proposal_critic_revalidated','proposal_revalidation_llm_unavailable','proposal_human_relevance_confirmed') THEN 1 ELSE 0 END) AS revalidations, MAX(CASE WHEN action IN ('proposal_edit_saved','proposal_preview_finished','candidate_validation_finished','proposal_critic_revalidated','proposal_revalidation_llm_unavailable','proposal_human_relevance_confirmed') THEN created_at END) AS last_activity FROM audit WHERE run_id=?", (row["id"],)).fetchone())
         return rows
 
     def preview(self, run_id: str, test_ids: list[str] | None = None, timeout: int = 120, code: str | None = None) -> dict[str, Any]:
         from sandbox.generic_runner import run_in_docker
         run = self.get_run(run_id)
         project = self.authorize_project(run["project"])
-        selected = [p for p in run["proposals"] if p["decision"] != "rejected" and (not test_ids or p["id"] in test_ids)]
+        selected = [p for p in run["proposals"] if p.get("status") != "unchanged" and ((not test_ids and p["decision"] != "rejected") or (test_ids and p["id"] in test_ids))]
         if not selected: raise HTTPException(409, "No tests selected for preview")
         if code is not None and len(selected) != 1:
             raise HTTPException(422, "Edited preview accepts exactly one selected proposal.")
@@ -956,7 +1147,10 @@ class SmartTestService:
         run = self.get_run(run_id)
         with self.store.connect() as db:
             rows = db.execute("SELECT id,run_id,created_at,proposal_ids,payload FROM execution_results WHERE run_id=? ORDER BY created_at DESC", (run_id,)).fetchall()
-        results = [{**dict(row), "source": "preview", "proposal_ids": json.loads(row["proposal_ids"]), "result": json.loads(row["payload"])} for row in rows]
+        results = []
+        for row in rows:
+            payload = json.loads(row["payload"])
+            results.append({**dict(row), "source": payload.get("source", "preview"), "proposal_ids": json.loads(row["proposal_ids"]), "result": payload})
         run_dir = Path(run["run_dir"]) if run.get("run_dir") else None
         artifacts = sorted(run_dir.glob("**/logs/execution-result.json"), key=lambda path: path.stat().st_mtime, reverse=True) if run_dir and run_dir.is_dir() else []
         for artifact in artifacts:

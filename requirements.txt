@@ -6,6 +6,7 @@ coverage
 
 # IA agentique
 langgraph
+langgraph-checkpoint-sqlite
 langchain
 langchain-ollama
 

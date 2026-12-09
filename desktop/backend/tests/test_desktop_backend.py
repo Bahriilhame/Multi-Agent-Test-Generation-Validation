@@ -56,8 +56,73 @@ def make_service(tmp_path: Path):
     return service, project, run_dir
 
 
+def validate_candidate_with_fake_docker(service, monkeypatch):
+    accepted = [item for item in service.proposals("run-1") if item["decision"] == "accepted" and item["status"] != "unchanged"]
+    monkeypatch.setattr("sandbox.generic_runner.run_in_docker", lambda *args, **kwargs: {
+        "exit_code": 0, "execution_status": "passed", "passed": len(accepted), "failed": 0,
+        "test_cases": [{"name": item["name"], "status": "passed", "generated": True} for item in accepted],
+    })
+    return service.validate_candidate("run-1")
+
+
+def test_mixed_preview_revalidates_and_applies_passing_ai_test_with_real_docker(tmp_path, monkeypatch):
+    """An individually green AI v0 test stays reviewable when another proposal fails."""
+    service, project, _ = make_service(tmp_path)
+    # Force a mixed result and a failed historical run; one test still passes alone.
+    proposals = service.proposals("run-1")
+    changed = next(item for item in proposals if item["id"] == "test_changed")
+    source = "\n".join("    assert False" if line.lstrip().startswith("assert ") else line for line in changed["proposed_code"].splitlines())
+    service.save_proposal_edit("run-1", "test_changed", source)
+    with service.store.connect() as db:
+        db.execute("UPDATE runs SET status='failed' WHERE id='run-1'")
+
+    # Exercise the real Docker runner for each preview, grouped validation,
+    # and post-Apply verification.
+    preview = service.preview("run-1", ["test_added", "test_changed"], timeout=90)
+    generated_cases = [case for case in preview["test_cases"] if case.get("generated")]
+    cases = {case["name"]: case["status"] for case in generated_cases}
+    assert preview["exit_code"] != 0
+    assert cases["test_added"] == "passed"
+    assert cases["test_changed"] != "passed"
+
+    # No Ollama dependency in this focused proof: preserve semantic validation's
+    # real schema and deterministic gating while the project test run is real.
+    monkeypatch.setattr("tools.ollama_json.ask_llm_json", lambda *args, **kwargs: json.dumps({
+        "score": 80, "dimensions": {"contract": 20, "assertions": 20, "edge_cases": 20, "independence": 20},
+        "issues": [], "summary": "Relevant individual test.", "feedback_for_generator": [],
+        "feedback_for_analyst": [], "next_iteration_strategy": "none",
+    }))
+    started = service.revalidate_proposal("run-1", "test_added")
+    if started.get("job_id"):
+        job = wait_revalidation(service, "run-1", started["job_id"])
+        assert job["status"] == "completed"
+        assert job["validation"]["accepted"] is True
+    proposal = service.decide("run-1", "test_added", "accepted")
+    assert proposal["decision"] == "accepted"
+
+    grouped = service.validate_candidate("run-1", timeout=90)
+    assert grouped["status"] == "passed"
+    applied = service.apply("run-1")
+    assert applied["status"] == "applied"
+    assert applied["applied_tests"][0]["id"] == "test_added"
+    assert applied["verification"]["exit_code"] == 0
+    destination = project / applied["applied_tests"][0]["destination"]
+    assert destination.exists()
+    assert "def test_added" in destination.read_text(encoding="utf-8")
+    with pytest.raises(HTTPException) as edit_after_apply:
+        service.save_proposal_edit("run-1", "test_added", "def test_added():\n    assert 99 == 99\n")
+    assert edit_after_apply.value.status_code == 409
+    with pytest.raises(HTTPException) as decision_after_apply:
+        service.decide("run-1", "test_added", "rejected")
+    assert decision_after_apply.value.status_code == 409
+    repeated = service.apply("run-1")
+    assert repeated["status"] == "already_applied"
+    assert repeated["applied_tests"] == applied["applied_tests"]
+    assert service.proposals("run-1").count(next(item for item in service.proposals("run-1") if item["id"] == "test_added")) == 1
+
 def test_history_includes_only_persisted_report_metrics(tmp_path):
     service, _, _ = make_service(tmp_path)
+    service.store.audit("run-1", "candidate_validation_finished", {"status": "passed", "candidate_score": 92})
     history = service.history()
     assert len(history) == 1
     assert history[0]["summary"] == {
@@ -68,6 +133,8 @@ def test_history_includes_only_persisted_report_metrics(tmp_path):
         "generated_failed": 0,
         "duration_seconds": 12.5,
     }
+    assert history[0]["human_review"]["candidate_validations"] == 1
+    assert history[0]["human_review"]["executions"] == 1
 
 
 def test_ast_parser_detects_functions_classes_imports_fixtures_and_parametrize():
@@ -87,10 +154,11 @@ def test_invalid_python_syntax_is_rejected():
     assert error.value.status_code == 422
 
 
-def test_added_accepted_and_rejected_proposals_apply_independently(tmp_path):
+def test_added_accepted_and_rejected_proposals_apply_independently(tmp_path, monkeypatch):
     service, project, _ = make_service(tmp_path)
     service.decide("run-1", "test_added", "accepted")
     service.decide("run-1", "test_changed", "rejected")
+    validate_candidate_with_fake_docker(service, monkeypatch)
     result = service.apply("run-1")
     target = project / "tests" / "test_smarttest_generated.py"
     assert "def test_added" in target.read_text(encoding="utf-8")
@@ -99,9 +167,38 @@ def test_added_accepted_and_rejected_proposals_apply_independently(tmp_path):
     assert result["snapshot"]
 
 
-def test_modified_test_replaces_only_that_test_and_preserves_imports(tmp_path):
+def test_apply_appends_new_test_when_default_target_file_already_exists(tmp_path, monkeypatch):
+    service, project, run_dir = make_service(tmp_path)
+    target = project / "tests" / "test_smarttest_generated.py"
+    target.write_text("import pytest\n\ndef test_kept_existing():\n    assert 3 * 3 == 9\n", encoding="utf-8")
+    with service.store.connect() as db:
+        db.execute("DELETE FROM proposals WHERE run_id='run-1'")
+    service._load_proposals("run-1", project, run_dir)
+    service.decide("run-1", "test_added", "accepted")
+    validate_candidate_with_fake_docker(service, monkeypatch)
+    result = service.apply("run-1")
+    written = target.read_text(encoding="utf-8")
+    assert "def test_kept_existing" in written
+    assert "def test_added" in written
+    assert result["files"] == ["tests/test_smarttest_generated.py"]
+
+
+def test_apply_requires_passed_group_validation_for_the_exact_candidate(tmp_path, monkeypatch):
+    service, _, _ = make_service(tmp_path)
+    service.decide("run-1", "test_added", "accepted")
+    with pytest.raises(HTTPException) as error:
+        service.apply("run-1")
+    assert error.value.status_code == 409
+    validate_candidate_with_fake_docker(service, monkeypatch)
+    service.decide("run-1", "test_changed", "accepted")
+    with pytest.raises(HTTPException) as stale:
+        service.apply("run-1")
+    assert stale.value.status_code == 409
+
+def test_modified_test_replaces_only_that_test_and_preserves_imports(tmp_path, monkeypatch):
     service, project, _ = make_service(tmp_path)
     service.decide("run-1", "test_changed", "accepted")
+    validate_candidate_with_fake_docker(service, monkeypatch)
     service.apply("run-1")
     content = (project / "tests" / "test_current.py").read_text(encoding="utf-8")
     assert content.startswith("import pytest")
@@ -139,6 +236,7 @@ def test_manual_edit_requires_and_uses_a_successful_preview(tmp_path, monkeypatc
     with service.store.connect() as db:
         db.execute("UPDATE runs SET status='failed' WHERE id='run-1'")
     service.decide("run-1", "test_added", "accepted", manual)
+    validate_candidate_with_fake_docker(service, monkeypatch)
     service.apply("run-1")
     assert "12 // 3 == 4" in (project / "tests" / "test_smarttest_generated.py").read_text(encoding="utf-8")
 
@@ -165,7 +263,7 @@ def test_revalidation_timeout_keeps_deterministic_evidence_and_allows_audited_hu
 def test_revalidation_http_endpoint_returns_job_instead_of_propagating_ollama_timeout(tmp_path, monkeypatch):
     service, _, _ = make_service(tmp_path)
     service.save_proposal_edit("run-1", "test_added", "def test_added():\n    assert 12 // 3 == 4\n")
-    monkeypatch.setattr("sandbox.generic_runner.run_in_docker", lambda *args, **kwargs: {"exit_code": 0, "test_cases": [{"name": "test_added", "status": "passed"}]})
+    monkeypatch.setattr("sandbox.generic_runner.run_in_docker", lambda *args, **kwargs: {"exit_code": 0, "test_cases": [{"name": "test_added", "status": "passed", "generated": True}]})
     service.preview("run-1", ["test_added"])
     import httpx
     monkeypatch.setattr("tools.ollama_json.ask_llm_json", lambda *args, **kwargs: (_ for _ in ()).throw(httpx.ReadTimeout("read timeout")))
@@ -181,7 +279,7 @@ def test_revalidation_http_endpoint_returns_job_instead_of_propagating_ollama_ti
 def test_invalid_semantic_json_falls_back_to_human_review_without_acceptance(tmp_path, monkeypatch):
     service, _, _ = make_service(tmp_path)
     service.save_proposal_edit("run-1", "test_added", "def test_added():\n    assert 12 // 3 == 4\n")
-    monkeypatch.setattr("sandbox.generic_runner.run_in_docker", lambda *args, **kwargs: {"exit_code": 0, "test_cases": [{"name": "test_added", "status": "passed"}]})
+    monkeypatch.setattr("sandbox.generic_runner.run_in_docker", lambda *args, **kwargs: {"exit_code": 0, "test_cases": [{"name": "test_added", "status": "passed", "generated": True}]})
     service.preview("run-1", ["test_added"])
     monkeypatch.setattr("tools.ollama_json.ask_llm_json", lambda *args, **kwargs: "not valid JSON")
     job = service.revalidate_proposal("run-1", "test_added")
@@ -196,7 +294,7 @@ def test_invalid_semantic_json_falls_back_to_human_review_without_acceptance(tmp
 def test_revalidation_can_be_cancelled_while_ollama_is_running(tmp_path, monkeypatch):
     service, _, _ = make_service(tmp_path)
     service.save_proposal_edit("run-1", "test_added", "def test_added():\n    assert 12 // 3 == 4\n")
-    monkeypatch.setattr("sandbox.generic_runner.run_in_docker", lambda *args, **kwargs: {"exit_code": 0, "test_cases": [{"name": "test_added", "status": "passed"}]})
+    monkeypatch.setattr("sandbox.generic_runner.run_in_docker", lambda *args, **kwargs: {"exit_code": 0, "test_cases": [{"name": "test_added", "status": "passed", "generated": True}]})
     service.preview("run-1", ["test_added"])
     entered = threading.Event()
     def slow_llm(*args, cancel_event=None, **kwargs):
@@ -215,7 +313,7 @@ def test_revalidation_can_be_cancelled_while_ollama_is_running(tmp_path, monkeyp
 def test_edit_during_revalidation_discards_old_critic_response(tmp_path, monkeypatch):
     service, _, _ = make_service(tmp_path)
     service.save_proposal_edit("run-1", "test_added", "def test_added():\n    assert 12 // 3 == 4\n")
-    monkeypatch.setattr("sandbox.generic_runner.run_in_docker", lambda *args, **kwargs: {"exit_code": 0, "test_cases": [{"name": "test_added", "status": "passed"}]})
+    monkeypatch.setattr("sandbox.generic_runner.run_in_docker", lambda *args, **kwargs: {"exit_code": 0, "test_cases": [{"name": "test_added", "status": "passed", "generated": True}]})
     service.preview("run-1", ["test_added"])
     entered, release = threading.Event(), threading.Event()
     raw = json.dumps({"score": 80, "dimensions": {"contract": 20, "assertions": 20, "edge_cases": 20, "independence": 20}, "issues": [], "summary": "Relevant", "feedback_for_generator": [], "feedback_for_analyst": [], "next_iteration_strategy": "None"})
@@ -262,6 +360,24 @@ def test_edit_versions_invalidate_critic_and_keep_audit_history(tmp_path):
     assert service.get_run("run-1")["audit"][-1]["action"] == "proposal_edit_saved"
 
 
+def test_applied_proposal_is_read_only_in_its_completed_review(tmp_path):
+    service, _, _ = make_service(tmp_path)
+    with service.store.connect() as db:
+        row = db.execute("SELECT payload FROM proposals WHERE run_id=? AND test_id=?", ("run-1", "test_added")).fetchone()
+        payload = json.loads(row[0])
+        payload["status"] = "applied"
+        db.execute("UPDATE proposals SET payload=? WHERE run_id=? AND test_id=?", (json.dumps(payload), "run-1", "test_added"))
+    with pytest.raises(HTTPException) as edit:
+        service.save_proposal_edit("run-1", "test_added", "def test_added():\n    assert True\n")
+    assert edit.value.status_code == 409
+    with pytest.raises(HTTPException) as decide:
+        service.decide("run-1", "test_added", "rejected")
+    assert decide.value.status_code == 409
+    with pytest.raises(HTTPException) as revalidate:
+        service.revalidate_proposal("run-1", "test_added")
+    assert revalidate.value.status_code == 409
+
+
 def test_edit_and_reset_are_available_through_desktop_api(tmp_path, monkeypatch):
     service, _, _ = make_service(tmp_path)
     monkeypatch.setattr("desktop.backend.app.main.service", service)
@@ -291,7 +407,7 @@ def test_failed_or_unapproved_generated_test_cannot_be_accepted(tmp_path):
     with pytest.raises(HTTPException) as error:
         service.decide("run-1", "test_added", "accepted")
     assert error.value.status_code == 409
-    assert "passed" in error.value.detail
+    assert "passing Docker execution" in error.value.detail
 
 
 def test_manual_edit_cannot_rename_proposal(tmp_path):
@@ -308,9 +424,10 @@ def test_invalid_manual_syntax_blocks_decision(tmp_path):
     assert error.value.status_code == 422
 
 
-def test_apply_conflict_detects_workspace_change_since_review(tmp_path):
+def test_apply_conflict_detects_workspace_change_since_review(tmp_path, monkeypatch):
     service, project, _ = make_service(tmp_path)
     service.decide("run-1", "test_changed", "accepted")
+    validate_candidate_with_fake_docker(service, monkeypatch)
     target = project / "tests" / "test_current.py"
     target.write_text(target.read_text(encoding="utf-8") + "\n# user's edit\n", encoding="utf-8")
     with pytest.raises(HTTPException) as error:
@@ -319,9 +436,10 @@ def test_apply_conflict_detects_workspace_change_since_review(tmp_path):
     assert "user's edit" in target.read_text(encoding="utf-8")
 
 
-def test_new_file_appearing_after_review_is_conflict(tmp_path):
+def test_new_file_appearing_after_review_is_conflict(tmp_path, monkeypatch):
     service, project, _ = make_service(tmp_path)
     service.decide("run-1", "test_added", "accepted")
+    validate_candidate_with_fake_docker(service, monkeypatch)
     target = project / "tests" / "test_smarttest_generated.py"
     target.write_text("# created after review\n", encoding="utf-8")
     with pytest.raises(HTTPException) as error:
@@ -329,9 +447,10 @@ def test_new_file_appearing_after_review_is_conflict(tmp_path):
     assert error.value.status_code == 409
 
 
-def test_apply_snapshots_and_restore_reverts_written_files(tmp_path):
+def test_apply_snapshots_and_restore_reverts_written_files(tmp_path, monkeypatch):
     service, project, _ = make_service(tmp_path)
     service.decide("run-1", "test_added", "accepted")
+    validate_candidate_with_fake_docker(service, monkeypatch)
     result = service.apply("run-1")
     assert (project / "tests" / "test_smarttest_generated.py").exists()
     restored = service.restore(result["snapshot"])
@@ -353,6 +472,7 @@ def test_apply_rolls_back_partial_write_failure(tmp_path, monkeypatch):
         return original_write(path, content)
 
     monkeypatch.setattr(Path, "write_bytes", fail_after_touch)
+    validate_candidate_with_fake_docker(service, monkeypatch)
     with pytest.raises(HTTPException) as error:
         service.apply("run-1")
     assert error.value.status_code == 500

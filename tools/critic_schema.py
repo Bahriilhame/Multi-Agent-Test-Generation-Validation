@@ -35,6 +35,79 @@ def validate_critic_response(raw: str, tests_source: str, execution: dict[str, A
     grounded, unsupported, refuted, uncertain = [], [], [], []
     source = source_context or (execution or {}).get("source_context", "") or (execution or {}).get("source", "")
 
+    def proven_raise_for_test(node: ast.AST | None, expected_exception: str) -> str | None:
+        """Prove simple direct-raise branches exercised inside pytest.raises.
+
+        This deliberately supports only literal arguments and a single name to
+        literal comparison: unsupported control flow remains uncertain.
+        """
+        if node is None or not source:
+            return None
+        snippets = re.findall(r"```(?:python|py)?\s*\n(.*?)```", source, re.S | re.I) or [source]
+        functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+        for snippet in snippets:
+            try:
+                source_tree = ast.parse(snippet)
+            except SyntaxError:
+                continue
+            functions.update({item.name: item for item in ast.walk(source_tree)
+                              if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))})
+        passed_names = set((execution or {}).get("generated_passed_tests", []))
+        for context in ast.walk(node):
+            if not isinstance(context, (ast.With, ast.AsyncWith)):
+                continue
+            for item in context.items:
+                expr = item.context_expr
+                if not isinstance(expr, ast.Call) or not expr.args:
+                    continue
+                context_name = expr.func.attr if isinstance(expr.func, ast.Attribute) else expr.func.id if isinstance(expr.func, ast.Name) else ""
+                if context_name not in {"raises", "assertRaises"}:
+                    continue
+                caught = expr.args[0].id if isinstance(expr.args[0], ast.Name) else ""
+                if caught != expected_exception:
+                    continue
+                for call in (child for body in context.body for child in ast.walk(body) if isinstance(child, ast.Call)):
+                    function_name = call.func.attr if isinstance(call.func, ast.Attribute) else call.func.id if isinstance(call.func, ast.Name) else ""
+                    function = functions.get(function_name)
+                    if function is None:
+                        continue
+                    bindings: dict[str, Any] = {}
+                    positional = [*function.args.posonlyargs, *function.args.args]
+                    for argument, value in zip(positional, call.args):
+                        if isinstance(value, ast.Constant):
+                            bindings[argument.arg] = value.value
+                    for keyword in call.keywords:
+                        if keyword.arg and isinstance(keyword.value, ast.Constant):
+                            bindings[keyword.arg] = keyword.value.value
+                    for branch in (child for child in ast.walk(function) if isinstance(child, ast.If) and child.body):
+                        raised = branch.body[0]
+                        if not isinstance(raised, ast.Raise) or raised.exc is None:
+                            continue
+                        raised_name = raised.exc.func.id if isinstance(raised.exc, ast.Call) and isinstance(raised.exc.func, ast.Name) else raised.exc.id if isinstance(raised.exc, ast.Name) else ""
+                        if raised_name != caught:
+                            continue
+                        condition = branch.test
+                        if not (isinstance(condition, ast.Compare) and len(condition.ops) == 1 and len(condition.comparators) == 1):
+                            continue
+                        left_node, right_node = condition.left, condition.comparators[0]
+                        def literal_value(value):
+                            if isinstance(value, ast.Constant): return value.value
+                            if isinstance(value, ast.Name): return bindings.get(value.id)
+                            return None
+                        left, right = literal_value(left_node), literal_value(right_node)
+                        if left is None or right is None:
+                            continue
+                        op = condition.ops[0]
+                        try:
+                            result = (left < right if isinstance(op, ast.Lt) else left <= right if isinstance(op, ast.LtE)
+                                      else left > right if isinstance(op, ast.Gt) else left >= right if isinstance(op, ast.GtE)
+                                      else left == right if isinstance(op, ast.Eq) else left != right if isinstance(op, ast.NotEq) else None)
+                        except TypeError:
+                            continue
+                        if result is True and (not passed_names or node.name in passed_names):
+                            return f"{function_name}({', '.join(f'{key}={value!r}' for key, value in bindings.items())}) satisfies source condition `{ast.unparse(condition)}` and directly raises {caught}; pytest evidence records this test as passed."
+        return None
+
     def arithmetic_result(expression: ast.AST) -> float | int | None:
         """Safely evaluate only literal arithmetic in an assertion oracle."""
         if isinstance(expression, ast.Constant) and isinstance(expression.value, (int, float)) and not isinstance(expression.value, bool):
@@ -152,6 +225,27 @@ def validate_critic_response(raw: str, tests_source: str, execution: dict[str, A
         if valid_shape:
             node = test_nodes.get(issue["test_name"])
             contradiction = oracle_contradiction(node, issue)
+            claim_text = str(issue.get("reason", "")) + " " + str(issue.get("suggestion", ""))
+            if not contradiction and re.search(r"(?:does not|doesn't|fails? to) raise", claim_text, re.I):
+                exception_names = set(re.findall(r"\b([A-Z][A-Za-z0-9_]*(?:Error|Exception))\b", claim_text))
+                contradiction = next((proof for exception_name in exception_names
+                                      if (proof := proven_raise_for_test(node, exception_name))), None)
+            # A common Critic false positive claims that a passing test misses
+            # an invalid-input branch even though its exact call is wrapped in
+            # pytest.raises and source evaluation proves the direct raise path.
+            # Require both source-backed branch proof and per-test pass evidence.
+            if not contradiction and re.search(r"(?:does not|doesn't|fails? to)\s+(?:cover|exercise|test)\b", claim_text, re.I):
+                checked_exceptions = {
+                    ast.unparse(call.args[0])
+                    for call in (ast.walk(node) if node else [])
+                    if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                    and call.func.attr in {"raises", "assertRaises"} and call.args
+                }
+                contradiction = next((proof for exception_name in checked_exceptions
+                                      if (proof := proven_raise_for_test(node, exception_name))), None)
+            if not contradiction and node and issue["test_name"] in set((execution or {}).get("generated_passed_tests", [])):
+                if re.search(r"(?:test|assertion)\s+(?:failed|fails|does not pass|did not pass)", claim_text, re.I):
+                    contradiction = "The supplied JUnit evidence lists this named generated test as passed; the Critic claims it failed."
             if contradiction:
                 valid_shape = False
                 refuted.append({**issue, "validation": contradiction, "confidence": "deterministically_refuted"})
@@ -180,6 +274,8 @@ def validate_critic_response(raw: str, tests_source: str, execution: dict[str, A
             }
             if denies_exception_check and named_exceptions.intersection(checked_exceptions):
                 valid_shape = False
+                if not any(item.get("test_name") == issue.get("test_name") and item.get("evidence") == issue.get("evidence") for item in refuted):
+                    refuted.append({**issue, "validation": "The test contains an explicit pytest.raises/assertRaises check for the named exception.", "confidence": "deterministically_refuted"})
             # Reject a self-contradicting "wrong expected value" issue when
             # its proposed replacement is exactly the literal already asserted.
             recommendation = issue.get("suggestion", "")
@@ -235,6 +331,7 @@ def validate_critic_response(raw: str, tests_source: str, execution: dict[str, A
                         pass
                     elif suggestion_value.lower() in asserted_literals:
                         valid_shape = False
+                        refuted.append({**issue, "validation": "The suggested expected value is already the literal asserted by the test; this recommendation is a no-op, not a test defect.", "confidence": "deterministically_refuted"})
         if valid_shape:
             normalized_issue = dict(issue)
             category = normalized_issue.get("category")
@@ -256,7 +353,8 @@ def validate_critic_response(raw: str, tests_source: str, execution: dict[str, A
                 normalized_issue["reason"] = "Optional strengthening: the exception type is asserted; checking its message is not required by the visible tests. " + str(normalized_issue.get("reason", ""))
             grounded.append(normalized_issue)
         else:
-            unsupported.append(issue)
+            if not any(item.get("test_name") == issue.get("test_name") and item.get("evidence") == issue.get("evidence") for item in refuted):
+                unsupported.append(issue)
     return {
         # Dimension values are the auditable rubric. Keep them and normalize
         # the aggregate instead of discarding useful findings when a small

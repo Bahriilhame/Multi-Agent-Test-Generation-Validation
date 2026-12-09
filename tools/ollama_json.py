@@ -12,6 +12,7 @@ from tools.llm_client import (
     REQUEST_TIMEOUT_SECONDS,
     ollama_runtime_options,
 )
+from tools.llm_usage import capture_response_usage
 
 
 def get_json_llm(timeout_seconds: float | None = None, max_output_tokens: int | None = None, model_name: str | None = None):
@@ -53,6 +54,7 @@ def ask_llm_json(
                 raise TimeoutError
             await asyncio.wait({task}, timeout=min(.2, remaining))
         response = task.result()
+        capture_response_usage(response)
         return response.content
 
     try:

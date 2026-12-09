@@ -30,7 +30,15 @@ class PythonAdapter(ProjectAdapter):
         return info
 
     def discover_tests(self, root: Path) -> list[Path]:
-        return sorted(p for p in root.rglob("*.py") if p.is_file() and (p.name.startswith("test_") or p.parent.name == "tests") and not {".venv", "venv", "__pycache__"}.intersection(p.parts))
+        # Include every conftest.py, including the repository root and nested
+        # test packages. Root conftest fixtures are visible to the generated
+        # suite even though older discovery omitted them from the agent context.
+        return sorted(
+            p for p in root.rglob("*.py")
+            if p.is_file()
+            and (p.name.startswith("test_") or p.parent.name == "tests" or p.name == "conftest.py")
+            and not {".venv", "venv", "__pycache__", "site-packages", "node_modules"}.intersection(p.parts)
+        )
 
     def generate_test_context(self, root: Path, info: ProjectInfo, limit: int = 16_000) -> str:
         chunks, used = [], 0

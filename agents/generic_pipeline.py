@@ -39,6 +39,8 @@ from tools.prompt_templates import (
     build_generic_generation_prompt,
 )
 from tools.problem_ledger import build_problem_ledger
+from tools.project_intelligence import build_project_intelligence, compact_project_intelligence
+from tools.llm_usage import begin_capture, end_capture
 
 
 def _record_phase(state: dict[str, Any], node: str, status: str, detail: str | None = None) -> None:
@@ -79,7 +81,7 @@ def _record_llm_call(run_dir: str | Path, agent: str, iteration: int, *, prompt_
     return len(calls)
 
 
-def _record_llm_completion(run_dir: str | Path, call_number: int, duration: float, outcome: str, *, response_chars: int | None = None, error_type: str | None = None) -> None:
+def _record_llm_completion(run_dir: str | Path, call_number: int, duration: float, outcome: str, *, response_chars: int | None = None, error_type: str | None = None, usage: dict[str, Any] | None = None) -> None:
     path = Path(run_dir) / "llm_calls.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -87,6 +89,16 @@ def _record_llm_completion(run_dir: str | Path, call_number: int, duration: floa
         if 1 <= call_number <= len(calls):
             calls[call_number - 1].update({"duration_seconds": round(duration, 3), "outcome": outcome,
                                           "response_chars": response_chars, "error_type": error_type})
+            if usage:
+                calls[call_number - 1].update(usage)
+                generated = usage.get("output_tokens")
+                generation_ns = usage.get("generation_duration_ns")
+                if isinstance(generated, (int, float)) and isinstance(generation_ns, (int, float)) and generation_ns > 0:
+                    calls[call_number - 1]["generation_tokens_per_second"] = round(float(generated) * 1_000_000_000 / float(generation_ns), 3)
+                prompt_tokens = usage.get("prompt_tokens")
+                prompt_ns = usage.get("prompt_eval_duration_ns")
+                if isinstance(prompt_tokens, (int, float)) and isinstance(prompt_ns, (int, float)) and prompt_ns > 0:
+                    calls[call_number - 1]["prompt_tokens_per_second"] = round(float(prompt_tokens) * 1_000_000_000 / float(prompt_ns), 3)
             data["total"] = len(calls)
             path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     except (OSError, json.JSONDecodeError, TypeError):
@@ -98,6 +110,7 @@ def _timed_llm_call(function, *args, run_dir: str | Path, call_number: int, **kw
     outcome = "completed"
     response_chars = None
     error_type = None
+    usage, usage_token = begin_capture()
     try:
         result = function(*args, **kwargs)
         response_chars = len(result) if isinstance(result, str) else None
@@ -107,8 +120,9 @@ def _timed_llm_call(function, *args, run_dir: str | Path, call_number: int, **kw
         error_type = type(error).__name__
         raise
     finally:
+        end_capture(usage_token)
         _record_llm_completion(run_dir, call_number, time.perf_counter() - started, outcome,
-                               response_chars=response_chars, error_type=error_type)
+                               response_chars=response_chars, error_type=error_type, usage=usage)
 
 
 def _decode_json_object(raw: str) -> dict[str, Any]:
@@ -384,7 +398,7 @@ def analyze_node(state: dict[str, Any]) -> dict[str, Any]:
         existing_fixture_names.extend(fixtures_in_file)
         details = ", ".join(sorted(set(names_in_file))) or "no test functions detected"
         if fixtures_in_file:
-            details += f"; reusable pytest fixtures: {', '.join(sorted(set(fixtures_in_file)))}"
+            details += f"; fixture definitions in this file (scope is evaluated separately): {', '.join(sorted(set(fixtures_in_file)))}"
         existing_test_summaries.append(f"{path.relative_to(root).as_posix()}: {details}")
     coverage_is_measurable = bool(coverage.get("totals"))
     source_context = _focused_source_context(root, info.to_dict(), uncovered, limit=12_000)
@@ -392,6 +406,11 @@ def analyze_node(state: dict[str, Any]) -> dict[str, Any]:
     if configuration_context:
         source_context = configuration_context + "\n\n" + source_context
     existing_context = _build_existing_test_context(root, test_paths, uncovered, existing_test_summaries, limit=6_000)
+    project_intelligence = build_project_intelligence(root, info.to_dict(), test_paths, uncovered)
+    intelligence_context = compact_project_intelligence(project_intelligence)
+    project_intelligence_path = run_dir / "project_intelligence.json"
+    project_intelligence_path.write_text(json.dumps(project_intelligence, ensure_ascii=False, indent=2), encoding="utf-8")
+    accessible_fixtures = [item["name"] for item in project_intelligence["fixtures"]["accessible_to_generated_suite"]]
     return {
         "project_info": info.to_dict(), "adapter": adapter.adapter_id, "coverage_before": coverage.get("totals", {}).get("percent_covered", 0) if coverage_is_measurable else None,
         "workflow_started_at": workflow_started_at,
@@ -404,10 +423,15 @@ def analyze_node(state: dict[str, Any]) -> dict[str, Any]:
         "source_context": source_context,
         "project_context": source_context,
         "project_structure": {"source_files": info.source_files, "test_files": [str(p.relative_to(root)) for p in test_paths], "config_files": info.config_files},
+        "project_intelligence": project_intelligence,
+        "project_intelligence_context": intelligence_context,
+        "project_intelligence_path": str(project_intelligence_path),
         "existing_test_files": [str(p.relative_to(root)) for p in test_paths],
         "existing_test_names": sorted(set(existing_test_names)),
         "unimplemented_functions": unimplemented,
-        "existing_fixture_names": sorted(set(existing_fixture_names)),
+        # Only fixtures visible to /app/tests/smarttest_generated are offered as
+        # reusable. Module-local fixtures are still indexed for analysis.
+        "existing_fixture_names": sorted(set(accessible_fixtures)),
         "existing_tests_context": existing_context,
         "existing_tests": existing_context,
         "current_iteration": int(state.get("iteration", 0)),
@@ -419,9 +443,44 @@ def analyze_node(state: dict[str, Any]) -> dict[str, Any]:
 
 
 def _fallback_analysis_plan(state: dict[str, Any]) -> dict[str, Any]:
-    """Create a bounded, evidence-linked plan when the analyst LLM is unavailable."""
+    """Create a bounded evidence-linked plan; uncovered branches outrank symbol inventories."""
     root = Path(state["project_path"])
     modules, functions, scenarios = [], [], []
+    intelligence = state.get("project_intelligence", {})
+    for branch in intelligence.get("branches", []):
+        uncovered = branch.get("uncovered_true_lines", []) or branch.get("uncovered_false_lines", []) or branch.get("uncovered_lines", [])
+        if not uncovered or len(scenarios) >= 4 or not branch.get("target") or "::" not in branch.get("target", ""):
+            continue
+        side = "false" if branch.get("uncovered_false_lines") and not branch.get("uncovered_true_lines") else "true"
+        samples = branch.get("condition_samples", {})
+        inputs = samples.get(side, {})
+        outcome = branch.get("else_outcome", {}) if side == "false" else branch.get("then_outcome", {})
+        if outcome.get("kind") == "return" and outcome.get("value_for_sample") is not None:
+            expected = f"Avec {json.dumps(inputs, ensure_ascii=False)}, le code retourne {outcome['value_for_sample']!r}."
+        elif outcome.get("kind") == "raise":
+            expected = (f"Avec {json.dumps(inputs, ensure_ascii=False)}, le code exécute `{outcome.get('evidence')}`."
+                        if inputs else f"La branche exécute `{outcome.get('evidence')}`; fournir des valeurs satisfaisant la condition, car aucun échantillon n’a été déduit sûrement.")
+        else:
+            expected = (
+                f"Le chemin `{branch.get('condition')}` ({side}) doit être exercé. "
+                "L’oracle fonctionnel n’est pas prouvé statiquement; ne pas inventer de valeur attendue."
+            )
+        scenarios.append({
+            "scenario_id": f"branch-{len(scenarios) + 1}",
+            "description": f"Couvrir la branche {side} de la condition `{branch.get('condition')}`.",
+            "target": branch["target"],
+            "inputs": json.dumps(inputs, ensure_ascii=False) if inputs else f"Aucune entrée sûre déduite; condition observée: {branch.get('condition')}",
+            "expected_behavior": expected,
+            "priority": "high",
+            "evidence": branch.get("condition", ""),
+            "category": "branch",
+            "test_type": "unit",
+            "component": branch["target"],
+            "dependencies": [],
+            "mocking_strategy": "Aucun mock; exercer directement la fonction ciblée.",
+            "coverage_evidence": {"file": branch.get("file"), "line": branch.get("line"), "uncovered_lines": uncovered},
+            "oracle_confidence": "source_evaluated" if outcome.get("value_for_sample") is not None or outcome.get("kind") == "raise" else "uncertain",
+        })
     for relative in (state.get("project_info") or {}).get("source_files", [])[:80]:
         path = root / relative
         if path.suffix != ".py" or not path.is_file():
@@ -441,16 +500,18 @@ def _fallback_analysis_plan(state: dict[str, Any]) -> dict[str, Any]:
             module_functions.append(summary)
             if _is_unimplemented_function(node):
                 continue
-            if len(scenarios) < 8:
+            # A symbol-only scenario is useful as an inventory fallback, but
+            # it must explicitly mark its oracle uncertainty and stay bounded.
+            if len(scenarios) < 4 and not scenarios:
                 target = f"{relative}::{node.name}"
                 scenarios.append({
                     "scenario_id": f"ast-{len(scenarios) + 1}",
                     "description": f"Exercise the visible contract of {node.name} and assert its observable result.",
                     "target": target,
                     "inputs": f"Parameters: {', '.join(args) or 'none'}; derive values from the function body and callers.",
-                    "expected_behavior": "Use only return values, state changes, and exceptions supported by the source or documentation; do not invent expected values.",
+                    "expected_behavior": "The source exposes this callable, but no concrete oracle was derived. Inspect its body and existing tests; do not invent expected values.",
                     "priority": "high" if node.name in {x.get("name") for item in state.get("uncovered_details", []) for x in item.get("functions", [])} else "medium",
-                    "evidence": f"line {node.lineno}" + (f": {doc[:160]}" if doc else ""),
+                    "evidence": doc[:160] if doc else f"{relative}::{node.name}",
                     "category": "branch" if any(isinstance(child, (ast.If, ast.Match, ast.Try)) for child in ast.walk(node)) else "normal",
                     "test_type": "unit", "component": target, "dependencies": [],
                     "mocking_strategy": "No mock by default; isolate only external boundaries.",
@@ -483,10 +544,41 @@ def _fallback_analysis_plan(state: dict[str, Any]) -> dict[str, Any]:
     })
 
 
-def _require_actionable_analyst_plan(plan: dict[str, Any], deterministic_plan: dict[str, Any]) -> None:
-    """Do not accept a syntactically valid but empty LLM plan over AST targets."""
+def _require_actionable_analyst_plan(
+    plan: dict[str, Any], deterministic_plan: dict[str, Any],
+    project_intelligence: dict[str, Any] | None = None, source_context: str = "",
+) -> None:
+    """Reject empty, duplicated, ungrounded or unbounded scenario plans."""
     if deterministic_plan.get("test_plan") and not plan.get("test_plan"):
         raise ValueError("Analyst returned no test scenarios although deterministic AST analysis found testable components.")
+    scenarios = plan.get("test_plan", [])
+    if len(scenarios) > 4:
+        raise ValueError(f"Analyst returned {len(scenarios)} scenarios; maximum actionable plan size is four.")
+    if not project_intelligence:
+        return
+    source_files = {item.get("file") for item in project_intelligence.get("architecture", {}).get("modules", [])}
+    symbols = {(module.get("file"), declaration.get("name"))
+               for module in project_intelligence.get("architecture", {}).get("modules", [])
+               for declaration in module.get("declarations", [])}
+    symbols.update((module.get("file"), declaration.get("qualified_name"))
+                   for module in project_intelligence.get("architecture", {}).get("modules", [])
+                   for declaration in module.get("declarations", []))
+    branch_quotes = {item.get("condition", "") for item in project_intelligence.get("branches", [])}
+    seen: set[tuple[str, str, str]] = set()
+    for index, scenario in enumerate(scenarios):
+        target = str(scenario.get("target", ""))
+        evidence = str(scenario.get("evidence", "")).strip()
+        if not target or "::" not in target:
+            raise ValueError(f"Analyst test_plan[{index}] has no module::symbol target.")
+        file_name, symbol = target.split("::", 1)
+        if file_name not in source_files or (file_name, symbol) not in symbols:
+            raise ValueError(f"Analyst test_plan[{index}] target {target!r} is not present in the deterministic AST inventory.")
+        if not evidence or not (evidence in source_context or evidence in branch_quotes or evidence == target):
+            raise ValueError(f"Analyst test_plan[{index}] evidence is not an exact source/branch quote.")
+        identity = (target, str(scenario.get("category", "")), str(scenario.get("inputs", "")))
+        if identity in seen:
+            raise ValueError(f"Analyst returned a duplicate scenario for {target}.")
+        seen.add(identity)
 
 
 def plan_node(state: dict[str, Any]) -> dict[str, Any]:
@@ -509,6 +601,7 @@ def plan_node(state: dict[str, Any]) -> dict[str, Any]:
         iteration=iteration,
         previous_execution=state.get("execution_result", {}),
         critic_feedback=state.get("analyst_feedback", []),
+        project_intelligence=state.get("project_intelligence_context", ""),
     )
     if state.get("unimplemented_functions"):
         prompt += "\n\nEXPLICIT SOURCE PLACEHOLDERS (do not invent behavior or request edits to project code):\n" + json.dumps(state["unimplemented_functions"][:40], ensure_ascii=False)
@@ -536,7 +629,7 @@ def plan_node(state: dict[str, Any]) -> dict[str, Any]:
         llm_calls = 1
         try:
             plan = validate_project_analysis(_decode_json_object(raw))
-            _require_actionable_analyst_plan(plan, deterministic_plan)
+            _require_actionable_analyst_plan(plan, deterministic_plan, state.get("project_intelligence"), source_context)
         except Exception as first_error:  # schema/JSON repair is bounded by the shared LLM budget.
             max_calls = int(state.get("max_llm_calls", max(8, int(state.get("max_iterations", 2)) * 8)))
             if int(state.get("llm_calls", 0)) + llm_calls >= max_calls:
@@ -566,7 +659,7 @@ def plan_node(state: dict[str, Any]) -> dict[str, Any]:
             llm_calls += 1
             (prompt_dir / f"analyst_response_iteration-{iteration}_repair.json").write_text(repaired_raw, encoding="utf-8")
             plan = validate_project_analysis(_decode_json_object(repaired_raw))
-            _require_actionable_analyst_plan(plan, deterministic_plan)
+            _require_actionable_analyst_plan(plan, deterministic_plan, state.get("project_intelligence"), source_context)
         if plan.get("validation_warnings"):
             actions.extend(plan["validation_warnings"][:8])
         actions.append("Structured LLM analysis validated against ProjectAnalysis/TestScenario contract")
@@ -606,7 +699,9 @@ def plan_node(state: dict[str, Any]) -> dict[str, Any]:
             "baseline_collected": (state.get("baseline_results") or {}).get("collected", 0),
             "previous_execution_status": (state.get("execution_result") or {}).get("exit_code"),
         }, tools_used=tools + (["Ollama structured JSON planning"] if llm_calls else []), actions=actions,
-        output_summary={"scenario_count": len(scenarios), "plan_path": str(plan_path), "priorities": plan.get("testing_priorities", [])[:5]},
+        output_summary={"scenario_count": len(scenarios), "plan_path": str(plan_path), "priorities": plan.get("testing_priorities", [])[:5],
+                        "project_intelligence_modules": len((state.get("project_intelligence") or {}).get("architecture", {}).get("modules", [])),
+                        "accessible_fixtures": state.get("existing_fixture_names", [])},
         messages=[{"to": "generator", "type": "test_plan", "scenario_count": len(scenarios), "iteration": iteration}],
     )
     return {
@@ -616,6 +711,8 @@ def plan_node(state: dict[str, Any]) -> dict[str, Any]:
         "project_context": source_context,
         "test_plan": scenarios,
         "analysis_plan_path": str(plan_path),
+        "project_intelligence": state.get("project_intelligence", {}),
+        "project_intelligence_context": state.get("project_intelligence_context", ""),
         "llm_calls": max(int(state.get("llm_calls", 0)) + llm_calls, int(locals().get("persisted_calls", 0))),
         "agent_trace": trace.model_dump() if hasattr(trace, "model_dump") else trace.dict(),
         "agent_traces": [*state.get("agent_traces", []), trace.model_dump() if hasattr(trace, "model_dump") else trace.dict()],
@@ -1286,6 +1383,7 @@ def generate_node(state: dict[str, Any]) -> dict[str, Any]:
         repair_targets=repair_targets if previous_code else [],
         passing_generated_tests=passing_names if previous_code else [],
         analysis_plan=state.get("analysis_plan", {}),
+        project_intelligence=state.get("project_intelligence_context", ""),
         iteration=int(state.get("iteration", 0)),
         generation_mode=(
             "FAILURE_REPAIR" if repair_targets or failure_context or full_suite_repair else
@@ -1309,6 +1407,7 @@ def generate_node(state: dict[str, Any]) -> dict[str, Any]:
     prompt_dir.mkdir(parents=True, exist_ok=True)
     (prompt_dir / f"generator_iteration-{iteration}{attempt_suffix}.txt").write_text(prompt, encoding="utf-8")
     raw_path = prompt_dir / f"generator_response_iteration-{iteration}{attempt_suffix}.txt"
+    deterministic_plan_repair_applied = False
     persisted_calls = _record_llm_call(state["run_dir"], "generator", iteration, prompt_chars=len(prompt), max_output_tokens=600)
     response = _timed_llm_call(ask_llm, prompt, run_dir=state["run_dir"], call_number=persisted_calls, timeout_seconds=llm_timeout, max_retries=0, wall_timeout_seconds=llm_timeout + 30, max_output_tokens=600)
     llm_calls = 1
@@ -1316,8 +1415,15 @@ def generate_node(state: dict[str, Any]) -> dict[str, Any]:
     raw_path.write_text(response, encoding="utf-8")
     fixture_reuse = set()
     try:
-        fixture_reuse.update(_fixture_names_defined(response).intersection(state.get("existing_fixture_names", [])))
         code = _extract_code(response, state.get("existing_test_names", []), Path(state["project_path"]), state.get("existing_fixture_names", []))
+        fixture_reuse.update(_test_fixture_arguments(code).intersection(state.get("existing_fixture_names", [])))
+        visibility_errors = _validate_fixture_visibility(code, state)
+        if visibility_errors:
+            raise ValueError(" ".join(visibility_errors))
+        if not previous_code:
+            plan_gaps = _deterministic_plan_gaps(code, state.get("analysis_plan", {}), state.get("project_intelligence", {}))
+            if plan_gaps:
+                raise ValueError("Generated suite does not exercise deterministic analyst scenarios: " + " ".join(plan_gaps))
         if state.get("require_test_type_markers"):
             validate_generated_test_types(code)
     except (SyntaxError, ValueError) as first_error:
@@ -1327,7 +1433,7 @@ def generate_node(state: dict[str, Any]) -> dict[str, Any]:
             prompt + "\n\nThe previous generated module failed local validation. This is your correction task, not a request to redesign the suite.\n"
             "VALIDATION DIAGNOSTIC: " + str(first_error) + "\n"
             "Use the supplied existing test source and fixture definitions to repair the identified import/name/fixture/syntax problem. "
-            "For an undefined name, define it in the function or import it from a module shown in SOURCE; never assume it is a pytest fixture unless it is listed. "
+            "For an undefined name, define it in the function or import it from a module shown in SOURCE; never assume it is a pytest fixture unless it is listed as accessible to the generated test path. "
             "Keep previously passing test functions and their assertions unchanged. Repair only failed or invalid tests; do not edit application code, "
             "existing tests, or duplicate tests. Return one complete syntactically valid Python module containing the corrected pytest tests only.\n"
             "PREVIOUS INVALID GENERATED RESPONSE (use to locate the defect; do not copy it unchanged):\n"
@@ -1340,12 +1446,40 @@ def generate_node(state: dict[str, Any]) -> dict[str, Any]:
         raw_responses.append(response)
         raw_path.write_text("\n\n--- repair response ---\n\n".join(raw_responses), encoding="utf-8")
         try:
-            fixture_reuse.update(_fixture_names_defined(response).intersection(state.get("existing_fixture_names", [])))
             code = _extract_code(response, state.get("existing_test_names", []), Path(state["project_path"]), state.get("existing_fixture_names", []))
+            fixture_reuse.update(_test_fixture_arguments(code).intersection(state.get("existing_fixture_names", [])))
+            visibility_errors = _validate_fixture_visibility(code, state)
+            if visibility_errors:
+                raise ValueError(" ".join(visibility_errors))
+            if not previous_code:
+                plan_gaps = _deterministic_plan_gaps(code, state.get("analysis_plan", {}), state.get("project_intelligence", {}))
+                if plan_gaps:
+                    raise ValueError("Repaired suite still misses deterministic analyst scenarios: " + " ".join(plan_gaps))
             if state.get("require_test_type_markers"):
                 validate_generated_test_types(code)
         except (SyntaxError, ValueError) as second_error:
-            return _generation_validation_failure(state, second_error, llm_calls, persisted_calls, raw_path)
+            if not previous_code and "deterministic analyst scenarios" in str(second_error):
+                repaired = _synthesize_simple_exception_branch_test(code, state)
+                if repaired:
+                    remaining = [*_validate_fixture_visibility(repaired, state),
+                                 *_deterministic_plan_gaps(repaired, state.get("analysis_plan", {}), state.get("project_intelligence", {}))]
+                    try:
+                        ast.parse(repaired)
+                        if state.get("require_test_type_markers"):
+                            validate_generated_test_types(repaired)
+                    except (SyntaxError, ValueError) as validation_error:
+                        remaining.append(str(validation_error))
+                    if not remaining:
+                        code = repaired
+                        deterministic_plan_repair_applied = True
+                        raw_responses.append("[Deterministic AST repair appended a source-proven direct-exception branch test; prior tests preserved.]")
+                        raw_path.write_text("\n\n--- repair response ---\n\n".join(raw_responses), encoding="utf-8")
+                    else:
+                        return _generation_validation_failure(state, ValueError("Deterministic scenario repair failed preflight: " + " ".join(remaining)), llm_calls, persisted_calls, raw_path)
+                else:
+                    return _generation_validation_failure(state, second_error, llm_calls, persisted_calls, raw_path)
+            else:
+                return _generation_validation_failure(state, second_error, llm_calls, persisted_calls, raw_path)
     if previous_code and previous_execution and not full_suite_repair:
         code = _merge_retry_tests(
             previous_code,
@@ -1384,8 +1518,8 @@ def generate_node(state: dict[str, Any]) -> dict[str, Any]:
         status="completed", inputs={"generation_mode": mode, "scenario_count": len(state.get("analysis_plan", {}).get("test_plan", [])),
                                      "repair_targets": repair_targets, "passing_tests_preserved": passing_names,
                                      "uncovered_files": len(state.get("uncovered_details", []))},
-        tools_used=["Ollama code generation", "AST syntax/import/name validation", "pytest history and coverage feedback"],
-        actions=["Built iteration-specific prompt from analyst plan and critic/executor evidence", "Removed conflicting generated fixture definitions and reused project fixtures: " + ", ".join(sorted(fixture_reuse)) if fixture_reuse else "Validated generated module without fixture conflicts", "Preserved passing tests and replaced only targeted failures" if previous_code else "Created initial generated suite"],
+        tools_used=["Ollama code generation", "AST syntax/import/name validation", "pytest history and coverage feedback", *(["AST source-proven direct-exception branch synthesis"] if deterministic_plan_repair_applied else [])],
+        actions=["Built iteration-specific prompt from analyst plan and critic/executor evidence", "Removed conflicting generated fixture definitions and reused project fixtures: " + ", ".join(sorted(fixture_reuse)) if fixture_reuse else "Validated generated module without fixture conflicts", "Preserved passing tests and replaced only targeted failures" if previous_code else "Created initial generated suite", *(["Preserved model tests and appended a deterministic exception test for the uncovered analyst branch after the model repeated an off-plan candidate"] if deterministic_plan_repair_applied else [])],
         output_summary={"test_count": test_count, "test_types": generated_types, "test_file": str(iteration_file), "response_artifact": str(raw_path), "generation_seconds": generation_duration, "project_fixtures_reused": sorted(fixture_reuse), "candidate_fingerprint": candidate_fingerprint, "duplicate_of_evaluated_candidate": bool(repeated_without_new_evidence)},
         messages=[{"to": "validation", "type": "candidate_test_suite", "path": str(iteration_file), "test_count": test_count}],
     )
@@ -1408,6 +1542,212 @@ def _fixture_names_defined(source: str) -> set[str]:
             for decorator in node.decorator_list
         )
     }
+
+
+_PYTEST_BUILTIN_FIXTURES = {
+    "request", "tmp_path", "tmp_path_factory", "tmpdir", "tmpdir_factory", "monkeypatch",
+    "capsys", "capfd", "caplog", "recwarn", "pytestconfig", "record_property",
+    "record_testsuite_property", "record_xml_attribute", "cache", "doctest_namespace",
+    "testdir", "event_loop", "anyio_backend", "unused_tcp_port", "unused_udp_port",
+    "unused_tcp_port_factory", "unused_udp_port_factory",
+}
+
+
+def _test_fixture_arguments(source: str) -> set[str]:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return set()
+    return {
+        arg.arg for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_")
+        for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
+        if arg.arg not in {"self", "cls"}
+    }
+
+
+def _validate_fixture_visibility(source: str, state: dict[str, Any]) -> list[str]:
+    intel = state.get("project_intelligence") or {}
+    local = {item.get("name") for item in (intel.get("fixtures") or {}).get("module_local_not_reusable", [])}
+    accessible = set(state.get("existing_fixture_names", []))
+    defined_here = _fixture_names_defined(source)
+    unavailable = sorted((_test_fixture_arguments(source) & local) - accessible - defined_here - _PYTEST_BUILTIN_FIXTURES)
+    if not unavailable:
+        return []
+    return ["Generated tests depend on fixtures defined only inside other test modules and unavailable to the generated module: "
+            + ", ".join(unavailable) + ". Use a conftest fixture visible to tests/smarttest_generated or a self-contained setup."]
+
+
+def _deterministic_plan_gaps(source: str, plan: dict[str, Any], intelligence: dict[str, Any]) -> list[str]:
+    """Check initial unit tests against concrete AST-derived branch input samples."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+    declarations = {
+        f"{module.get('file')}::{item.get('qualified_name', item.get('name'))}": item
+        for module in intelligence.get("architecture", {}).get("modules", [])
+        for item in module.get("declarations", [])
+    }
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    gaps = []
+    for scenario in plan.get("test_plan", []):
+        if scenario.get("category") != "branch" or scenario.get("test_type", "unit") != "unit":
+            continue
+        try:
+            inputs = json.loads(scenario.get("inputs", ""))
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if not isinstance(inputs, dict) or not inputs:
+            continue
+        declaration = declarations.get(str(scenario.get("target", "")))
+        if not declaration:
+            continue
+        symbol = str(declaration.get("qualified_name", declaration.get("name", ""))).split(".")[-1]
+        matching = [call for call in calls if (
+            isinstance(call.func, ast.Name) and call.func.id == symbol
+            or isinstance(call.func, ast.Attribute) and call.func.attr == symbol
+        )]
+        if not matching:
+            gaps.append(f"{scenario.get('scenario_id', scenario.get('target'))}: generated tests do not call the planned target {scenario.get('target')}.")
+            continue
+        try:
+            signature_node = ast.parse(f"def {declaration.get('signature')}: pass").body[0]
+            parameter_names = [arg.arg for arg in (*signature_node.args.posonlyargs, *signature_node.args.args)]
+            if parameter_names and parameter_names[0] in {"self", "cls"}:
+                parameter_names = parameter_names[1:]
+        except (SyntaxError, TypeError):
+            continue
+        concrete = []
+        for call in matching:
+            values: dict[str, Any] = {}
+            try:
+                values.update({name: ast.literal_eval(value) for name, value in zip(parameter_names, call.args)})
+                values.update({item.arg: ast.literal_eval(item.value) for item in call.keywords if item.arg})
+            except (ValueError, TypeError):
+                continue
+            if all(name in values for name in inputs):
+                concrete.append(values)
+        if concrete and not any(all(sample.get(key) == value for key, value in inputs.items()) for sample in concrete):
+            gaps.append(f"{scenario.get('scenario_id', scenario.get('target'))}: target is called, but no literal call exercises planned inputs {inputs!r}.")
+    return gaps
+
+
+def _synthesize_simple_exception_branch_test(source: str, state: dict[str, Any]) -> str | None:
+    """Add a proof-backed test only for an untyped function's direct, first-statement exception branch."""
+    plan = state.get("analysis_plan", {})
+    intelligence = state.get("project_intelligence", {})
+    root = Path(state["project_path"])
+    try:
+        generated_tree = ast.parse(source)
+    except SyntaxError:
+        return None
+    available_imports: dict[tuple[str, str], str] = {}
+    has_pytest = False
+    for node in generated_tree.body:
+        if isinstance(node, ast.Import):
+            has_pytest = has_pytest or any(alias.name == "pytest" for alias in node.names)
+            for alias in node.names:
+                available_imports[(alias.name, "*")] = alias.asname or alias.name.split(".")[0]
+        elif isinstance(node, ast.ImportFrom):
+            has_pytest = has_pytest or node.module == "pytest"
+            for alias in node.names:
+                available_imports[(node.module or "", alias.name)] = alias.asname or alias.name
+    for scenario in plan.get("test_plan", []):
+        if scenario.get("test_type", "unit") != "unit" or scenario.get("category") != "branch":
+            continue
+        try:
+            inputs = json.loads(scenario.get("inputs", ""))
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if not isinstance(inputs, dict) or not inputs:
+            continue
+        filename, separator, qualified = str(scenario.get("target", "")).partition("::")
+        if not separator or "." in qualified:
+            continue
+        module_name = Path(filename).with_suffix("").as_posix().replace("/", ".")
+        call_name = available_imports.get((module_name, qualified))
+        if not call_name:
+            continue
+        module = next((item for item in intelligence.get("architecture", {}).get("modules", [])
+                       if item.get("file") == filename), None)
+        branch = next((item for item in intelligence.get("branches", [])
+                       if item.get("target") == scenario.get("target") and item.get("condition_samples", {}).get("true") == inputs), None)
+        if not module or not branch or branch.get("then_outcome", {}).get("kind") != "raise":
+            continue
+        project_file = root / filename
+        try:
+            source_tree = ast.parse(project_file.read_text(encoding="utf-8", errors="replace"), filename=filename)
+        except (OSError, SyntaxError):
+            continue
+        function = next((node for node in source_tree.body
+                         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == qualified), None)
+        if not function or any(arg.arg in {"self", "cls"} for arg in (*function.args.posonlyargs, *function.args.args)):
+            continue
+        branch_node = next((node for node in ast.walk(function)
+                            if isinstance(node, ast.If) and node.lineno == branch.get("line")), None)
+        statements = [item for item in function.body if not (isinstance(item, ast.Expr) and isinstance(item.value, ast.Constant) and isinstance(item.value.value, str))]
+        if not branch_node or not statements or statements[0] is not branch_node or not branch_node.body or not isinstance(branch_node.body[0], ast.Raise):
+            continue
+        condition = branch_node.test
+        if not isinstance(condition, ast.Compare) or len(condition.ops) != 1 or len(condition.comparators) != 1:
+            continue
+        left, right, operator = condition.left, condition.comparators[0], condition.ops[0]
+        if not isinstance(left, ast.Name) or not isinstance(right, ast.Name):
+            continue
+        comparison_values = {left.id: inputs.get(left.id), right.id: inputs.get(right.id)}
+        left_value, right_value = comparison_values[left.id], comparison_values[right.id]
+        try:
+            condition_true = (
+                left_value < right_value if isinstance(operator, ast.Lt) else
+                left_value <= right_value if isinstance(operator, ast.LtE) else
+                left_value > right_value if isinstance(operator, ast.Gt) else
+                left_value >= right_value if isinstance(operator, ast.GtE) else
+                left_value == right_value if isinstance(operator, ast.Eq) else
+                left_value != right_value if isinstance(operator, ast.NotEq) else None
+            )
+        except TypeError:
+            continue
+        if condition_true is not True:
+            continue
+        raised = branch_node.body[0].exc
+        exception = raised.func.id if isinstance(raised, ast.Call) and isinstance(raised.func, ast.Name) else raised.id if isinstance(raised, ast.Name) else ""
+        if exception not in {"ValueError", "TypeError", "KeyError", "IndexError", "RuntimeError", "Exception"}:
+            continue
+        positional = [*function.args.posonlyargs, *function.args.args]
+        if function.args.posonlyargs:
+            continue
+        default_start = len(positional) - len(function.args.defaults)
+        args = []
+        for index, argument in enumerate(positional):
+            if argument.arg in inputs:
+                args.append(f"{argument.arg}={inputs[argument.arg]!r}")
+            elif index >= default_start:
+                continue
+            else:
+                observed = next((value for value in inputs.values() if isinstance(value, (int, float, str, bool))), None)
+                neutral = 0 if isinstance(observed, (int, float)) and not isinstance(observed, bool) else "" if isinstance(observed, str) else False if isinstance(observed, bool) else None
+                args.append(f"{argument.arg}={neutral!r}")
+        if function.args.vararg or function.args.kwarg:
+            continue
+        keyword_defaults = {item.arg: default for item, default in zip(function.args.kwonlyargs, function.args.kw_defaults) if default is not None}
+        for argument in function.args.kwonlyargs:
+            if argument.arg in inputs:
+                args.append(f"{argument.arg}={inputs[argument.arg]!r}")
+            elif argument.arg not in keyword_defaults:
+                observed = next((value for value in inputs.values() if isinstance(value, (int, float, str, bool))), None)
+                neutral = 0 if isinstance(observed, (int, float)) and not isinstance(observed, bool) else "" if isinstance(observed, str) else False if isinstance(observed, bool) else None
+                args.append(f"{argument.arg}={neutral!r}")
+        scenario_name = re.sub(r"[^A-Za-z0-9_]", "_", str(scenario.get("scenario_id", "branch")))
+        test_name = f"test_smarttest_{qualified}_{scenario_name}"
+        if test_name in {node.name for node in ast.walk(generated_tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}:
+            continue
+        marker = "@pytest.mark.smarttest_unit\n" if state.get("require_test_type_markers") else ""
+        prefix = "" if has_pytest else "import pytest\n\n"
+        call = f"{call_name}({', '.join(args)})"
+        addition = f"\n\n{marker}def {test_name}():\n    with pytest.raises({exception}):\n        {call}\n"
+        return source.rstrip() + "\n" + prefix + addition
+    return None
 
 
 def _generation_validation_failure(state: dict[str, Any], error: Exception, llm_calls: int, persisted_calls: int, raw_path: Path) -> dict[str, Any]:
@@ -1618,6 +1958,26 @@ def _candidate_fingerprint(code: str) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
+def _assertion_quality_metrics(tests: list[ast.FunctionDef | ast.AsyncFunctionDef]) -> dict[str, int | float]:
+    """Expose simple assertion strength separately from execution and coverage."""
+    assertions = [node for test in tests for node in ast.walk(test) if isinstance(node, ast.Assert)]
+    weak = 0
+    for node in assertions:
+        expression = node.test
+        if isinstance(expression, ast.Constant) and expression.value is True:
+            weak += 1
+        elif isinstance(expression, ast.Compare) and all(isinstance(part, ast.Constant)
+                                                        for part in [expression.left, *expression.comparators]):
+            weak += 1
+    strong = max(0, len(assertions) - weak)
+    return {
+        "assertion_count": len(assertions),
+        "weak_assertion_count": weak,
+        "strong_assertion_count": strong,
+        "assertion_strength_score": round(min(100, 100 * strong / max(1, len(tests))), 2),
+    }
+
+
 def critic_node(state: dict[str, Any]) -> dict[str, Any]:
     code = state.get("generated_tests", "")
     tree = ast.parse(code)
@@ -1664,7 +2024,7 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
         for finding in execution.get("test_failures", [])[:12]:
             identity = "::".join(part for part in (finding.get("classname", ""), finding.get("name", "unknown")) if part)
             feedback.append(
-                f"pytest {finding.get('outcome', 'failure')}: {identity}\n{finding.get('detail', '')[:1200]}"
+                f"pytest {finding.get('outcome', 'failure')} [{finding.get('phase', 'phase_unknown')} / {finding.get('category', 'cause_unclassified')}]: {identity}\n{finding.get('detail', '')[:1200]}"
             )
         if execution.get("runner_diagnostic"):
             feedback.append("Docker/pytest runner diagnostic:\n" + execution["runner_diagnostic"][-3000:])
@@ -1708,7 +2068,7 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
             "execution_status", "exit_code", "timed_out", "collected_tests", "passed_tests", "failed_tests",
             "skipped_tests", "passed", "failed", "errors", "generated_passed", "generated_failed",
             "generated_passed_tests", "generated_failed_tests", "collection_errors", "environment_errors",
-            "detailed_failure_reports", "repair_recommendations", "failure_details", "runner_diagnostic", "coverage", "generation_errors",
+            "test_failures", "test_cases", "detailed_failure_reports", "repair_recommendations", "failure_details", "runner_diagnostic", "coverage", "generation_errors",
         ) if key in execution
     }
     execution_evidence["baseline_failures"] = (state.get("baseline_results") or {}).get("test_failures", [])[:8]
@@ -1718,6 +2078,7 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
         source=state.get("source_context", ""), task_context=(state.get("task_context", "") + "\nEXISTING PROJECT TESTS AND FIXTURE DEFINITIONS (use these to assess independence and already-covered scenarios):\n" + str(state.get("existing_tests_context", ""))[:3500]),
         tests=code, execution=execution_evidence, analysis_plan=state.get("analysis_plan", {}),
         iteration=int(state.get("iteration", 0)), history=state.get("iteration_history", []),
+        project_intelligence=state.get("project_intelligence_context", ""),
     )
     run_dir = state.get("run_dir")
     if run_dir:
@@ -1730,8 +2091,6 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
             raise RuntimeError("Semantic critique skipped because no valid generated test candidate was executed; deterministic validation diagnostics are retained.")
         if execution.get("execution_status") in {"collection_error", "environment_error", "timeout", "runner_error"}:
             raise RuntimeError("Semantic critique skipped because pytest collection or the execution environment did not produce a valid behavioral run; deterministic diagnostics route recovery.")
-        if objective_failures and execution.get("execution_status") not in {"collection_error", "environment_error", "timeout", "runner_error"}:
-            raise RuntimeError("Semantic critique skipped because pytest produced objective failures; deterministic execution evidence routes targeted repairs.")
         if int(state.get("llm_calls", 0)) >= max_calls:
             raise RuntimeError(f"LLM call budget exhausted ({max_calls}) before critique.")
         critic_llm_attempted = True
@@ -1763,7 +2122,7 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
                     "Correct your previous critic response, which failed validation: " + critic_retry_error + "\n"
                     "Return exactly one JSON object matching this required schema; include every key and use only the "
                     "four dimension names shown. Each dimension is an integer from 0 to 25 and score is their sum. "
-                    "Use at most three evidence-grounded issues. Do not include markdown or prose.\n"
+                    "Use at most one concise, evidence-grounded issue; use an empty issues list when no defect is proved. Keep all summary and strategy text short. Do not include markdown or prose.\n"
                     "REQUIRED JSON SHAPE:\n" + repair_schema + "\n\n"
                     "Distinguish failures in generated tests from pre-existing project test/source/environment failures. "
                     "Never direct the generator to change existing tests or production code.\n"
@@ -1773,24 +2132,21 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
                 )
                 if run_dir:
                     (Path(run_dir) / f"prompts/critic_repair_iteration-{state.get('iteration', 0)}.txt").write_text(repair_prompt, encoding="utf-8")
-                persisted_calls = _record_llm_call(state.get("run_dir", "."), "critic_json_repair", int(state.get("iteration", 0)), prompt_chars=len(repair_prompt), max_output_tokens=300)
+                persisted_calls = _record_llm_call(state.get("run_dir", "."), "critic_json_repair", int(state.get("iteration", 0)), prompt_chars=len(repair_prompt), max_output_tokens=450)
                 critic_llm_call_count += 1
                 raw = _timed_llm_call(ask_llm_json,
                     repair_prompt,
                     run_dir=state.get("run_dir", "."), call_number=persisted_calls,
                     timeout_seconds=_bounded_repair_timeout(state),
                     wall_timeout_seconds=_bounded_repair_timeout(state) + 10,
-                    max_output_tokens=300,
+                    max_output_tokens=450,
                 )
                 if run_dir:
                     (Path(run_dir) / f"critic_response_iteration-{state.get('iteration', 0)}_repair.json").write_text(raw, encoding="utf-8")
                 parsed_critic = validate_critic_response(raw, code, execution_evidence, source_context=state.get("source_context", ""))
             else:
                 raise first_validation_error
-        measured_independence = (
-            deterministic_independence_score(code, state.get("existing_tests_context", ""))
-            if execution.get("exit_code") == 0 and not objective_failures else None
-        )
+        measured_independence = deterministic_independence_score(code, state.get("existing_tests_context", ""))
         if measured_independence is not None:
             original_independence = parsed_critic["dimensions"]["independence"]
             parsed_critic["dimensions"]["independence"] = measured_independence
@@ -1861,6 +2217,8 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
         )
     critic_duration = round(time.perf_counter() - critic_started, 3)
     score = round(0.25 * semantic_score + 0.75 * heuristic_score, 2) if semantic_score is not None else heuristic_score
+    assertion_metrics = _assertion_quality_metrics(tests)
+    generated_execution_rate = round(100 * generated_passed / max(1, generated_passed + generated_failed), 2) if generated_passed + generated_failed else None
     feedback.extend(semantic_issues)
     threshold = float(state.get("min_quality_score", 70))
     if score < threshold:
@@ -1913,7 +2271,25 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
         critic_blockers.append(test_type_error)
     if critic_blockers:
         feedback.append("The critic found grounded issues in named tests; repair those tests before acceptance.")
-    critic_uncertain = bool(parsed_critic.get("uncertain_issues"))
+    passed_generated_names = set(execution.get("generated_passed_tests", []))
+    unresolved_critical_claims = [
+        issue for issue in [*parsed_critic.get("refuted_issues", []), *parsed_critic.get("unsupported_issues", [])]
+        if issue.get("severity") in {"critical", "major"}
+        and issue.get("test_name") in passed_generated_names
+    ]
+    critic_score_conflict = bool(
+        semantic_score is not None
+        and semantic_score < float(state.get("min_semantic_score", 50.0))
+        and execution.get("exit_code") == 0
+        and generated_failed == 0
+        and unresolved_critical_claims
+    )
+    critic_uncertain = bool(parsed_critic.get("uncertain_issues") or critic_score_conflict)
+    if critic_score_conflict:
+        feedback.append(
+            "Critic score conflicts with verified tests: one or more critical/major claims about passing tests were refuted or could not be grounded in the supplied evidence. "
+            "The candidate is not accepted or rejected automatically; human review is required."
+        )
     if critic_uncertain:
         feedback.append("The critic made an expected-value claim that cannot be verified from supplied evidence. No assertion repair was routed; review is required.")
     execution_status = execution.get("execution_status")
@@ -2009,7 +2385,7 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
         effective_next_strategy = "No repair routed: the Critic recommendations were contradicted by source or test evidence."
     else:
         effective_next_strategy = "No targeted repair is supported by the current evidence."
-    result = validate_critic_assessment({"score": score, "assessment_status": "uncertain" if critic_uncertain else "evaluated" if candidate_evaluated else "not_evaluated_no_valid_suite", "heuristic_score": heuristic_score, "raw_heuristic_score": raw_heuristic_score, "semantic_score": semantic_score, "semantic_minimum_score": semantic_threshold, "semantic_dimensions": semantic_dimensions, "semantic_independence_validation": parsed_critic.get("independence_validation"), "semantic_unsupported_issues": semantic_unsupported, "semantic_refuted_issues": parsed_critic.get("refuted_issues", []), "semantic_uncertain_issues": parsed_critic.get("uncertain_issues", []), "critic_schema_error": critic_schema_error, "critic_retry_error": critic_retry_error, "accepted": accepted, "test_functions": len(tests), "assertions": assertions, "generated_tests_passed": generated_passed, "generated_tests_failed": generated_failed, "generated_passed_tests": execution.get("generated_passed_tests", []), "generated_failed_tests": execution.get("generated_failed_tests", []), "execution_pass_rate": round(100 * executed_ratio, 2), "coverage_status": coverage_status, "coverage_goal_met": coverage_goal_met, "coverage_improved": coverage_improved, "feedback": feedback, "feedback_for_generator": effective_generator_feedback, "feedback_for_analyst": effective_analyst_feedback, "next_iteration_strategy": effective_next_strategy, "issues": parsed_critic.get("issues", []), "method": semantic_method, "duration_seconds": critic_duration})
+    result = validate_critic_assessment({"score": score, "assessment_status": "uncertain" if critic_uncertain else "evaluated" if candidate_evaluated else "not_evaluated_no_valid_suite", "heuristic_score": heuristic_score, "raw_heuristic_score": raw_heuristic_score, "semantic_score": semantic_score, "semantic_minimum_score": semantic_threshold, "semantic_dimensions": semantic_dimensions, "semantic_independence_validation": parsed_critic.get("independence_validation"), "semantic_unsupported_issues": semantic_unsupported, "semantic_refuted_issues": parsed_critic.get("refuted_issues", []), "semantic_uncertain_issues": parsed_critic.get("uncertain_issues", []), "critic_evidence_conflict": {"requires_human_review": critic_score_conflict, "unresolved_claims": unresolved_critical_claims}, "critic_schema_error": critic_schema_error, "critic_retry_error": critic_retry_error, "accepted": accepted, "test_functions": len(tests), "assertions": assertions, **assertion_metrics, "generated_tests_passed": generated_passed, "generated_tests_failed": generated_failed, "generated_passed_tests": execution.get("generated_passed_tests", []), "generated_failed_tests": execution.get("generated_failed_tests", []), "execution_pass_rate": round(100 * executed_ratio, 2), "generated_execution_pass_rate": generated_execution_rate, "line_coverage": ((execution.get("coverage") or {}).get("totals") or {}).get("percent_covered"), "branch_coverage": ((execution.get("coverage") or {}).get("totals") or {}).get("percent_branches_covered"), "mutation_status": (state.get("mutation_results") or {}).get("status", "not_run"), "mutation_score": (state.get("mutation_results") or {}).get("mutation_score"), "mutation_killed": (state.get("mutation_results") or {}).get("killed"), "mutation_survived": (state.get("mutation_results") or {}).get("survived"), "coverage_status": coverage_status, "coverage_goal_met": coverage_goal_met, "coverage_improved": coverage_improved, "feedback": feedback, "feedback_for_generator": effective_generator_feedback, "feedback_for_analyst": effective_analyst_feedback, "next_iteration_strategy": effective_next_strategy, "issues": parsed_critic.get("issues", []), "method": semantic_method, "duration_seconds": critic_duration})
     candidate = {
         "iteration": int(state.get("iteration", 0)) + 1,
         "generated_tests": code,

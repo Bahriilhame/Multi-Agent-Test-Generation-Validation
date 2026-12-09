@@ -1,0 +1,166 @@
+{
+  "corpus_version": 1,
+  "purpose": "Representative, local, non-production Python projects and historical regression cases for SmartTest-AI pipeline evaluation.",
+  "projects": [
+    {
+      "id": "python-functions",
+      "path": "demos/python_functions",
+      "shape": [
+        "single_module",
+        "pure_functions",
+        "existing_tests"
+      ],
+      "evaluation": [
+        "unit",
+        "branch_coverage",
+        "mutation"
+      ]
+    },
+    {
+      "id": "python-modules",
+      "path": "demos/python_modules",
+      "shape": [
+        "src_layout",
+        "multiple_modules",
+        "package_imports"
+      ],
+      "evaluation": [
+        "unit",
+        "cross_module",
+        "imports"
+      ]
+    },
+    {
+      "id": "flask-api",
+      "path": "demos/flask_api",
+      "shape": [
+        "flask",
+        "service_repository_boundary",
+        "conftest_fixtures",
+        "integration"
+      ],
+      "evaluation": [
+        "fixture_scope",
+        "integration",
+        "persistence",
+        "mutation"
+      ]
+    },
+    {
+      "id": "low-coverage",
+      "path": "demos/low_coverage",
+      "shape": [
+        "small_module",
+        "known_uncovered_branches"
+      ],
+      "evaluation": [
+        "scenario_prioritization",
+        "coverage",
+        "oracle"
+      ]
+    },
+    {
+      "id": "edge-cases",
+      "path": "demos/edge_cases",
+      "shape": [
+        "boundary_inputs",
+        "exceptions",
+        "edge_cases"
+      ],
+      "evaluation": [
+        "negative_cases",
+        "assertion_strength",
+        "mutation"
+      ]
+    },
+    {
+      "id": "math-service",
+      "path": "experiments/controlled_projects/math_service",
+      "shape": [
+        "package",
+        "simple_arithmetic_contract",
+        "controlled_expected_behavior"
+      ],
+      "evaluation": [
+        "critic_oracle_grounding",
+        "false_diagnostics",
+        "unit"
+      ]
+    },
+    {
+      "id": "checkout-reference",
+      "path": "src/shop",
+      "tests": "tests",
+      "shape": [
+        "existing_reference_suite",
+        "historical_mutation_baseline"
+      ],
+      "evaluation": [
+        "baseline_comparison",
+        "mutation"
+      ]
+    }
+  ],
+  "regressions": [
+    {
+      "id": "fixture-not-visible",
+      "source_run": "experiments/projects/flask_api/perf-qwen7b-threads4-20261209",
+      "expected": "Generated tests only use fixtures visible from their generated test path; module-local fixtures are not treated as globally reusable."
+    },
+    {
+      "id": "duplicate-repair-candidate",
+      "source_run": "experiments/projects/flask_api/perf-qwen7b-threads4-20261209",
+      "expected": "A repeated failed candidate does not trigger redundant generation or Docker execution without new evidence or an explicitly changed strategy."
+    },
+    {
+      "id": "analyst-invalid-json-fallback",
+      "source_run": "experiments/projects/flask_api/perf-qwen7b-threads4-20261209",
+      "expected": "Invalid or ungrounded analyst output produces a bounded deterministic plan with evidence and explicit uncertainty."
+    },
+    {
+      "id": "critic-arithmetic-oracle",
+      "source_run": "experiments/projects/math_service/20261120T232304Z_468e611c",
+      "expected": "Critic cannot label a correct literal arithmetic oracle wrong when source and inputs prove the expected result."
+    },
+    {
+      "id": "global-human-candidate",
+      "source_run": "desktop/backend/tests/test_desktop_backend.py",
+      "expected": "Apply requires the exact, latest accepted test set to pass together in a saved Docker preview; edits invalidate individual and group proofs."
+    },
+    {
+      "id": "stale-analyst-timeout-test",
+      "source_run": "tests/test_generic_workflow.py::test_analyst_repair_uses_configured_deadline_then_keeps_deterministic_plan",
+      "expected": "Test assertions follow the configured 600-second repair deadline instead of a stale 90-second default."
+    },
+    {
+      "id": "critic-invented-pytest-failure",
+      "source_run": "experiments/projects/python_functions/20261209T025502Z_7a4278d5",
+      "expected": "A semantic critique may not claim a named test failed when structured JUnit evidence shows it passed; invalid or contradictory claims remain non-actionable and cannot change acceptance."
+    },
+    {
+      "id": "analyst-name-name-branch-input",
+      "source_run": "demos/python_functions/calculator.py::clamp",
+      "expected": "For a branch condition comparing parameters (lower > upper), the deterministic plan includes an explicit satisfiable sample and the generated module must exercise that sample before Docker execution."
+    },
+    {
+      "id": "critic-json-repair-token-cap",
+      "source_run": "experiments/projects/python_functions/20261209T025502Z_7a4278d5/critic_response_iteration-0_repair.json",
+      "expected": "Critic schema repair remains a single concise evidence-grounded issue and has sufficient output budget to return complete valid JSON; preserve actual token/duration telemetry."
+    },
+    {
+      "id": "repeated-off-plan-generation-repair",
+      "source_run": "experiments/projects/python_functions/20261209T031531Z_07453666/prompts/generator_response_iteration-0.txt",
+      "expected": "If a model repeats literal inputs that miss a proven branch after its targeted repair, preserve the valid tests and synthesize only a simple directly proven exception-branch test; otherwise stop with a precise diagnostic and no Docker run."
+    },
+    {
+      "id": "pytest-config-probe-windows-bind-mount",
+      "source_run": "experiments/projects/python_functions/20261209T035043Z_c3ce7ac8/iteration-0/mutation/mutants/mutant-001/logs/execution-result.json",
+      "expected": "Pin the discovered pytest configuration so probing absent config filenames through Docker bind mounts cannot fail collection with EIO."
+    },
+    {
+      "id": "branch-oracle-neutral-argument",
+      "source_run": "experiments/projects/python_functions/20261209T035043Z_c3ce7ac8/report.json",
+      "expected": "When synthesizing a branch test, choose a neutral value compatible with inferred argument types; do not introduce None into an unrelated argument and confuse the semantic critic."
+    }
+  ]
+}

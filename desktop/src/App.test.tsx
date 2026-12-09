@@ -172,7 +172,7 @@ describe('SmartTest-AI Desktop shell', () => {
   });
 
   it('polls targeted Critic revalidation and permits per-version acceptance on an initially failed run', async () => {
-    const humanProposal = { ...proposal, manual_edit: true, ai_generated_code: proposal.proposed_code, code_revision: 1, critic_validation: null };
+    const humanProposal = { ...proposal, manual_edit: true, ai_generated_code: proposal.proposed_code, code_revision: 1, current_fingerprint: 'test-fingerprint', critic_validation: null };
     let runData: any = { ...run, status: 'failed', proposals: [humanProposal], audit: [] };
     const proof = { revision: 1, fingerprint: 'test-fingerprint', accepted: true, score: 82, method: 'semantic_critic', summary: 'Evidence-backed and relevant.' };
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -180,11 +180,12 @@ describe('SmartTest-AI Desktop shell', () => {
       if (url.endsWith('/health')) return Response.json({ status: 'ok', repo_root: 'C:\\repo' });
       if (url.endsWith('/runs') && init?.method !== 'POST') return Response.json([{ id: 'run-abc', project: run.project, status: 'failed', created_at: '2026-12-02T10:00:00Z', human_review: { edits: 1, executions: 1 } }]);
       if (url.endsWith('/runs/run-abc')) return Response.json(runData);
-      if (url.endsWith('/runs/run-abc/execution-results')) return Response.json([{ id: 'manual-preview', run_id: 'run-abc', source: 'preview', created_at: '2026-12-02T10:00:00Z', proposal_ids: ['test_new'], result: { exit_code: 0, preview_code_revisions: { test_new: 1 }, passed: 1, failed: 0, test_cases: [{ name: 'test_new', status: 'passed', generated: true }] } }]);
+      if (url.endsWith('/runs/run-abc/execution-results')) return Response.json([{ id: 'manual-preview', run_id: 'run-abc', source: 'preview', created_at: '2026-12-02T10:00:00Z', proposal_ids: ['test_new'], result: { exit_code: 0, preview_code_revisions: { test_new: 1 }, preview_code_fingerprints: { test_new: 'test-fingerprint' }, passed: 1, failed: 0, test_cases: [{ name: 'test_new', status: 'passed', generated: true }] } }]);
       if (url.endsWith('/proposals/test_new/revalidate') && init?.method === 'POST') return Response.json({ job_id: 'job-1', test_id: 'test_new', status: 'queued', phase: 'queued', progress: 0 });
       if (url.endsWith('/revalidations/job-1')) { runData = { ...runData, proposals: [{ ...humanProposal, critic_validation: proof }] }; return Response.json({ job_id: 'job-1', test_id: 'test_new', status: 'completed', progress: 100, duration_seconds: .4, validation: proof, logs: ['semantic review complete'] }); }
       if (url.endsWith('/proposals/test_new/decision') && init?.method === 'POST') { runData = { ...runData, proposals: [{ ...humanProposal, critic_validation: proof, decision: 'accepted' }] }; return Response.json(runData.proposals[0]); }
-      if (url.endsWith('/apply') && init?.method === 'POST') return Response.json({ tests: ['test_new'], snapshot: 'snapshot-123' });
+      if (url.endsWith('/candidate-validation') && init?.method === 'POST') { runData = { ...runData, candidate_validation: { status: 'passed', accepted: true, proposal_ids: ['test_new'], candidate_technical_score: 95, candidate_semantic_score: 84, candidate_score: 91, manifest: [{ id: 'test_new', code_fingerprint: 'test-fingerprint', code_revision: 1, target: proposal.target }] } }; return Response.json({ ...runData.candidate_validation, execution: { id: 'candidate-preview', exit_code: 0 } }); }
+      if (url.endsWith('/apply') && init?.method === 'POST') return Response.json({ status: 'applied', tests: ['test_new'], applied_tests: [{ id: 'test_new', name: 'test_new', destination: 'tests/test_smarttest_generated.py', status: 'passed' }], verification: { status: 'passed', passed: 1, failed: 0, result_id: 'apply-result' }, snapshot: 'snapshot-123' });
       return Response.json({ status: 'ok' });
     }));
     render(<App/>);
@@ -196,11 +197,55 @@ describe('SmartTest-AI Desktop shell', () => {
     const accept = screen.getByRole('button', { name: 'Accepter' });
     expect(accept).toBeEnabled();
     fireEvent.click(accept);
-    expect(await screen.findByRole('button', { name: /Appliquer \(1\)/ })).toBeEnabled();
-    fireEvent.click(screen.getByRole('button', { name: /Appliquer \(1\)/ }));
+    const applyButton = await screen.findByRole('button', { name: /Appliquer \(1\)/ });
+    expect(applyButton).toBeEnabled();
+    fireEvent.click(applyButton);
+    await waitFor(() => expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/runs/run-abc/candidate-validation'), expect.objectContaining({ method: 'POST' })));
     await waitFor(() => expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/runs/run-abc/apply'), expect.objectContaining({ method: 'POST' })));
+    const calls = (fetch as any).mock.calls.map(([url, init]: [string, RequestInit]) => `${init?.method || 'GET'} ${url}`);
+    expect(calls.findIndex((call: string) => call.includes('/candidate-validation'))).toBeLessThan(calls.findIndex((call: string) => call.includes('/apply')));
+    expect(await screen.findByText(/Apply applied: test_new → tests\/test_smarttest_generated.py: passed/)).toBeInTheDocument();
     expect(fetch).not.toHaveBeenCalledWith(expect.stringMatching(/\/api\/runs$/), expect.objectContaining({ method: 'POST' }));
     expect(fetch).not.toHaveBeenCalledWith(expect.stringContaining('/preview'), expect.anything());
+  });
+
+  it('offers AI v0 individual revalidation and bulk-accepts only individually validated passing proposals', async () => {
+    const aiPassing = { ...proposal, id: 'ai_pass', name: 'test_ai_pass', decision: 'pending', ai_generated_code: 'def test_ai_pass():\n    assert 2 + 2 == 4', proposed_code: 'def test_ai_pass():\n    assert 2 + 2 == 4', current_fingerprint: 'fp-ai', code_revision: 0, critic_validation: null };
+    const failed = { ...proposal, id: 'failed', name: 'test_failed', decision: 'pending', ai_generated_code: 'def test_failed():\n    assert False', proposed_code: 'def test_failed():\n    assert False', current_fingerprint: 'fp-failed', code_revision: 0, critic_validation: null };
+    const aiValidated = { ...proposal, id: 'ai_validated', name: 'test_ai_validated', decision: 'pending', ai_generated_code: 'def test_ai_validated():\n    assert 5 - 2 == 3', proposed_code: 'def test_ai_validated():\n    assert 5 - 2 == 3', current_fingerprint: 'fp-ai-validated', code_revision: 0, critic_validation: { accepted: true, revision: 0, fingerprint: 'fp-ai-validated', score: 84, summary: 'Current v0 validated.' } };
+    const modifiedPassing = { ...proposal, id: 'human_pass', name: 'test_human_pass', decision: 'pending', manual_edit: true, ai_generated_code: 'def test_human_pass():\n    assert False', proposed_code: 'def test_human_pass():\n    assert 3 * 3 == 9', current_fingerprint: 'fp-human', code_revision: 1, critic_validation: { accepted: true, revision: 1, fingerprint: 'fp-human', score: 88, summary: 'Current version validated.' } };
+    let data: any = { ...run, status: 'failed', report: { critic: { accepted: false }, execution: { exit_code: 1 } }, proposals: [aiPassing, failed, aiValidated, modifiedPassing] };
+    const names: Record<string, string> = { ai_pass: 'test_ai_pass', failed: 'test_failed', ai_validated: 'test_ai_validated', human_pass: 'test_human_pass' };
+    const execution = (id: string, fingerprint: string, status: string, revision = 0) => ({ id, run_id: 'run-abc', source: 'preview', created_at: id, proposal_ids: [id], result: { exit_code: status === 'passed' ? 0 : 1, preview_code_fingerprints: { [id]: fingerprint }, preview_code_revisions: { [id]: revision }, test_cases: [{ name: names[id], status, generated: true }] } });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/health')) return Response.json({ status: 'ok', repo_root: 'C:\\repo' });
+      if (url.endsWith('/runs') && init?.method !== 'POST') return Response.json([{ id: 'run-abc', project: run.project, status: 'failed', created_at: '2026-12-02T10:00:00Z' }]);
+      if (url.endsWith('/runs/run-abc')) return Response.json(data);
+      if (url.endsWith('/runs/run-abc/execution-results')) return Response.json([execution('ai_pass', 'fp-ai', 'passed'), execution('failed', 'fp-failed', 'failed'), execution('ai_validated', 'fp-ai-validated', 'passed'), execution('human_pass', 'fp-human', 'passed', 1)]);
+      if (url.includes('/proposals/') && url.endsWith('/decision') && init?.method === 'POST') {
+        const id = url.split('/proposals/')[1].split('/')[0];
+        const decision = JSON.parse(String(init.body)).decision;
+        data = { ...data, proposals: data.proposals.map((item: any) => item.id === id ? { ...item, decision } : item) };
+        return Response.json(data.proposals.find((item: any) => item.id === id));
+      }
+      return Response.json({ status: 'ok' });
+    }));
+    render(<App/>);
+    fireEvent.click(await screen.findByRole('button', { name: 'History' }));
+    await screen.findByText('run-abc', { selector: 'code' });
+    fireEvent.click(screen.getByText('run-abc', { selector: 'code' }).closest('button')!);
+    expect(await screen.findByText(/AI Generated · v0/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Revalidate relevance' })).toBeEnabled();
+    const failedOption = screen.getByText('test_failed').closest('button');
+    expect(failedOption).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Tout accepter' }));
+    await waitFor(() => expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/proposals/human_pass/decision'), expect.objectContaining({ method: 'POST', body: expect.stringContaining('accepted') })));
+    await waitFor(() => expect((fetch as any).mock.calls.some(([url, init]: [string, RequestInit]) => String(url).includes('/proposals/ai_validated/decision') && String(init?.body).includes('accepted'))).toBe(true));
+    expect((fetch as any).mock.calls.some(([url, init]: [string, RequestInit]) => String(url).includes('/proposals/ai_pass/decision') && String(init?.body).includes('accepted'))).toBe(false);
+    expect((fetch as any).mock.calls.some(([url, init]: [string, RequestInit]) => String(url).includes('/proposals/failed/decision') && String(init?.body).includes('accepted'))).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: 'Tout refuser' }));
+    await waitFor(() => expect((fetch as any).mock.calls.filter(([url, init]: [string, RequestInit]) => String(url).includes('/decision') && String(init?.body).includes('rejected')).length).toBe(4));
   });
 
   it('blocks accepting a passing preview when the selected run failed Critic validation', async () => {

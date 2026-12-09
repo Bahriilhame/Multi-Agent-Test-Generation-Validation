@@ -122,6 +122,13 @@ def run_in_docker(
         "--cov=/app", "--cov-config=/app/.smarttest-coverage.ini", "--cov-branch", "--cov-report=json:/tmp/test-results/coverage.json",
         "--cov-report=term-missing",
     ]
+    # Pin pytest config discovery. Probing all known config filenames through
+    # Windows bind mounts can produce EIO for a missing pytest.toml.
+    pytest_config = next(
+        (f"/app/{name}" for name in ("pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg") if (app / name).is_file()),
+        "/dev/null",
+    )
+    pytest_args[4:4] = ["-c", pytest_config]
     test_script = "ulimit -f 16384; exec " + shlex.join(pytest_args) + " > /tmp/test-results/runner.log 2>&1"
     supervisor_script = "mkdir -m 700 /tmp/.smarttest-control; su tester -s /bin/sh -c " + shlex.quote(test_script) + "; status=$?; printf '%s' \"$status\" > /tmp/.smarttest-control/status; sleep 3600"
     command = [
@@ -293,11 +300,15 @@ def _pytest_test_failures(report_path: Path, *, generated_file_name: str | None 
         result = next((child for child in case if child.tag in {"failure", "error"}), None)
         if result is None:
             continue
+        detail = (result.attrib.get("message", "") + "\n" + (result.text or "")).strip()[-4000:]
+        phase = _pytest_failure_phase(detail, result.tag, case.attrib.get("name", ""))
         failures.append({
             "name": case.attrib.get("name", "unknown"),
             "classname": case.attrib.get("classname", ""),
             "file": case.attrib.get("file", ""),
             "outcome": result.tag,
+            "phase": phase,
+            "category": _pytest_failure_category(detail, phase),
             "generated": bool(
                 (generated_file_name and (
                     Path(case.attrib.get("file", "")).name == generated_file_name
@@ -305,7 +316,7 @@ def _pytest_test_failures(report_path: Path, *, generated_file_name: str | None 
                 ))
                 or "smarttest_generated" in (case.attrib.get("classname", "") + "/" + case.attrib.get("file", ""))
             ),
-            "detail": (result.attrib.get("message", "") + "\n" + (result.text or "")).strip()[-4000:],
+            "detail": detail,
         })
     return failures
 
@@ -327,20 +338,54 @@ def _pytest_test_cases(report_path: Path, *, generated_file_name: str | None = N
             duration = max(0.0, float(case.attrib.get("time", 0) or 0))
         except (TypeError, ValueError):
             duration = 0.0
+        message = ((issue.attrib.get("message", "") + "\n" + (issue.text or "")).strip()[-6000:] if issue is not None and issue.tag != "skipped" else (issue.attrib.get("message", "") if issue is not None else ""))
+        phase = _pytest_failure_phase(message, issue.tag if issue is not None else "", name)
         cases.append({
             "name": name,
             "classname": case.attrib.get("classname", ""),
             "file": case.attrib.get("file", ""),
             "status": status,
+            "phase": phase if issue is not None else "call",
+            "failure_category": _pytest_failure_category(message, phase) if issue is not None else None,
             "duration_seconds": round(duration, 4),
             "generated": bool(generated_file_name and (
                 Path(case.attrib.get("file", "")).name == generated_file_name
                 or case.attrib.get("classname", "").endswith(Path(generated_file_name).stem)
             )),
             "test_type": _test_case_type(case, generated_file_name, generated_test_types or {}),
-            "message": ((issue.attrib.get("message", "") + "\n" + (issue.text or "")).strip()[-6000:] if issue is not None and issue.tag != "skipped" else (issue.attrib.get("message", "") if issue is not None else "")),
+            "message": message,
         })
     return cases
+
+
+def _pytest_failure_phase(detail: str, outcome: str, name: str = "") -> str:
+    text = f"{name}\n{detail}".lower()
+    if "during collection" in text or "error collecting" in text or "import file mismatch" in text or "collection error" in text:
+        return "collection"
+    if "during teardown" in text or "teardown" in text and outcome == "error":
+        return "teardown"
+    if "during setup" in text or "fixture '" in text or "fixture \"" in text or "setup error" in text or "setup of" in text:
+        return "setup"
+    if outcome == "failure":
+        return "call"
+    if outcome == "skipped":
+        return "skip"
+    if outcome == "error":
+        return "setup_or_call_unresolved"
+    return "unknown"
+
+
+def _pytest_failure_category(detail: str, phase: str) -> str:
+    text = detail.lower()
+    if "no module named" in text or "modulenotfounderror" in text or "importerror" in text:
+        return "dependency"
+    if "docker" in text or "runner startup" in text or "permission denied" in text:
+        return "environment"
+    if phase == "setup" and "fixture" in text:
+        return "fixture_setup"
+    if phase in {"collection", "setup", "call", "teardown"}:
+        return "test_or_project_behavior"
+    return "unresolved"
 
 
 def _test_case_type(case: ET.Element, generated_file_name: str | None, test_types: dict[str, str]) -> str:

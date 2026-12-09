@@ -3,7 +3,6 @@
 import json
 import time
 from datetime import UTC, datetime
-from datetime import UTC, datetime
 from pathlib import Path
 
 from langgraph.graph import END, START, StateGraph
@@ -36,12 +35,18 @@ def _safe(node):
                 started = state.get("workflow_started_at")
                 budget = state.get("workflow_timeout_seconds")
                 if started and budget:
-                    elapsed = (datetime.now(UTC) - datetime.fromisoformat(started)).total_seconds()
+                    elapsed = (
+                        float(state.get("workflow_elapsed_seconds", 0.0))
+                        - float(state.get("workflow_session_completed_seconds", 0.0))
+                        + (datetime.now(UTC) - datetime.fromisoformat(started)).total_seconds()
+                    )
                     if elapsed >= float(budget):
                         raise TimeoutError(f"Global workflow timeout exceeded ({int(elapsed)}s / {int(budget)}s).")
             node_started = time.perf_counter()
             result = node(state)
             event["duration_seconds"] = round(time.perf_counter() - node_started, 3)
+            result["workflow_elapsed_seconds"] = round(float(state.get("workflow_elapsed_seconds", 0.0)) + event["duration_seconds"], 3)
+            result["workflow_session_completed_seconds"] = round(float(state.get("workflow_session_completed_seconds", 0.0)) + event["duration_seconds"], 3)
             trace = result.get("agent_trace")
             if trace:
                 trace["repair_attempt"] = int(state.get("repair_attempt", 0))
@@ -168,7 +173,7 @@ def _increment_repair(state):
     return {"repair_attempt": attempt, "stage": "targeted_repair"}
 
 
-def build_generic_workflow():
+def build_generic_workflow(checkpointer=None, *, interrupt_before=None):
     graph = StateGraph(TestingState)
     graph.add_node("analyze", _safe(analyze_node))
     graph.add_node("analyst", _safe(plan_node))
@@ -187,4 +192,4 @@ def build_generic_workflow():
     graph.add_edge("retry", "analyst")
     graph.add_edge("repair", "generator")
     graph.add_edge("finalize", END)
-    return graph.compile()
+    return graph.compile(checkpointer=checkpointer, interrupt_before=interrupt_before)

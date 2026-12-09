@@ -86,10 +86,16 @@ class TestingState(TypedDict, total=False):
     llm_calls: int
     max_llm_calls: int
     workflow_started_at: str
+    workflow_elapsed_seconds: float
+    workflow_session_completed_seconds: float
+    project_fingerprint_sha256: str
+    run_started_at: str
     final_test_suite: str
     # Explicit, human-readable collaboration aliases used in reports/UI.
     project_context: str
     project_structure: dict[str, Any]
+    project_intelligence: dict[str, Any]
+    project_intelligence_context: str
     source_analysis: dict[str, Any]
     test_plan: list[dict[str, Any]]
     existing_tests: str
@@ -107,3 +113,6 @@ class TestingState(TypedDict, total=False):
     actionable_generator_targets: list[str]
     repair_attempt: int
     max_repair_attempts: int
+    require_test_type_markers: bool
+    mutation_testing: bool
+    max_mutants: int
