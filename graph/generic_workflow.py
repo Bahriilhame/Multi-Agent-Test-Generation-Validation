@@ -70,12 +70,17 @@ def _safe(node):
             return result
         except Exception as error:  # noqa: BLE001 - each node failure is recorded and routed to finalize.
             message = f"{type(error).__name__}: {error}"
+            category = getattr(error, "category", None)
+            phase = getattr(error, "phase", None)
             event.update({"timestamp": datetime.now(UTC).isoformat(), "status": "failed", "error": message,
+                          "error_category": category, "failure_phase": phase,
                           "duration_seconds": round(time.perf_counter() - node_started, 3) if "node_started" in locals() else 0.0})
             if run_dir:
                 with (Path(run_dir) / "events.jsonl").open("a", encoding="utf-8") as stream:
                     stream.write(json.dumps(event, ensure_ascii=False) + "\n")
-            return {"run_error": message, "errors": [*state.get("errors", []), message], "stage": "error"}
+            blocker = ({"category": category, "phase": phase, "retryable": bool(getattr(error, "retryable", False)), "message": str(error)[:6000]}
+                       if category or phase else None)
+            return {"run_error": message, "run_blocker": blocker, "errors": [*state.get("errors", []), message], "stage": "error"}
     return wrapped
 
 
@@ -100,7 +105,8 @@ def _after_generation(state):
 
 
 def _retry_or_finish(state):
-    if state.get("run_error") or state.get("accepted") or state.get("stagnated") or state.get("critic_uncertain"):
+    if (state.get("run_error") or state.get("accepted") or state.get("stagnated")
+            or (state.get("critic_uncertain") and not state.get("mutation_repair_targets"))):
         return "finalize"
     execution = state.get("execution_result") or {}
     if execution.get("execution_status") in {"environment_error", "timeout", "runner_error"}:
@@ -110,7 +116,9 @@ def _retry_or_finish(state):
     has_generator_work = bool(
         state.get("actionable_generator_targets")
         or state.get("critic_repair_targets")
+        or state.get("mutation_repair_targets")
         or (state.get("execution_result") or {}).get("generation_errors")
+        or state.get("regression_detection_missing")
     )
     if has_generator_work:
         result = state.get("execution_result") or {}

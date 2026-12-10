@@ -76,7 +76,28 @@ def test_name_to_name_comparison_fallback_uses_a_real_branch_sample(tmp_path):
     assert "Avec {}" not in plan["test_plan"][0]["expected_behavior"]
 
 
-def test_generator_preflight_rejects_a_literal_call_that_misses_the_analyst_sample(tmp_path):
+def test_regex_branch_gets_bounded_source_evaluated_samples_for_tool_first_planning(tmp_path):
+    source = tmp_path / "solution.py"
+    source.write_text(
+        "import re\ndef valid(text):\n    pattern = '^[a-z]+_[a-z]+$'\n    if re.search(pattern, text):\n        return True\n    return False\n",
+        encoding="utf-8",
+    )
+    info = {"name": "regex_project", "source_files": ["solution.py"], "config_files": []}
+    model = build_project_intelligence(tmp_path, info, [], [{"file": "solution.py", "missing_lines": [6]}])
+    branch = model["branches"][0]
+    assert branch["condition_samples"]["true"] == {"text": "a_a"}
+    assert branch["then_outcome"]["value_for_sample"] is True
+    assert branch["sample_evidence"] == "stdlib_regex_static_candidate_evaluation"
+    from agents.generic_pipeline import _fallback_analysis_plan
+    plan = _fallback_analysis_plan({"project_path": str(tmp_path), "project_info": info,
+                                    "project_intelligence": model,
+                                    "uncovered_details": [{"file": "solution.py", "missing_lines": [6]}]})
+    scenario = plan["test_plan"][0]
+    assert scenario["oracle_confidence"] == "source_evaluated"
+    assert scenario["inputs"] == '{"text": "a"}'
+
+
+def test_generator_preflight_does_not_require_exact_analyst_sample_literals(tmp_path):
     from agents.generic_pipeline import _deterministic_plan_gaps
 
     source = tmp_path / "service.py"
@@ -86,7 +107,9 @@ def test_generator_preflight_rejects_a_literal_call_that_misses_the_analyst_samp
     plan = {"test_plan": [{"scenario_id": "branch-1", "target": "service.py::clamp", "category": "branch", "inputs": '{"lower": 1, "upper": 0}'}]}
     wrong = "def test_clamp():\n    assert clamp(1, 0, 2) == 1\n"
     right = "def test_clamp():\n    with pytest.raises(ValueError):\n        clamp(1, 1, 0)\n"
-    assert _deterministic_plan_gaps(wrong, plan, model)
+    # The AST gate checks that the scenario target is exercised. Different
+    # literal/computed inputs are judged by pytest behavior and coverage.
+    assert _deterministic_plan_gaps(wrong, plan, model) == []
     assert _deterministic_plan_gaps(right, plan, model) == []
 
 

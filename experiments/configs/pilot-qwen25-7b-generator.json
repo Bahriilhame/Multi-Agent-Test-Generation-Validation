@@ -1,0 +1,16 @@
+{
+  "generator": {
+    "model": "qwen2.5-coder:7b",
+    "timeout_seconds": 240,
+    "num_ctx": 4096,
+    "max_output_tokens": 350,
+    "max_prompt_chars": 10000
+  },
+  "critic": {
+    "model": "qwen2.5-coder:3b",
+    "timeout_seconds": 90,
+    "num_ctx": 3072,
+    "max_output_tokens": 220,
+    "max_prompt_chars": 8000
+  }
+}

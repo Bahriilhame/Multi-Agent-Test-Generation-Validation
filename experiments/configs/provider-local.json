@@ -1,0 +1,8 @@
+{
+  "analyst": {"provider": "ollama", "model": "qwen2.5-coder:7b", "base_url": "http://localhost:11434", "temperature": 0, "timeout_seconds": 240, "max_output_tokens": 400},
+  "analyst_repair": {"provider": "ollama", "model": "qwen2.5-coder:7b", "base_url": "http://localhost:11434", "temperature": 0, "timeout_seconds": 240, "max_output_tokens": 250},
+  "generator": {"provider": "ollama", "model": "qwen2.5-coder:7b", "base_url": "http://localhost:11434", "temperature": 0, "timeout_seconds": 300, "max_output_tokens": 600},
+  "generator_repair": {"provider": "ollama", "model": "qwen2.5-coder:7b", "base_url": "http://localhost:11434", "temperature": 0, "timeout_seconds": 240, "max_output_tokens": 350},
+  "critic": {"provider": "ollama", "model": "qwen2.5-coder:7b", "base_url": "http://localhost:11434", "temperature": 0, "timeout_seconds": 240, "max_output_tokens": 300},
+  "critic_json_repair": {"provider": "ollama", "model": "qwen2.5-coder:7b", "base_url": "http://localhost:11434", "temperature": 0, "timeout_seconds": 180, "max_output_tokens": 250}
+}

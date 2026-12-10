@@ -9,10 +9,12 @@ langgraph
 langgraph-checkpoint-sqlite
 langchain
 langchain-ollama
+keyring>=25,<27
 
 # Configuration et validation
 python-dotenv
 pydantic
+httpx>=0.27,<1
 
 # Mutation testing
 mutmut

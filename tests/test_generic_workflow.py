@@ -23,6 +23,7 @@ from agents.generic_pipeline import (
     _fallback_analysis_plan,
     _record_llm_call,
     _record_llm_completion,
+    _repair_unambiguous_test_markers,
     _decode_json_object,
     analyze_node,
     critic_node,
@@ -34,6 +35,7 @@ from agents.generic_pipeline import (
 from experiments.review_project_run import review as review_project_run
 from graph import generic_workflow
 from graph.state import TestingState
+from sandbox import dependency_image
 from sandbox.dependency_image import build_project_image
 from sandbox.generic_runner import (
     _failure_details,
@@ -228,6 +230,52 @@ def test_initial_generation_uses_plan_and_does_not_repair_baseline_failures(tmp_
     assert "complete corrected replacement" not in prompt
 
 
+def test_generator_repairs_unambiguous_missing_pytest_marker_without_llm_repair(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    calls = []
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm", lambda *_args, **_kwargs: calls.append("llm") or "def test_value():\n    assert 2 + 2 == 4\n")
+    result = generate_node({
+        "project_path": str(project), "run_dir": str(tmp_path / "run"),
+        "source_context": "def add(a, b): return a + b", "project_intelligence": {},
+        "analysis_plan": {"test_plan": [{"test_type": "unit", "category": "normal"}]},
+        "require_test_type_markers": True, "existing_test_names": [], "existing_fixture_names": [],
+        "llm_calls": 0, "max_llm_calls": 8, "llm_timeout_seconds": 20,
+        "iteration": 0, "max_iterations": 1,
+    })
+    assert calls == ["llm"]
+    assert result["stage"] == "generated"
+    assert "@pytest.mark.smarttest_unit" in result["generated_tests"]
+    assert result["llm_calls"] == 1
+    events = [json.loads(line) for line in (tmp_path / "run" / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert any(event["status"] == "deterministic_repair" for event in events)
+
+
+def test_generator_repairs_marker_on_llm_repair_response_without_a_third_call(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    responses = iter(["No complete test was produced.", "def test_value():\n    assert 2 + 2 == 4\n"])
+    calls = []
+    def fake_llm(*_args, **_kwargs):
+        calls.append("llm")
+        return next(responses)
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm", fake_llm)
+    result = generate_node({
+        "project_path": str(project), "run_dir": str(tmp_path / "run"),
+        "source_context": "def add(a, b): return a + b", "project_intelligence": {},
+        "analysis_plan": {"test_plan": [{"target": "math.py::add", "test_type": "unit"}]},
+        "require_test_type_markers": True, "existing_test_names": [], "existing_fixture_names": [],
+        "llm_calls": 0, "max_llm_calls": 8, "llm_timeout_seconds": 20,
+        "iteration": 0, "max_iterations": 1,
+    })
+    assert calls == ["llm", "llm"]
+    assert result["stage"] == "generated"
+    assert "@pytest.mark.smarttest_unit\ndef test_value" in result["generated_tests"]
+    assert result["llm_calls"] == 2
+    events = [json.loads(line) for line in (tmp_path / "run" / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert sum(event["status"] == "deterministic_repair" for event in events) == 1
+
+
 def test_baseline_critic_feedback_is_not_sent_as_generated_test_repair(tmp_path, monkeypatch):
     response = json.dumps({
         "score": 20,
@@ -287,8 +335,10 @@ def test_critic_still_reviews_and_routes_pytest_failures(monkeypatch):
 
     monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", unavailable_llm)
     result = critic_node({
-        "generated_tests": "def test_bad():\n    assert 1 == 2\n",
-        "execution_result": {"exit_code": 1, "failed": 1, "errors": 0, "generated_failed": 1, "failure_details": "assertion failed"},
+        "generated_tests": "def test_bad():\n    assert 1 == 2\ndef test_good():\n    assert 2 == 2\n",
+        "execution_result": {"exit_code": 1, "failed": 1, "errors": 0, "generated_failed": 1,
+                             "generated_passed": 1, "generated_failed_tests": ["test_bad"],
+                             "generated_passed_tests": ["test_good"], "failure_details": "assertion failed"},
         "coverage_before": 10,
         "coverage_after": 10,
     })
@@ -300,14 +350,30 @@ def test_critic_still_reviews_and_routes_pytest_failures(monkeypatch):
     assert "assertion failed" in result["critic_feedback"]
 
 
-def test_critic_retries_once_when_model_returns_invalid_json(tmp_path, monkeypatch):
+def test_critic_skips_semantic_call_when_every_generated_test_failed(tmp_path, monkeypatch):
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", lambda *_args, **_kwargs: pytest.fail("No semantic LLM call is needed when there are no passing generated tests to assess"))
+    result = critic_node({
+        "run_dir": str(tmp_path), "generated_tests": "def test_bad():\n    assert 1 == 2\n",
+        "execution_result": {"execution_status": "completed_with_failures", "exit_code": 1,
+                             "failed": 1, "errors": 0, "generated_failed": 1, "generated_passed": 0,
+                             "generated_failed_tests": ["test_bad"], "generated_passed_tests": [],
+                             "failure_details": "assertion failed"},
+        "coverage_available": False, "llm_calls": 0, "max_llm_calls": 8,
+    })
+    assert result["llm_calls"] == 0
+    assert "every generated test failed" in result["critic_result"]["method"]
+    assert result["critic_result"]["accepted"] is False
+    assert result["critic_result"]["generated_failed_tests"] == ["test_bad"]
+
+
+def test_critic_uses_deterministic_evidence_without_costly_json_repair_by_default(tmp_path, monkeypatch):
     valid = json.dumps({
         "score": 80,
         "dimensions": {"contract": 20, "assertions": 20, "edge_cases": 20, "independence": 20},
         "issues": [], "summary": "Sound test.", "feedback_for_generator": [],
         "feedback_for_analyst": [], "next_iteration_strategy": "Continue with uncovered branches.",
     })
-    answers = iter(["{invalid JSON", valid])
+    answers = iter(["{invalid JSON"])
     prompts = []
     call_options = []
 
@@ -324,17 +390,11 @@ def test_critic_retries_once_when_model_returns_invalid_json(tmp_path, monkeypat
         "coverage_available": False, "min_quality_score": 70,
         "llm_calls": 0, "max_llm_calls": 8, "iteration": 0,
     })
-    assert len(prompts) == 2
-    assert "Correct your previous critic response" in prompts[1]
-    assert '"dimensions":{"contract":0,"assertions":0,"edge_cases":0,"independence":0}' in prompts[1]
-    assert '"feedback_for_generator":[]' in prompts[1]
-    assert "EXECUTION AND BASELINE EVIDENCE" in prompts[1]
-    assert call_options[1]["max_output_tokens"] == 450
-    assert "Use at most one concise" in prompts[1]
-    assert "critic_prompt[-5_000:]" not in prompts[1]
-    assert result["critic_result"]["semantic_score"] == 85
-    assert "Critic response" in result["critic_result"]["critic_retry_error"]
-    assert result["llm_calls"] == 2
+    assert len(prompts) == 1
+    assert result["critic_result"]["semantic_score"] is None
+    assert result["critic_result"]["assessment_status"] == "uncertain"
+    assert "schema" in result["critic_result"]["critic_schema_error"].lower() or "json" in result["critic_result"]["critic_schema_error"].lower()
+    assert result["llm_calls"] == 1
 
 
 def test_problem_ledger_routes_baseline_reproductions_away_from_generator():
@@ -403,6 +463,50 @@ def test_generated_test_type_markers_are_explicit_and_class_aware():
     assert validate_generated_test_types(source) == extract_test_types(source)
     with pytest.raises(ValueError, match="exactly one"):
         validate_generated_test_types("import pytest\n@pytest.mark.unit\ndef test_untyped(): assert True\n")
+
+
+def test_missing_pytest_markers_are_repaired_only_from_unambiguous_analyst_plan():
+    state = {"require_test_type_markers": True, "analysis_plan": {"test_plan": [
+        {"test_type": "unit", "target": "billing::calculate"},
+    ]}}
+    source = '"""generated tests"""\nfrom __future__ import annotations\n\ndef test_calculate():\n    assert True\n'
+    repaired = _repair_unambiguous_test_markers(source, state)
+    assert repaired is not None
+    assert repaired.index("from __future__ import annotations") < repaired.index("import pytest")
+    assert "@pytest.mark.smarttest_unit\ndef test_calculate" in repaired
+    assert validate_generated_test_types(repaired) == {"test_calculate": "unit"}
+    class_source = (
+        "import pytest\nclass TestValue:\n"
+        "    @pytest.mark.smarttest_unit\n    def test_existing(self): assert True\n"
+        "    def test_missing(self): assert True\n"
+    )
+    class_repaired = _repair_unambiguous_test_markers(class_source, state)
+    assert class_repaired is not None
+    assert class_repaired.count("@pytest.mark.smarttest_unit") == 2
+    assert validate_generated_test_types(class_repaired) == {"TestValue::test_existing": "unit", "TestValue::test_missing": "unit"}
+    state["analysis_plan"]["test_plan"].append({"test_type": "integration", "target": "api::route"})
+    assert _repair_unambiguous_test_markers(source, state) is None
+
+
+def test_missing_marker_uses_called_scenario_when_analyst_plan_has_mixed_test_types():
+    source = """from service import TaskService
+
+def test_create_title():
+    service = TaskService()
+    service.create("valid")
+"""
+    state = {
+        "require_test_type_markers": True,
+        "analysis_plan": {"test_plan": [
+            {"target": "service.py::TaskService.create", "test_type": "unit"},
+            {"target": "app.py::create_task", "test_type": "integration"},
+        ]},
+    }
+    repaired = _repair_unambiguous_test_markers(source, state)
+    assert repaired is not None
+    assert "@pytest.mark.smarttest_unit\ndef test_create_title" in repaired
+    assert "smarttest_integration" not in repaired
+    assert 'service.create("valid")' in repaired
 
 
 def test_junit_generated_results_keep_unit_or_integration_type(tmp_path):
@@ -609,6 +713,32 @@ def test_global_workflow_timeout_stops_next_agent_and_records_error(tmp_path):
     assert events[-1]["status"] == "failed"
 
 
+def test_docker_preparation_failure_is_attributed_as_infrastructure_blocker(tmp_path):
+    class NetworkBuildFailure(RuntimeError):
+        category = "network"
+        phase = "dependency_image"
+        retryable = True
+
+    def fail(_state):
+        raise NetworkBuildFailure("TLS handshake timeout after bounded retries")
+
+    result = generic_workflow._safe(fail)({"run_dir": str(tmp_path), "iteration": 0, "errors": []})
+    assert result["run_blocker"] == {
+        "category": "network", "phase": "dependency_image", "retryable": True,
+        "message": "TLS handshake timeout after bounded retries",
+    }
+    event = json.loads((tmp_path / "events.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert event["error_category"] == "network"
+    assert event["failure_phase"] == "dependency_image"
+    report = finalize_node({
+        "run_dir": str(tmp_path / "report"), "run_id": "blocked-build", "run_error": result["run_error"],
+        "run_blocker": result["run_blocker"], "llm_calls": 0, "max_llm_calls": 8,
+        "iteration_history": [], "coverage_available": False, "errors": [],
+    })["final_report"]
+    assert report["outcome"] == "technical_block"
+    assert report["error_attribution"]["category"] == "network"
+
+
 def test_invalid_generated_output_reaches_critic_instead_of_ending_workflow(tmp_path, monkeypatch):
     project = tmp_path / "project"
     project.mkdir()
@@ -685,13 +815,9 @@ def test_analyst_replans_from_current_execution_and_uncovered_branches(tmp_path,
     assert '"missing_branches":[2]' in prompts[0]
 
 
-def test_analyst_repairs_invalid_structured_response_before_fallback(tmp_path, monkeypatch):
-    answers = iter(["{broken", json.dumps({
-        "project_summary": "Validated project summary.",
-        "test_plan": [{"description": "Reject a negative value.", "target": "app.py::parse",
-                       "inputs": "-1", "expected_behavior": "Raises ValueError", "priority": "high",
-                       "evidence": "source raises ValueError", "category": "invalid"}],
-    })])
+def test_analyst_uses_deterministic_plan_without_json_repair_by_default(tmp_path, monkeypatch):
+    (tmp_path / "app.py").write_text("def parse(value):\n    if value < 0: raise ValueError()\n    return value\n", encoding="utf-8")
+    answers = iter(["{broken"])
     prompts = []
     monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", lambda prompt, **_kwargs: prompts.append(prompt) or next(answers))
     result = plan_node({
@@ -700,15 +826,53 @@ def test_analyst_repairs_invalid_structured_response_before_fallback(tmp_path, m
         "existing_tests_context": "fixtures: client", "baseline_results": {}, "uncovered_details": [],
         "iteration": 0, "llm_timeout_seconds": 20, "llm_calls": 0, "max_llm_calls": 6,
     })
-    assert len(prompts) == 2
-    assert "REQUIRED SHAPE" in prompts[1]
-    assert "fixtures: client" in prompts[1]
-    assert result["analysis_plan"]["project_summary"] == "Validated project summary."
-    assert result["llm_calls"] == 2
-    assert (tmp_path / "run" / "prompts" / "analyst_response_iteration-0_repair.json").is_file()
+    assert len(prompts) == 1
+    assert result["analysis_plan"]["test_plan"]
+    assert result["llm_calls"] == 1
+    assert not (tmp_path / "run" / "prompts" / "analyst_response_iteration-0_repair.json").exists()
+
+
+def test_analyst_skips_llm_when_regex_branch_oracle_is_source_evaluated(tmp_path, monkeypatch):
+    from tools.project_intelligence import build_project_intelligence
+
+    source = tmp_path / "solution.py"
+    source.write_text("import re\ndef valid(text):\n    pattern = '^[a-z]+_[a-z]+$'\n    if re.search(pattern, text):\n        return True\n    return False\n", encoding="utf-8")
+    project_info = {"name": "regex_project", "source_files": ["solution.py"], "config_files": []}
+    intelligence = build_project_intelligence(tmp_path, project_info, [], [{"file": "solution.py", "missing_lines": [6]}])
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", lambda *_args, **_kwargs: pytest.fail("Analyst LLM should be skipped for a source-evaluated branch plan"))
+    result = plan_node({
+        "project_path": str(tmp_path), "project_name": "regex_project", "run_dir": str(tmp_path / "run"),
+        "project_info": project_info, "project_intelligence": intelligence,
+        "project_intelligence_context": "AST regex branch sample", "source_context": source.read_text(encoding="utf-8"),
+        "uncovered_details": [{"file": "solution.py", "missing_lines": [6], "missing_branches": [[5, 6]]}],
+        "baseline_results": {"collected": 1}, "iteration": 0, "llm_calls": 0,
+    })
+    assert result["llm_calls"] == 0
+    assert result["analysis_plan"]["test_plan"][0]["inputs"] == '{"text": "a"}'
+    assert any("source-grounded plan" in action for action in result["agent_trace"]["actions"])
+
+
+def test_tool_first_can_be_disabled_for_a_controlled_analyst_ablation(tmp_path, monkeypatch):
+    from tools.project_intelligence import build_project_intelligence
+
+    source = tmp_path / "solution.py"
+    source.write_text("import re\ndef valid(text):\n    pattern = '^[a-z]+_[a-z]+$'\n    if re.search(pattern, text):\n        return True\n    return False\n", encoding="utf-8")
+    info = {"name": "regex_project", "source_files": ["solution.py"], "config_files": []}
+    intelligence = build_project_intelligence(tmp_path, info, [], [{"file": "solution.py", "missing_lines": [6]}])
+    calls = []
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", lambda prompt, **_kwargs: calls.append(prompt) or json.dumps({"project_summary": "Reviewed", "test_plan": []}))
+    result = plan_node({
+        "project_path": str(tmp_path), "project_name": "regex_project", "run_dir": str(tmp_path / "run"),
+        "project_info": info, "project_intelligence": intelligence, "project_intelligence_context": "AST regex branch sample",
+        "source_context": source.read_text(encoding="utf-8"), "uncovered_details": [{"file": "solution.py", "missing_lines": [6], "missing_branches": [[5, 6]]}],
+        "baseline_results": {"collected": 1}, "iteration": 0, "llm_calls": 0, "tool_first_enabled": False,
+    })
+    assert len(calls) == 1
+    assert not any("retain the deterministic plan" in action for action in result["agent_trace"]["actions"])
 
 
 def test_analyst_repair_uses_configured_deadline_then_keeps_deterministic_plan(tmp_path, monkeypatch):
+    monkeypatch.setenv("SMARTTEST_ANALYST_JSON_REPAIR", "1")
     (tmp_path / "app.py").write_text("def parse(value):\n    if value < 0: raise ValueError()\n    return value\n", encoding="utf-8")
     calls = []
     def fake_llm(prompt, **kwargs):
@@ -726,8 +890,8 @@ def test_analyst_repair_uses_configured_deadline_then_keeps_deterministic_plan(t
     })
     assert len(calls) == 2
     assert calls[1][1]["timeout_seconds"] == 600
-    assert calls[1][1]["wall_timeout_seconds"] == 610
-    assert calls[1][1]["max_output_tokens"] == 400
+    assert calls[1][1]["wall_timeout_seconds"] == 600
+    assert calls[1][1]["max_output_tokens"] == 250
     assert result["analysis_plan"]["test_plan"][0]["test_type"] == "unit"
     usage = json.loads((tmp_path / "run" / "llm_calls.json").read_text(encoding="utf-8"))
     assert usage["calls"][0]["prompt_chars"] == len(calls[0][0])
@@ -764,11 +928,13 @@ def test_critic_feedback_repairs_weak_test_and_preserves_source(tmp_path, monkey
         "generated_tests": previous, "generated_test_iteration_file": str(tmp_path / "old.py"),
         "execution_result": {"exit_code": 0, "generated_passed_tests": ["test_weak"], "generated_failed_tests": []},
         "critic_feedback": critique["critic_feedback"], "critic_repair_targets": critique["critic_repair_targets"],
+        "mutation_repair_targets": ["app.py mutation `x + 1 -> x - 1` survived both reference and candidate tests"],
         "critic_feedback_structured": critique["critic_feedback_structured"], "existing_test_names": [],
         "analysis_plan": {"test_plan": []}, "uncovered_details": [],
     })
     assert "test_weak" in generation_prompts[0]
     assert "contract value 4" in generation_prompts[0]
+    assert "mutation `x + 1 -> x - 1`" in generation_prompts[0]
     assert generated["execution_result"] == {}
     assert generated["generation_error"] is None
     assert "Successful non-targeted generated tests are retained automatically: none yet" in generation_prompts[0]
@@ -939,7 +1105,7 @@ def test_clamp_inside_range():
     assert critique["semantic_refuted_issues"]
     assert critique["semantic_score"] == 43
     assert critique["accepted"] is False
-    assert any("below the minimum 50.0" in item for item in critique["feedback"])
+    assert any("below the minimum 70.0" in item for item in critique["feedback"])
     assert critique["feedback_for_analyst"] == []
     assert not any("Analyst follow-up:" in item for item in critique["feedback"])
     assert critique["next_iteration_strategy"].startswith("No repair routed")
@@ -985,6 +1151,15 @@ def test_final_report_uses_explicit_timeout_and_error_statuses(tmp_path):
     })
     assert errored["final_report"]["status"] == "ERROR"
     assert errored["final_report"]["error"] == "Docker unavailable"
+
+    generation = finalize_node({
+        "run_dir": str(tmp_path / "generation-error"),
+        "execution_result": {"execution_status": "generation_error", "exit_code": 1,
+                             "failure_details": "Missing pytest type marker", "generation_errors": ["marker missing"]},
+    })["final_report"]
+    assert generation["outcome"] == "generation_block"
+    assert generation["error_attribution"]["category"] == "generation_validation"
+    assert generation["error_attribution"]["phase"] == "generator_output_validation"
 
 
 def test_coverage_saturation_requires_line_and_branch_completion():
@@ -1044,6 +1219,64 @@ def test_project_image_auto_installs_declared_and_detected_dependencies(tmp_path
     assert "PYTHONPATH=/opt/project-dependencies:/app" in dockerfile
     assert "COPY --chown=tester:tester" in dockerfile
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize(("log", "category", "retryable"), [
+    ("TLS handshake timeout while fetching auth.docker.io", "network", True),
+    ("failed to register layer: no space left on device", "storage", False),
+    ("Could not build wheels for mysqlclient; pkg-config missing", "dependency", False),
+    ("Package requires a different Python: 3.13", "python_or_dependency_compatibility", False),
+])
+def test_docker_build_errors_are_classified_by_actual_failure_layer(log, category, retryable):
+    assert dependency_image._classify_build_failure(log) == (category, retryable)
+
+
+def test_docker_build_retries_only_temporary_network_failure(tmp_path, monkeypatch):
+    calls, delays, progress = [], [], []
+    def fake_run(command, **_kwargs):
+        calls.append(command)
+        if len(calls) == 1:
+            return subprocess.CompletedProcess(command, 1, "", "TLS handshake timeout")
+        return subprocess.CompletedProcess(command, 0, "built", "")
+    monkeypatch.setattr(dependency_image.subprocess, "run", fake_run)
+    monkeypatch.setattr(dependency_image.time, "sleep", delays.append)
+    result = dependency_image._docker_build(["docker", "build"], timeout=1, label="dependency_image",
+                                            progress=lambda *event: progress.append(event))
+    assert result.returncode == 0 and len(calls) == 2
+    assert delays == [1.0]
+    assert progress[0][0] == "retry"
+
+
+def test_project_python_pin_must_satisfy_declared_requires_python(tmp_path):
+    (tmp_path / ".python-version").write_text("3.13\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text('[project]\nrequires-python = ">=3.10,<3.12"\n', encoding="utf-8")
+    assert dependency_image._python_version(tmp_path) == "3.11"
+
+
+def test_broad_python_requirement_prefers_current_runner_minor(tmp_path):
+    (tmp_path / "pyproject.toml").write_text('[project]\nrequires-python = ">=3.11"\n', encoding="utf-8")
+    assert dependency_image._python_version(tmp_path) == "3.12"
+
+
+def test_project_image_reuses_local_runner_only_when_python_minor_matches(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".python-version").write_text("3.12\n", encoding="utf-8")
+    calls = []
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        if command[:3] == ["docker", "image", "inspect"]:
+            if "--format" in command:
+                return subprocess.CompletedProcess(command, 0, '{"Env":[],"Labels":{"org.smarttest.python-version":"3.12"}}', "")
+            return subprocess.CompletedProcess(command, 1, "", "not found")
+        if command[:2] == ["docker", "build"]:
+            return subprocess.CompletedProcess(command, 0, "built", "")
+        raise AssertionError(command)
+    monkeypatch.setattr(dependency_image.subprocess, "run", fake_run)
+    image, _ = build_project_image(project, tmp_path / "run")
+    assert image.startswith("smarttest-project:")
+    assert "FROM smarttest-runner:latest" in (tmp_path / "run/runtime/image-build/Dockerfile").read_text(encoding="utf-8")
+    assert not any("python:3.12-slim" in " ".join(command) for command in calls if command[:2] == ["docker", "build"])
 
 
 def test_analysis_passes_existing_test_names_and_relevant_test_source(tmp_path, monkeypatch):
@@ -1227,7 +1460,7 @@ def test_live_status_recognizes_legacy_generation_and_execution_event_names():
     ]
 
 
-def test_critic_schema_normalizes_inconsistent_score_and_grounds_issues():
+def test_critic_schema_preserves_but_marks_inconsistent_score_and_grounds_issues():
     test_source = "def test_value():\n    assert value() == 4\n"
     response = json.dumps({
         "score": 88,
@@ -1248,6 +1481,58 @@ def test_critic_schema_normalizes_inconsistent_score_and_grounds_issues():
     assert parsed["score"] == 88
     assert parsed["reported_score"] == 20
     assert parsed["score_consistent"] is False
+
+
+def test_critic_contract_omits_global_score_and_python_calculates_it():
+    from tools.critic_schema import critic_response_json_schema
+
+    schema = critic_response_json_schema()
+    assert "score" not in schema["properties"]
+    response = {"dimensions": {"contract": 25, "assertions": 20, "edge_cases": 18, "independence": 22},
+                "issues": [], "summary": "Evidence supports the checks.", "feedback_for_generator": [],
+                "feedback_for_analyst": [], "next_iteration_strategy": "Use remaining branch evidence."}
+    result = validate_critic_response(json.dumps(response), "def test_value():\n    assert value() == 2\n")
+    assert result["score"] == 85
+    assert result["reported_score"] is None
+    assert result["score_consistent"] is True
+
+
+def test_deterministic_branch_plan_does_not_require_literal_argument_shape():
+    from agents.generic_pipeline import _deterministic_plan_gaps
+
+    source = "def classify(value):\n    if value == 2:\n        return 'two'\n    return 'other'\n"
+    plan = {"test_plan": [{"scenario_id": "classify-two", "category": "branch", "test_type": "unit",
+                           "target": "solution.py::classify", "inputs": '{"value": 2}'}]}
+    intelligence = {"architecture": {"modules": [{"file": "solution.py", "declarations": [
+        {"name": "classify", "qualified_name": "classify", "signature": "classify(value)"}]}]}}
+    generated = "def test_computed_value():\n    value = 1 + 1\n    assert classify(value) == 'two'\n"
+    assert _deterministic_plan_gaps(generated, plan, intelligence) == []
+
+
+def test_inconsistent_critic_score_fails_closed_with_execution_evidence(tmp_path, monkeypatch):
+    response = json.dumps({
+        "score": 18,
+        "dimensions": {"contract": 25, "assertions": 25, "edge_cases": 25, "independence": 25},
+        "issues": [], "summary": "Contradictory scores", "feedback_for_generator": [],
+        "feedback_for_analyst": [], "next_iteration_strategy": "No new evidence.",
+    })
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", lambda *_args, **_kwargs: response)
+    result = critic_node({
+        "run_dir": str(tmp_path), "iteration": 0,
+        "generated_tests": "def test_value():\n    assert value() == 4\n",
+        "source_context": "def value(): return 4\n", "task_context": "value returns 4",
+        "execution_result": {"execution_status": "passed", "exit_code": 0,
+                             "generated_passed": 1, "generated_failed": 0,
+                             "generated_passed_tests": ["test_value"], "generated_failed_tests": [],
+                             "coverage": {"totals": {"percent_covered": 100, "percent_branches_covered": 100}}},
+        "coverage_available": False, "llm_calls": 0, "max_llm_calls": 2,
+    })
+    assert result["accepted"] is False
+    assert result["critic_result"]["semantic_score"] == 100
+    assert result["critic_result"]["critic_reported_score"] == 18
+    assert result["critic_result"]["semantic_score_consistent"] is False
+    assert result["critic_result"]["assessment_status"] == "uncertain"
+    assert any("contradicts the sum" in item for item in result["critic_result"]["feedback"])
 
 
 def test_critic_rejects_false_claim_about_explicit_value_error_assertion():
@@ -1581,6 +1866,22 @@ def test_ollama_json_client_requests_native_json_response_mode(monkeypatch):
     monkeypatch.setattr(ollama_json, "ChatOllama", fake_chat_ollama)
     ollama_json.get_json_llm()
     assert calls["format"] == "json"
+
+
+def test_ollama_critic_uses_constrained_schema_and_strict_single_json_response(monkeypatch):
+    from tools.critic_schema import critic_response_json_schema
+
+    calls = {}
+    monkeypatch.setattr(ollama_json, "ChatOllama", lambda **kwargs: calls.update(kwargs) or object())
+    schema = critic_response_json_schema()
+    ollama_json.get_json_llm(json_schema=schema)
+    assert calls["format"] == schema
+    assert calls["format"]["properties"]["issues"]["maxItems"] == 3
+    with pytest.raises(ValueError, match="outside"):
+        validate_critic_response(
+            'Here is the result: {"score":100,"dimensions":{"contract":25,"assertions":25,"edge_cases":25,"independence":25},"issues":[],"summary":"ok"} trailing',
+            "def test_x(): assert True",
+        )
 
 
 def test_saved_run_critic_replay_recomputes_acceptance(tmp_path):

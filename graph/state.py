@@ -59,6 +59,7 @@ class TestingState(TypedDict, total=False):
     critic_uncertain: bool
     accepted: bool
     min_quality_score: float
+    min_semantic_score: float
     run_error: str
     errors: list[str]
     stage: str
@@ -85,6 +86,9 @@ class TestingState(TypedDict, total=False):
     generation_mode: str
     llm_calls: int
     max_llm_calls: int
+    # Runtime policy flags must be part of the LangGraph state schema or
+    # invoke() silently drops them before agent nodes can observe them.
+    tool_first_enabled: bool
     workflow_started_at: str
     workflow_elapsed_seconds: float
     workflow_session_completed_seconds: float
@@ -116,3 +120,14 @@ class TestingState(TypedDict, total=False):
     require_test_type_markers: bool
     mutation_testing: bool
     max_mutants: int
+    mutation_compare_baseline: bool
+    mutation_repair_targets: list[dict[str, Any]]
+    # Evaluator-only SWE-bench regression oracle. These paths/results must
+    # never be copied into agent prompts or project intelligence.
+    benchmark_regression_project_path: str
+    benchmark_regression_evidence: dict[str, Any]
+    regression_detection_missing: bool
+    max_generation_tokens: int
+    max_repair_tokens: int
+    # Per-role Ollama, prompt, context and generation budgets.
+    agent_profiles: dict[str, Any]

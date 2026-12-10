@@ -39,6 +39,21 @@ class RunRequest(BaseModel):
     workflow_timeout: int = Field(default=7200, ge=60, le=86400)
     mutation_testing: bool = False
     max_mutants: int = Field(default=20, ge=1, le=100)
+    agent_profiles: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
+
+class LLMSettingsRequest(BaseModel):
+    provider: str
+    model: str
+    base_url: str
+    temperature: float = Field(default=0, ge=0, le=2)
+    top_p: float | None = Field(default=None, gt=0, le=1)
+    timeout_seconds: int = Field(default=180, ge=10, le=3600)
+    max_output_tokens: int = Field(default=512, ge=32, le=8192)
+
+
+class LLMSecretRequest(BaseModel):
+    api_key: str = Field(min_length=1, max_length=4096)
 
 
 class DecisionRequest(BaseModel):
@@ -72,6 +87,31 @@ class LocalProjectRequest(BaseModel):
 @app.get("/api/health")
 def health():
     return {"status": "ok", "repo_root": str(REPO_ROOT), "data_dir": str(DATA_DIR)}
+
+
+@app.get("/api/settings/llm")
+def get_llm_settings():
+    return service.get_llm_settings()
+
+
+@app.put("/api/settings/llm")
+def save_llm_settings(payload: LLMSettingsRequest):
+    return service.save_llm_settings(payload.model_dump())
+
+
+@app.put("/api/settings/llm/credential")
+def save_llm_credential(payload: LLMSecretRequest):
+    return service.save_llm_credential(payload.api_key)
+
+
+@app.post("/api/settings/llm/credential/delete")
+def delete_llm_credential():
+    return service.delete_llm_credential()
+
+
+@app.post("/api/settings/llm/test-connection")
+def test_llm_connection():
+    return service.test_llm_connection()
 
 
 @app.get("/api/projects")
@@ -122,7 +162,9 @@ def read_file(project: str, path: str):
 
 @app.post("/api/runs", status_code=202)
 def create_run(payload: RunRequest):
-    return {"run_id": service.start_run(payload.model_dump())}
+    data = payload.model_dump()
+    data["llm_settings"] = service.get_llm_settings()
+    return {"run_id": service.start_run(data)}
 
 
 @app.get("/api/runs")
@@ -138,6 +180,12 @@ def get_run(run_id: str):
 @app.post("/api/runs/{run_id}/cancel")
 def cancel_run(run_id: str):
     return service.cancel(run_id)
+
+
+@app.post("/api/desktop/shutdown")
+def shutdown_desktop_workflows():
+    """Stop owned CLI process trees before Electron tears down the backend."""
+    return service.cancel_active_runs()
 
 
 @app.post("/api/runs/{run_id}/proposals/{test_id}/decision")

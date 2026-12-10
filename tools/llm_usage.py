@@ -12,6 +12,12 @@ def begin_capture() -> tuple[dict[str, Any], Token]:
     return metrics, _CURRENT.set(metrics)
 
 
+def capture_request_metadata(**values: Any) -> None:
+    metrics = _CURRENT.get()
+    if metrics is not None:
+        metrics.update({key: value for key, value in values.items() if value is not None})
+
+
 def end_capture(token: Token) -> None:
     _CURRENT.reset(token)
 
@@ -31,3 +37,24 @@ def capture_response_usage(response: Any) -> None:
         "total_duration_ns": metadata.get("total_duration"),
     }
     metrics.update({key: value for key, value in pairs.items() if isinstance(value, (int, float))})
+
+
+def capture_provider_retry(*, kind: str, delay_seconds: float, status_code: int | None = None) -> None:
+    """Record transport retries separately from agentic repair calls."""
+    metrics = _CURRENT.get()
+    if metrics is None:
+        return
+    metrics["provider_retries"] = int(metrics.get("provider_retries", 0)) + 1
+    metrics["provider_retry_wait_seconds"] = round(
+        float(metrics.get("provider_retry_wait_seconds", 0.0)) + delay_seconds, 3
+    )
+    by_kind = metrics.setdefault("provider_retry_kinds", {})
+    by_kind[kind] = int(by_kind.get(kind, 0)) + 1
+    if status_code is not None:
+        metrics["provider_retry_last_status"] = status_code
+
+
+def capture_finish_reason(reason: str | None) -> None:
+    metrics = _CURRENT.get()
+    if metrics is not None and reason:
+        metrics["finish_reason"] = str(reason)[:80]

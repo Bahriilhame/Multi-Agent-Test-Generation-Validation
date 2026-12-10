@@ -51,7 +51,7 @@ def _function_signature(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
     return f"{node.name}({args}){returns}"
 
 
-def _branch_record(node: ast.AST, relative: str, source: str) -> dict[str, Any] | None:
+def _branch_record(node: ast.AST, relative: str, source: str, scope: ast.AST | None = None) -> dict[str, Any] | None:
     if not isinstance(node, _BRANCH_NODES):
         return None
     condition = getattr(node, "test", None)
@@ -67,14 +67,15 @@ def _branch_record(node: ast.AST, relative: str, source: str) -> dict[str, Any] 
         "evidence": f"{relative}:{getattr(node, 'lineno', 0)} {ast.unparse(condition)}",
         "source_excerpt": "\n".join(source.splitlines()[max(0, getattr(node, "lineno", 1) - 1):getattr(node, "end_lineno", getattr(node, "lineno", 1))])[:500],
     }
-    record["sample_evidence"] = "operator_satisfying_candidate_untyped" if (
+    samples = _condition_samples(condition, scope)
+    record["sample_evidence"] = "stdlib_regex_static_candidate_evaluation" if samples and isinstance(condition, ast.Call) else "operator_satisfying_candidate_untyped" if (
         isinstance(condition, ast.Compare) and isinstance(condition.left, ast.Name)
         and len(condition.comparators) == 1 and isinstance(condition.comparators[0], ast.Name)
     ) else "literal_comparison_sample" if isinstance(condition, ast.Compare) else "no_sample_proven"
     if isinstance(node, ast.If):
         record["then_outcome"] = _branch_outcome(node.body)
         record["else_outcome"] = _branch_outcome(node.orelse)
-        record["condition_samples"] = _condition_samples(condition)
+        record["condition_samples"] = samples
         record["then_lines"] = sorted({line for statement in node.body for child in ast.walk(statement)
                                        for line in range(getattr(child, "lineno", 0), getattr(child, "end_lineno", getattr(child, "lineno", 0)) + 1) if line})
         record["else_lines"] = sorted({line for statement in node.orelse for child in ast.walk(statement)
@@ -135,7 +136,43 @@ def _static_value(node: ast.AST | None, bindings: dict[str, Any]) -> Any:
     return None
 
 
-def _condition_samples(condition: ast.AST) -> dict[str, Any]:
+def _condition_samples(condition: ast.AST, scope: ast.AST | None = None) -> dict[str, Any]:
+    # For standard-library regex predicates with a literal local pattern,
+    # evaluate a bounded, fixed candidate set without executing project code.
+    if isinstance(condition, ast.Call) and len(condition.args) >= 2:
+        method = condition.func.attr if isinstance(condition.func, ast.Attribute) else ""
+        owner = condition.func.value.id if isinstance(condition.func, ast.Attribute) and isinstance(condition.func.value, ast.Name) else ""
+        if owner == "re" and method in {"search", "match", "fullmatch"}:
+            pattern_node, input_node = condition.args[:2]
+            pattern = pattern_node.value if isinstance(pattern_node, ast.Constant) and isinstance(pattern_node.value, str) else None
+            if pattern is None and isinstance(pattern_node, ast.Name) and scope is not None:
+                matches = []
+                direct_statements = set(scope.body)
+                for statement in ast.walk(scope):
+                    if getattr(statement, "lineno", 0) >= getattr(condition, "lineno", 0):
+                        continue
+                    targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target] if isinstance(statement, ast.AnnAssign) else []
+                    if not any(isinstance(target, ast.Name) and target.id == pattern_node.id for target in targets):
+                        continue
+                    # Only linear, unconditional literal bindings are facts;
+                    # a nested or dynamic rebinding makes the sample uncertain.
+                    if statement not in direct_statements or not isinstance(statement.value, ast.Constant) or not isinstance(statement.value.value, str):
+                        return {}
+                    matches.append(statement)
+                if matches:
+                    pattern = max(matches, key=lambda item: item.lineno).value.value
+            if pattern and isinstance(input_node, ast.Name):
+                try:
+                    import re
+                    compiled = re.compile(pattern)
+                    predicate = getattr(compiled, method)
+                    pool = ("a", "a_a", "aa_bb", "A_A", "a_b_c", "", "0_0", "a-")
+                    matching = next((value for value in pool if predicate(value)), None)
+                    nonmatching = next((value for value in pool if not predicate(value)), None)
+                    if matching is not None and nonmatching is not None:
+                        return {"true": {input_node.id: matching}, "false": {input_node.id: nonmatching}}
+                except (re.error, TypeError):
+                    pass
     if not isinstance(condition, ast.Compare) or len(condition.ops) != 1 or len(condition.comparators) != 1:
         return {}
     left, right, op = condition.left, condition.comparators[0], condition.ops[0]
@@ -220,7 +257,10 @@ def build_project_intelligence(
                                      "end_line": getattr(node, "end_lineno", node.lineno),
                                      "bases": [ast.unparse(base) for base in node.bases],
                                      "docstring": (ast.get_docstring(node) or "")[:300]})
-            branch = _branch_record(node, relative, source)
+            enclosing_scope = parents.get(node)
+            while enclosing_scope and not isinstance(enclosing_scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                enclosing_scope = parents.get(enclosing_scope)
+            branch = _branch_record(node, relative, source, enclosing_scope)
             if branch:
                 owner = parents.get(node)
                 if isinstance(node, ast.If) and not node.orelse and owner:
@@ -230,6 +270,8 @@ def build_project_intelligence(
                     except (ValueError, IndexError):
                         next_statement = None
                     if isinstance(next_statement, (ast.Return, ast.Raise)):
+                        branch["end_line"] = max(int(branch.get("end_line", 0)), int(getattr(next_statement, "end_lineno", next_statement.lineno)))
+                        branch["else_lines"] = sorted(set(branch.get("else_lines", [])) | set(range(next_statement.lineno, getattr(next_statement, "end_lineno", next_statement.lineno) + 1)))
                         branch["else_outcome"] = _branch_outcome([next_statement])
                         sample = branch.get("condition_samples", {}).get("false")
                         if sample and branch["else_outcome"].get("kind") == "return":

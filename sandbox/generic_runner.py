@@ -16,22 +16,24 @@ from typing import Any
 
 from adapters.base import IGNORED_DIRS
 from tools.agent_contracts import extract_test_types
+from sandbox.dependency_image import DependencyImageBuildError, _docker_build
 
 EXCLUDED_FILES = {".env", ".env.local", ".env.production", "secrets.json", "id_rsa", ".npmrc", ".pypirc", "credentials", "credentials.json"}
 
 
 def ensure_runner_image(image: str = "smarttest-runner:latest") -> None:
     """Build the platform's reusable base image once when Docker lacks it."""
-    available = subprocess.run(["docker", "image", "inspect", image], check=False, capture_output=True, text=True)
+    try:
+        available = subprocess.run(["docker", "image", "inspect", image], check=False, capture_output=True, text=True, timeout=10)
+    except subprocess.TimeoutExpired as error:
+        raise DependencyImageBuildError("Docker daemon did not answer the runner-image cache check within 10 seconds.", category="docker_daemon", phase="image_cache_check") from error
+    except OSError as error:
+        raise DependencyImageBuildError(f"Docker CLI is unavailable during runner-image cache check: {error}", category="docker_daemon", phase="image_cache_check") from error
     if available.returncode == 0:
         return
     dockerfile = Path(__file__).resolve().parent / "runner" / "Dockerfile"
-    build = subprocess.run(
-        ["docker", "build", "-t", image, "-f", str(dockerfile), str(dockerfile.parent)],
-        check=False, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600,
-    )
-    if build.returncode:
-        raise RuntimeError("Docker image build failed:\n" + (build.stdout + build.stderr)[-5000:])
+    _docker_build(["docker", "build", "-t", image, "-f", str(dockerfile), str(dockerfile.parent)],
+                  timeout=600, label="base_runner_image")
 
 
 def _copy_project(source: Path, destination: Path, excluded_root: Path) -> None:
@@ -109,7 +111,10 @@ def run_in_docker(
     if image == "smarttest-runner:latest":
         ensure_runner_image(image)
     else:
-        available = subprocess.run(["docker", "image", "inspect", image], check=False, capture_output=True, text=True)
+        try:
+            available = subprocess.run(["docker", "image", "inspect", image], check=False, capture_output=True, text=True, timeout=10)
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError("Docker daemon did not answer the selected runner-image check within 10 seconds.") from error
         if available.returncode:
             raise RuntimeError(f"Docker image {image!r} is not built. Build it first with dependencies, pytest and pytest-cov.")
     if "," in str(app) or "," in str(results):
@@ -235,6 +240,14 @@ def run_in_docker(
             "project_mount": "read-only except isolated tmpfs at /app/instance and /app/src/instance", "results_mount": "256 MiB noexec tmpfs exported with docker cp",
         },
     }
+    result["execution_status"] = (
+        "timeout" if timed_out else
+        "environment_error" if result["missing_dependencies"] else
+        "runner_error" if exit_code == 125 else
+        "collection_error" if collected_count == 0 and (result["errors"] or exit_code != 0) else
+        "passed" if exit_code == 0 and result["failed"] == 0 and result["errors"] == 0 else
+        "completed_with_failures"
+    )
     (run / "logs" / "execution-result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     return result
 

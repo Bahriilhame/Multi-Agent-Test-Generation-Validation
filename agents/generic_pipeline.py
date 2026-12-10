@@ -15,32 +15,40 @@ from pathlib import Path
 from typing import Any
 
 from adapters import available_adapters, detect_project, get_adapter
-from sandbox.dependency_image import IMPORT_TO_DISTRIBUTION, build_project_image
+from sandbox.dependency_image import IMPORT_TO_DISTRIBUTION, _uses_compatible_local_runner, build_project_image
 from sandbox.generic_runner import (
     ensure_runner_image,
     run_in_docker,
     summarize_failure_details,
 )
-from tools.critic_schema import deterministic_independence_score, validate_critic_response
 from tools.agent_contracts import (
     AgentTrace,
+    extract_test_types,
     validate_critic_assessment,
     validate_execution_result,
     validate_generated_suite,
-    validate_project_analysis,
-    extract_test_types,
     validate_generated_test_types,
+    validate_project_analysis,
+)
+from tools.critic_schema import (
+    critic_response_json_schema,
+    deterministic_independence_score,
+    validate_critic_response,
 )
 from tools.llm_client import ask_llm
+from tools.llm_usage import begin_capture, end_capture
 from tools.ollama_json import ask_llm_json
+from tools.agent_runtime import agent_profile, configure_prompt
+from tools.problem_ledger import build_problem_ledger
+from tools.project_intelligence import (
+    build_project_intelligence,
+    compact_project_intelligence,
+)
 from tools.prompt_templates import (
     build_analyst_prompt,
     build_generic_critic_prompt,
     build_generic_generation_prompt,
 )
-from tools.problem_ledger import build_problem_ledger
-from tools.project_intelligence import build_project_intelligence, compact_project_intelligence
-from tools.llm_usage import begin_capture, end_capture
 
 
 def _record_phase(state: dict[str, Any], node: str, status: str, detail: str | None = None) -> None:
@@ -62,6 +70,106 @@ def _record_phase(state: dict[str, Any], node: str, status: str, detail: str | N
         stream.flush()
 
 
+def _provider_status_callback(state: dict[str, Any], role: str):
+    def record(payload: dict[str, Any]) -> None:
+        delay = float(payload.get("delay_seconds", 0))
+        detail = str(payload.get("detail") or payload.get("kind") or "provider retry")
+        _record_phase(state, role, "waiting_provider", detail)
+        _record_phase(state, role, "retry_wait", f"Reprise réseau/quota · tentative {payload.get('retry', '?')} · attente {delay:.1f} s")
+    return record
+
+
+def _repair_unambiguous_test_markers(code: str, state: dict[str, Any]) -> str | None:
+    """Add missing pytest type markers only when the analyst gave one clear type."""
+    if not state.get("require_test_type_markers"):
+        return None
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return None
+    missing = []
+    scopes = [(None, node) for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    scopes.extend((parent.name, child) for parent in tree.body if isinstance(parent, ast.ClassDef)
+                  for child in parent.body if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)))
+    for _scope, node in scopes:
+        if not node.name.startswith("test_"):
+            continue
+        marker_names = []
+        for decorator in node.decorator_list:
+            target = decorator.func if isinstance(decorator, ast.Call) else decorator
+            if isinstance(target, ast.Attribute) and target.attr in {"unit", "integration", "smarttest_unit", "smarttest_integration"}:
+                marker_names.append(target.attr)
+        if not marker_names:
+            missing.append(node)
+        elif len(marker_names) != 1 or marker_names[0] not in {"smarttest_unit", "smarttest_integration"}:
+            return None
+    scenarios = (state.get("analysis_plan") or {}).get("test_plan", [])
+    planned_types = {item.get("test_type") for item in scenarios if item.get("test_type") in {"unit", "integration"}}
+    imported_targets: dict[str, str] = {}
+    for item in tree.body:
+        if isinstance(item, ast.ImportFrom):
+            module = (item.module or "").replace(".", "/") + ".py"
+            for alias in item.names:
+                imported_targets[alias.asname or alias.name] = f"{module}::{alias.name}"
+        elif isinstance(item, ast.Import):
+            for alias in item.names:
+                imported_targets[alias.asname or alias.name.split(".")[0]] = alias.name.replace(".", "/") + ".py"
+    inferred: list[tuple[ast.AST, str]] = []
+    for test in missing:
+        class_by_variable: dict[str, str] = {}
+        calls = [item for item in ast.walk(test) if isinstance(item, ast.Call)]
+        for item in ast.walk(test):
+            if isinstance(item, (ast.Assign, ast.AnnAssign)) and isinstance(item.value, ast.Call) and isinstance(item.value.func, ast.Name):
+                names = item.targets if isinstance(item, ast.Assign) else [item.target]
+                class_name = item.value.func.id
+                for target in names:
+                    if isinstance(target, ast.Name):
+                        class_by_variable[target.id] = class_name
+        targets = set()
+        for call in calls:
+            if isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name):
+                owner = call.func.value.id
+                class_name = class_by_variable.get(owner)
+                if class_name:
+                    targets.add(f"::{class_name}.{call.func.attr}")
+                module_target = imported_targets.get(owner)
+                if module_target and "::" not in module_target:
+                    targets.add(f"{module_target}::{call.func.attr}")
+            elif isinstance(call.func, ast.Name) and call.func.id in imported_targets:
+                targets.add(imported_targets[call.func.id])
+        matched_types = {
+            item.get("test_type") for item in scenarios
+            if item.get("test_type") in {"unit", "integration"}
+            and any(str(item.get("target", "")).endswith(target) for target in targets)
+        }
+        inferred.append((test, matched_types.pop() if len(matched_types) == 1 else ""))
+    if not missing:
+        return None
+    fallback_kind = next(iter(planned_types)) if len(planned_types) == 1 else None
+    resolved = [(test, kind or fallback_kind) for test, kind in inferred]
+    if any(kind not in {"unit", "integration"} for _, kind in resolved):
+        return None
+    lines = code.splitlines()
+    for node, kind in sorted(resolved, key=lambda pair: min((decorator.lineno for decorator in pair[0].decorator_list), default=pair[0].lineno), reverse=True):
+        start = min((decorator.lineno for decorator in node.decorator_list), default=node.lineno) - 1
+        lines.insert(start, " " * node.col_offset + f"@pytest.mark.smarttest_{kind}")
+    repaired = "\n".join(lines)
+    repaired_tree = ast.parse(repaired)
+    has_pytest = any(isinstance(node, ast.Import) and any(alias.name == "pytest" for alias in node.names) for node in repaired_tree.body)
+    has_pytest_from = any(isinstance(node, ast.ImportFrom) and node.module == "pytest" for node in repaired_tree.body)
+    if not (has_pytest or has_pytest_from):
+        index = 0
+        if repaired_tree.body and isinstance(repaired_tree.body[0], ast.Expr) and isinstance(repaired_tree.body[0].value, ast.Constant) and isinstance(repaired_tree.body[0].value.value, str):
+            index = repaired_tree.body[0].end_lineno
+        while index < len(repaired_tree.body) and isinstance(repaired_tree.body[index], ast.ImportFrom) and repaired_tree.body[index].module == "__future__":
+            index = repaired_tree.body[index].end_lineno
+        lines = repaired.splitlines()
+        lines.insert(index, "import pytest")
+        repaired = "\n".join(lines)
+    validate_generated_test_types(repaired)
+    return repaired
+
+
 def _record_llm_call(run_dir: str | Path, agent: str, iteration: int, *, prompt_chars: int | None = None, max_output_tokens: int | None = None) -> int:
     """Persist actual LLM calls immediately so failed nodes cannot undercount usage."""
     folder = Path(run_dir)
@@ -81,14 +189,15 @@ def _record_llm_call(run_dir: str | Path, agent: str, iteration: int, *, prompt_
     return len(calls)
 
 
-def _record_llm_completion(run_dir: str | Path, call_number: int, duration: float, outcome: str, *, response_chars: int | None = None, error_type: str | None = None, usage: dict[str, Any] | None = None) -> None:
+def _record_llm_completion(run_dir: str | Path, call_number: int, duration: float, outcome: str, *, response_chars: int | None = None, error_type: str | None = None, error_detail: str | None = None, usage: dict[str, Any] | None = None) -> None:
     path = Path(run_dir) / "llm_calls.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         calls = data.get("calls", [])
         if 1 <= call_number <= len(calls):
             calls[call_number - 1].update({"duration_seconds": round(duration, 3), "outcome": outcome,
-                                          "response_chars": response_chars, "error_type": error_type})
+                                          "response_chars": response_chars, "error_type": error_type,
+                                          "error_detail": error_detail[:1800] if error_detail else None})
             if usage:
                 calls[call_number - 1].update(usage)
                 generated = usage.get("output_tokens")
@@ -110,6 +219,7 @@ def _timed_llm_call(function, *args, run_dir: str | Path, call_number: int, **kw
     outcome = "completed"
     response_chars = None
     error_type = None
+    error_detail = None
     usage, usage_token = begin_capture()
     try:
         result = function(*args, **kwargs)
@@ -118,11 +228,12 @@ def _timed_llm_call(function, *args, run_dir: str | Path, call_number: int, **kw
     except Exception as error:
         outcome = "failed"
         error_type = type(error).__name__
+        error_detail = str(error)
         raise
     finally:
         end_capture(usage_token)
         _record_llm_completion(run_dir, call_number, time.perf_counter() - started, outcome,
-                               response_chars=response_chars, error_type=error_type, usage=usage)
+                               response_chars=response_chars, error_type=error_type, error_detail=error_detail, usage=usage)
 
 
 def _decode_json_object(raw: str) -> dict[str, Any]:
@@ -154,7 +265,7 @@ def _bounded_llm_timeout(state: dict[str, Any], requested: int) -> int:
     if remaining is None:
         return requested
     if remaining < 10:
-        raise TimeoutError("Global workflow timeout leaves less than 10 seconds for an Ollama call.")
+        raise TimeoutError("Global workflow timeout leaves less than 10 seconds for an LLM call.")
     return max(10, min(requested, int(remaining)))
 
 
@@ -302,7 +413,8 @@ def analyze_node(state: dict[str, Any]) -> dict[str, Any]:
     if requested_image == "auto":
         _record_phase(state, "dependencies", "started", "Lecture des manifests et imports Python")
         try:
-            ensure_runner_image()
+            if _uses_compatible_local_runner(root):
+                ensure_runner_image()
             docker_image, inferred_modules = build_project_image(
                 root,
                 run_dir,
@@ -311,8 +423,10 @@ def analyze_node(state: dict[str, Any]) -> dict[str, Any]:
                 ),
             )
         except Exception as error:
-            _record_phase(state, "dependencies", "failed", f"{type(error).__name__}: {error}")
-            _record_phase(state, "environment", "failed", f"{type(error).__name__}: {error}")
+            category = getattr(error, "category", "docker_or_environment")
+            phase = getattr(error, "phase", "dependency_preparation")
+            _record_phase(state, "dependencies", "failed", f"{category} · {phase} · {type(error).__name__}: {error}")
+            _record_phase(state, "environment", "failed", f"Blocage infrastructure ({category}) pendant {phase}: {error}")
             raise
         environment_detail = f"Image prête : {docker_image}"
         if inferred_modules:
@@ -345,7 +459,9 @@ def analyze_node(state: dict[str, Any]) -> dict[str, Any]:
                 ),
             )
         except Exception as error:
-            _record_phase(state, "dependencies", "failed", f"{type(error).__name__}: {error}")
+            category = getattr(error, "category", "docker_or_environment")
+            phase = getattr(error, "phase", "dependency_preparation")
+            _record_phase(state, "dependencies", "failed", f"{category} · {phase} · {type(error).__name__}: {error}")
             raise
         _record_phase(state, "dependencies", "completed", f"Image mise à jour : {docker_image}")
         _record_phase(state, "baseline", "started", "Nouvelle exécution après installation des dépendances détectées")
@@ -591,6 +707,21 @@ def plan_node(state: dict[str, Any]) -> dict[str, Any]:
         previous, state.get("source_context", ""), limit=7_000,
     )
     deterministic_plan = _fallback_analysis_plan({**state, "source_context": source_context})
+    open_tasks = [task for task in state.get("problem_ledger", []) if task.get("status") not in {"VERIFIED", "FIXED"}]
+    deterministic_branch_plan = bool(deterministic_plan.get("test_plan")) and all(
+        scenario.get("category") == "branch"
+        and scenario.get("coverage_evidence", {}).get("uncovered_lines")
+        and scenario.get("oracle_confidence") == "source_evaluated"
+        for scenario in deterministic_plan.get("test_plan", [])
+    )
+    tool_first_reason = None
+    if state.get("coverage_saturated") and not open_tasks and not state.get("analyst_feedback"):
+        tool_first_reason = "Baseline line/branch coverage is complete and the problem ledger has no unresolved evidence; skip a redundant Analyst LLM pass."
+    elif deterministic_branch_plan and not open_tasks:
+        tool_first_reason = "AST branch samples and coverage gaps produce a complete source-grounded plan; retain the deterministic plan without an LLM rewrite."
+    tool_first_enabled = bool(state.get("tool_first_enabled", os.getenv("SMARTTEST_TOOL_FIRST", "1").strip().lower() not in {"0", "false", "no"}))
+    if not tool_first_enabled and tool_first_reason:
+        tool_first_reason = None
     prompt = build_analyst_prompt(
         project_name=state.get("project_name", "Python project"),
         source=source_context,
@@ -605,7 +736,6 @@ def plan_node(state: dict[str, Any]) -> dict[str, Any]:
     )
     if state.get("unimplemented_functions"):
         prompt += "\n\nEXPLICIT SOURCE PLACEHOLDERS (do not invent behavior or request edits to project code):\n" + json.dumps(state["unimplemented_functions"][:40], ensure_ascii=False)
-    open_tasks = [task for task in state.get("problem_ledger", []) if task.get("status") not in {"VERIFIED", "FIXED"}]
     if open_tasks:
         prompt += "\n\nPERSISTENT OPEN PROBLEM TASKS (do not lose or repeat failed actions):\n" + json.dumps(
             open_tasks[:20], ensure_ascii=False
@@ -615,22 +745,32 @@ def plan_node(state: dict[str, Any]) -> dict[str, Any]:
     (prompt_dir / f"analyst_iteration-{iteration}.txt").write_text(prompt, encoding="utf-8")
     tools = ["Python AST source inspection", "pytest/JUnit baseline", "coverage.py line/branch report"]
     actions = ["Prioritize source-backed test scenarios", "Reconcile current uncovered lines/branches and iteration failures"]
+    if tool_first_reason:
+        actions.append(tool_first_reason)
     plan = deterministic_plan
     raw = ""
     llm_calls = 0
     try:
+        if tool_first_reason:
+            raise RuntimeError(tool_first_reason)
         if not state.get("project_info") or not state.get("source_context"):
             raise RuntimeError("No analyzed project context; using a deterministic plan for this workflow stub.")
         if int(state.get("llm_calls", 0)) >= int(state.get("max_llm_calls", max(8, int(state.get("max_iterations", 2)) * 8))):
             raise RuntimeError("LLM call budget reached; using deterministic AST plan.")
-        timeout = _bounded_llm_timeout(state, max(10, int(state.get("llm_timeout_seconds", 180))))
-        persisted_calls = _record_llm_call(run_dir, "analyst", iteration, prompt_chars=len(prompt), max_output_tokens=850)
-        raw = _timed_llm_call(ask_llm_json, prompt, run_dir=run_dir, call_number=persisted_calls, timeout_seconds=timeout, wall_timeout_seconds=timeout + 30, max_output_tokens=850)
+        profile = agent_profile("analyst", state)
+        prompt, prompt_meta = configure_prompt(prompt, "analyst", profile)
+        (prompt_dir / f"analyst_iteration-{iteration}.txt").write_text(prompt, encoding="utf-8")
+        timeout = _bounded_llm_timeout(state, int(profile["timeout_seconds"]))
+        persisted_calls = _record_llm_call(run_dir, "analyst", iteration, prompt_chars=len(prompt), max_output_tokens=int(profile["max_output_tokens"]))
+        raw = _timed_llm_call(ask_llm_json, prompt, run_dir=run_dir, call_number=persisted_calls, timeout_seconds=timeout, wall_timeout_seconds=timeout, max_output_tokens=int(profile["max_output_tokens"]), model_name=profile["model"], num_ctx=profile["num_ctx"], num_thread=profile["num_thread"], keep_alive=profile["keep_alive"], provider=profile["provider"], base_url=profile["base_url"], api_key_env=profile["api_key_env"], api_key_ref=profile.get("api_key_ref"), temperature=profile["temperature"], top_p=profile.get("top_p"), provider_status_callback=_provider_status_callback(state, "analyst"), reasoning_effort=profile.get("reasoning_effort"))
         llm_calls = 1
+        actions.append(f"Analyst profile used: {profile['model']}, {profile['max_output_tokens']} tokens, {timeout}s, prompt={len(prompt)} chars; compacted={prompt_meta['prompt_truncated']}.")
         try:
             plan = validate_project_analysis(_decode_json_object(raw))
             _require_actionable_analyst_plan(plan, deterministic_plan, state.get("project_intelligence"), source_context)
-        except Exception as first_error:  # schema/JSON repair is bounded by the shared LLM budget.
+        except Exception as first_error:  # deterministic plan avoids a costly second round trip by default.
+            if os.getenv("SMARTTEST_ANALYST_JSON_REPAIR", "0").lower() not in {"1", "true", "yes"}:
+                raise first_error
             max_calls = int(state.get("max_llm_calls", max(8, int(state.get("max_iterations", 2)) * 8)))
             if int(state.get("llm_calls", 0)) + llm_calls >= max_calls:
                 raise
@@ -653,9 +793,12 @@ def plan_node(state: dict[str, Any]) -> dict[str, Any]:
                 + state.get("existing_tests_context", "")[:900]
             )
             (prompt_dir / f"analyst_repair_iteration-{iteration}.txt").write_text(repair_prompt, encoding="utf-8")
-            repair_timeout = _bounded_llm_timeout(state, min(timeout, int(os.getenv("SMARTTEST_ANALYST_REPAIR_TIMEOUT_SECONDS", "600"))))
+            repair_profile = agent_profile("analyst_repair", state)
+            repair_prompt, _ = configure_prompt(repair_prompt, "analyst_repair", repair_profile)
+            (prompt_dir / f"analyst_repair_iteration-{iteration}.txt").write_text(repair_prompt, encoding="utf-8")
+            repair_timeout = _bounded_llm_timeout(state, int(repair_profile["timeout_seconds"]))
             persisted_calls = _record_llm_call(run_dir, "analyst_json_repair", iteration, prompt_chars=len(repair_prompt), max_output_tokens=400)
-            repaired_raw = _timed_llm_call(ask_llm_json, repair_prompt, run_dir=run_dir, call_number=persisted_calls, timeout_seconds=repair_timeout, wall_timeout_seconds=repair_timeout + 10, max_output_tokens=400)
+            repaired_raw = _timed_llm_call(ask_llm_json, repair_prompt, run_dir=run_dir, call_number=persisted_calls, timeout_seconds=repair_timeout, wall_timeout_seconds=repair_timeout, max_output_tokens=int(repair_profile["max_output_tokens"]), model_name=repair_profile["model"], num_ctx=repair_profile["num_ctx"], num_thread=repair_profile["num_thread"], keep_alive=repair_profile["keep_alive"], provider=repair_profile["provider"], base_url=repair_profile["base_url"], api_key_env=repair_profile["api_key_env"], api_key_ref=repair_profile.get("api_key_ref"), temperature=repair_profile["temperature"], top_p=repair_profile.get("top_p"), provider_status_callback=_provider_status_callback(state, "analyst"), reasoning_effort=repair_profile.get("reasoning_effort"))
             llm_calls += 1
             (prompt_dir / f"analyst_response_iteration-{iteration}_repair.json").write_text(repaired_raw, encoding="utf-8")
             plan = validate_project_analysis(_decode_json_object(repaired_raw))
@@ -665,7 +808,8 @@ def plan_node(state: dict[str, Any]) -> dict[str, Any]:
         actions.append("Structured LLM analysis validated against ProjectAnalysis/TestScenario contract")
     except Exception as error:  # noqa: BLE001 - deterministic analysis remains available offline.
         plan = deterministic_plan
-        actions.append(f"LLM analysis unavailable or invalid ({type(error).__name__}); deterministic AST plan used")
+        if not tool_first_reason:
+            actions.append(f"LLM analysis unavailable or invalid ({type(error).__name__}); deterministic AST plan used")
     blocked_targets = {
         f"{item.get('file')}::{item.get('name')}" for item in state.get("unimplemented_functions", [])
     } | {item.get("name") for item in state.get("unimplemented_functions", [])}
@@ -698,7 +842,7 @@ def plan_node(state: dict[str, Any]) -> dict[str, Any]:
             "uncovered_files": len(state.get("uncovered_details", [])),
             "baseline_collected": (state.get("baseline_results") or {}).get("collected", 0),
             "previous_execution_status": (state.get("execution_result") or {}).get("exit_code"),
-        }, tools_used=tools + (["Ollama structured JSON planning"] if llm_calls else []), actions=actions,
+        }, tools_used=tools + (["structured JSON planning through the configured LLM provider"] if llm_calls else []), actions=actions,
         output_summary={"scenario_count": len(scenarios), "plan_path": str(plan_path), "priorities": plan.get("testing_priorities", [])[:5],
                         "project_intelligence_modules": len((state.get("project_intelligence") or {}).get("architecture", {}).get("modules", [])),
                         "accessible_fixtures": state.get("existing_fixture_names", [])},
@@ -1321,6 +1465,13 @@ def _duplicate_pytest_test_names(tree: ast.Module) -> bool:
 def generate_node(state: dict[str, Any]) -> dict[str, Any]:
     context = state.get("source_context", "")
     prior = state.get("critic_feedback", "")
+    mutation_targets = state.get("mutation_repair_targets", [])
+    if mutation_targets:
+        prior += (
+            "\nDeterministic mutation gaps not killed by the reference suite or current generated tests:\n"
+            + "\n".join(f"- {item}" for item in mutation_targets[:8])
+            + "\nAdd independent assertions that distinguish these observed source mutations. Preserve every passing test."
+        )
     previous_code = state.get("generated_tests", "")
     previous_execution = state.get("execution_result", {})
     _, baseline_reproductions = build_problem_ledger(
@@ -1395,8 +1546,21 @@ def generate_node(state: dict[str, Any]) -> dict[str, Any]:
     )
     if failure_context and not previous_code:
         prompt += "\n\n" + failure_context
+    planned_scenarios = max(1, len((state.get("analysis_plan") or {}).get("test_plan", [])))
+    prompt += (
+        "\n\nRESPONSE-SIZE CONTRACT: return only test code; do not redefine project functions or invent fixtures. "
+        f"Cover the {planned_scenarios} highest-priority analyst scenario(s) first, with at most two short test functions per scenario. "
+        "Use one decisive assertion per function; avoid redundant input lists, prose, and unrelated edge cases. "
+        "A complete parseable module is more valuable than many tests; never end mid-statement."
+    )
     generation_started = time.perf_counter()
-    llm_timeout = _bounded_llm_timeout(state, max(10, int(state.get("llm_timeout_seconds", 180))))
+    generation_role = "generator_repair" if previous_code and (repair_targets or failure_context or full_suite_repair) else "generator"
+    generation_profile = agent_profile(generation_role, state)
+    prompt, _prompt_meta = configure_prompt(prompt, generation_role, generation_profile)
+    prompt_dir = Path(state["run_dir"]) / "prompts"
+    prompt_dir.mkdir(parents=True, exist_ok=True)
+    (prompt_dir / f"generator_iteration-{int(state.get('iteration', 0))}{'_repair-' + str(state.get('repair_attempt', 0)) if state.get('repair_attempt', 0) else ''}.txt").write_text(prompt, encoding="utf-8")
+    llm_timeout = _bounded_llm_timeout(state, max(10, int(generation_profile["timeout_seconds"])))
     max_calls = int(state.get("max_llm_calls", max(8, int(state.get("max_iterations", 2)) * 8)))
     if int(state.get("llm_calls", 0)) >= max_calls:
         raise RuntimeError(f"LLM call budget exhausted ({max_calls}) before test generation.")
@@ -1408,14 +1572,26 @@ def generate_node(state: dict[str, Any]) -> dict[str, Any]:
     (prompt_dir / f"generator_iteration-{iteration}{attempt_suffix}.txt").write_text(prompt, encoding="utf-8")
     raw_path = prompt_dir / f"generator_response_iteration-{iteration}{attempt_suffix}.txt"
     deterministic_plan_repair_applied = False
-    persisted_calls = _record_llm_call(state["run_dir"], "generator", iteration, prompt_chars=len(prompt), max_output_tokens=600)
-    response = _timed_llm_call(ask_llm, prompt, run_dir=state["run_dir"], call_number=persisted_calls, timeout_seconds=llm_timeout, max_retries=0, wall_timeout_seconds=llm_timeout + 30, max_output_tokens=600)
+    deterministic_marker_repair_applied = False
+    generation_token_budget = max(64, int(generation_profile["max_output_tokens"]))
+    persisted_calls = _record_llm_call(state["run_dir"], generation_role, iteration, prompt_chars=len(prompt), max_output_tokens=generation_token_budget)
+    response = _timed_llm_call(ask_llm, prompt, run_dir=state["run_dir"], call_number=persisted_calls, timeout_seconds=llm_timeout, max_retries=0, wall_timeout_seconds=llm_timeout, max_output_tokens=generation_token_budget, model_name=generation_profile["model"], num_ctx=generation_profile["num_ctx"], num_thread=generation_profile["num_thread"], keep_alive=generation_profile["keep_alive"], provider=generation_profile["provider"], base_url=generation_profile["base_url"], api_key_env=generation_profile["api_key_env"], api_key_ref=generation_profile.get("api_key_ref"), temperature=generation_profile["temperature"], top_p=generation_profile.get("top_p"), provider_status_callback=_provider_status_callback(state, "generator"), reasoning_effort=generation_profile.get("reasoning_effort"))
+    truncated_response = getattr(response, "finish_reason", None) == "length"
+    if truncated_response:
+        _record_phase(state, "generator", "truncated", f"finish_reason=length à {generation_token_budget} tokens; réponse marquée tronquée et réparation ciblée guidée par son profil indépendant.")
     llm_calls = 1
     raw_responses = [response]
     raw_path.write_text(response, encoding="utf-8")
     fixture_reuse = set()
     try:
         code = _extract_code(response, state.get("existing_test_names", []), Path(state["project_path"]), state.get("existing_fixture_names", []))
+        structural_fix = _repair_unambiguous_test_markers(code, state)
+        if structural_fix:
+            code = _extract_code(structural_fix, state.get("existing_test_names", []), Path(state["project_path"]), state.get("existing_fixture_names", []))
+            _record_phase(state, "generator", "deterministic_repair", "Marqueur pytest ajouté depuis le scénario Analyste non ambigu; assertions et comportement laissés intacts.")
+            raw_responses.append("[AST repair: added only the analyst-proven unit/integration marker; no extra LLM call.]")
+            raw_path.write_text("\n\n".join(raw_responses), encoding="utf-8")
+            deterministic_marker_repair_applied = True
         fixture_reuse.update(_test_fixture_arguments(code).intersection(state.get("existing_fixture_names", [])))
         visibility_errors = _validate_fixture_visibility(code, state)
         if visibility_errors:
@@ -1427,59 +1603,91 @@ def generate_node(state: dict[str, Any]) -> dict[str, Any]:
         if state.get("require_test_type_markers"):
             validate_generated_test_types(code)
     except (SyntaxError, ValueError) as first_error:
-        if int(state.get("llm_calls", 0)) + llm_calls >= max_calls:
+        if not deterministic_marker_repair_applied and ("test needs exactly one" in str(first_error) or "unclassified:" in str(first_error)):
+            structural_fix = _repair_unambiguous_test_markers(locals().get("code", response), state)
+            if structural_fix:
+                code = _extract_code(structural_fix, state.get("existing_test_names", []), Path(state["project_path"]), state.get("existing_fixture_names", []))
+                _record_phase(state, "generator", "deterministic_repair", "Marqueurs pytest ajoutés par preuve du plan Analyste; aucun appel LLM de réparation nécessaire.")
+                raw_responses.append("[AST repair: added the single unit/integration marker established by the Analyste plan; no extra LLM call.]")
+                raw_path.write_text("\n\n--- deterministic structural repair ---\n\n".join(raw_responses), encoding="utf-8")
+                deterministic_marker_repair_applied = True
+                first_error = None
+        if first_error is None:
+            pass
+        elif int(state.get("llm_calls", 0)) + llm_calls >= max_calls:
             return _generation_validation_failure(state, first_error, llm_calls, persisted_calls, raw_path)
-        repair_prompt = (
-            prompt + "\n\nThe previous generated module failed local validation. This is your correction task, not a request to redesign the suite.\n"
-            "VALIDATION DIAGNOSTIC: " + str(first_error) + "\n"
-            "Use the supplied existing test source and fixture definitions to repair the identified import/name/fixture/syntax problem. "
-            "For an undefined name, define it in the function or import it from a module shown in SOURCE; never assume it is a pytest fixture unless it is listed as accessible to the generated test path. "
-            "Keep previously passing test functions and their assertions unchanged. Repair only failed or invalid tests; do not edit application code, "
-            "existing tests, or duplicate tests. Return one complete syntactically valid Python module containing the corrected pytest tests only.\n"
-            "PREVIOUS INVALID GENERATED RESPONSE (use to locate the defect; do not copy it unchanged):\n"
-            + response[:2500]
-        )
-        repair_timeout = _bounded_repair_timeout(state, 120)
-        persisted_calls = _record_llm_call(state["run_dir"], "generator", iteration, prompt_chars=len(repair_prompt), max_output_tokens=350)
-        response = _timed_llm_call(ask_llm, repair_prompt, run_dir=state["run_dir"], call_number=persisted_calls, timeout_seconds=repair_timeout, max_retries=0, wall_timeout_seconds=repair_timeout + 10, max_output_tokens=350)
-        llm_calls += 1
-        raw_responses.append(response)
-        raw_path.write_text("\n\n--- repair response ---\n\n".join(raw_responses), encoding="utf-8")
-        try:
-            code = _extract_code(response, state.get("existing_test_names", []), Path(state["project_path"]), state.get("existing_fixture_names", []))
-            fixture_reuse.update(_test_fixture_arguments(code).intersection(state.get("existing_fixture_names", [])))
-            visibility_errors = _validate_fixture_visibility(code, state)
-            if visibility_errors:
-                raise ValueError(" ".join(visibility_errors))
-            if not previous_code:
-                plan_gaps = _deterministic_plan_gaps(code, state.get("analysis_plan", {}), state.get("project_intelligence", {}))
-                if plan_gaps:
-                    raise ValueError("Repaired suite still misses deterministic analyst scenarios: " + " ".join(plan_gaps))
-            if state.get("require_test_type_markers"):
-                validate_generated_test_types(code)
-        except (SyntaxError, ValueError) as second_error:
-            if not previous_code and "deterministic analyst scenarios" in str(second_error):
-                repaired = _synthesize_simple_exception_branch_test(code, state)
-                if repaired:
-                    remaining = [*_validate_fixture_visibility(repaired, state),
-                                 *_deterministic_plan_gaps(repaired, state.get("analysis_plan", {}), state.get("project_intelligence", {}))]
-                    try:
-                        ast.parse(repaired)
-                        if state.get("require_test_type_markers"):
-                            validate_generated_test_types(repaired)
-                    except (SyntaxError, ValueError) as validation_error:
-                        remaining.append(str(validation_error))
-                    if not remaining:
-                        code = repaired
-                        deterministic_plan_repair_applied = True
-                        raw_responses.append("[Deterministic AST repair appended a source-proven direct-exception branch test; prior tests preserved.]")
-                        raw_path.write_text("\n\n--- repair response ---\n\n".join(raw_responses), encoding="utf-8")
+        if first_error is not None:
+            repair_prompt = (
+                "Repair this generated pytest module after deterministic local validation failed. Return only a short, complete, parseable test module. "
+                "Do not redefine production functions, invent fixtures, repeat broad input lists, or edit existing tests/source. "
+                "Cover only the highest-priority analyst scenario; at most two test functions and one decisive assertion each. "
+                "Use imports/fixtures only when shown below.\n\n"
+                "VALIDATION DIAGNOSTIC: " + str(first_error) + "\n\n"
+                "ANALYST SCENARIO: " + json.dumps((state.get("analysis_plan") or {}).get("test_plan", [])[:2], ensure_ascii=False)[:1200]
+                + "\n\nVISIBLE SOURCE:\n" + str(context)[:1800]
+                + "\n\nTASK CONTRACT:\n" + str(state.get("task_context", ""))[:900]
+                + "\n\nACCESSIBLE FIXTURES:\n" + json.dumps(state.get("existing_fixture_names", []), ensure_ascii=False)
+                + "\n\nPREVIOUS RESPONSE (repair syntax/validation issue; do not copy excessive cases):\n" + response[:1400]
+            )
+            repair_profile = agent_profile("generator_repair", state)
+            repair_reasoning_effort = repair_profile.get("reasoning_effort")
+            if (truncated_response and repair_profile["provider"] == "openai-compatible"
+                    and repair_profile["model"].startswith("openai/gpt-oss-")
+                    and "api.groq.com" in repair_profile["base_url"]):
+                # Keep the independent repair token budget; lower hidden reasoning only after observed truncation.
+                repair_reasoning_effort = "low"
+                _record_phase(state, "generator", "repair_budget_adapted", "Réparation GPT-OSS Groq en reasoning_effort=low après finish_reason=length; max_output_tokens inchangé.")
+            repair_prompt, _ = configure_prompt(repair_prompt, "generator_repair", repair_profile)
+            (prompt_dir / f"generator_repair_iteration-{iteration}{attempt_suffix}.txt").write_text(repair_prompt, encoding="utf-8")
+            repair_timeout = _bounded_repair_timeout(state, int(repair_profile["timeout_seconds"]))
+            repair_token_budget = max(64, int(repair_profile["max_output_tokens"]))
+            persisted_calls = _record_llm_call(state["run_dir"], "generator_repair", iteration, prompt_chars=len(repair_prompt), max_output_tokens=repair_token_budget)
+            response = _timed_llm_call(ask_llm, repair_prompt, run_dir=state["run_dir"], call_number=persisted_calls, timeout_seconds=repair_timeout, max_retries=0, wall_timeout_seconds=repair_timeout, max_output_tokens=repair_token_budget, model_name=repair_profile["model"], num_ctx=repair_profile["num_ctx"], num_thread=repair_profile["num_thread"], keep_alive=repair_profile["keep_alive"], provider=repair_profile["provider"], base_url=repair_profile["base_url"], api_key_env=repair_profile["api_key_env"], api_key_ref=repair_profile.get("api_key_ref"), temperature=repair_profile["temperature"], top_p=repair_profile.get("top_p"), provider_status_callback=_provider_status_callback(state, "generator"), reasoning_effort=repair_reasoning_effort or repair_profile.get("reasoning_effort"))
+            llm_calls += 1
+            raw_responses.append(response)
+            raw_path.write_text("\n\n--- repair response ---\n\n".join(raw_responses), encoding="utf-8")
+            try:
+                code = _extract_code(response, state.get("existing_test_names", []), Path(state["project_path"]), state.get("existing_fixture_names", []))
+                repair_marker_fix = _repair_unambiguous_test_markers(code, state)
+                if repair_marker_fix:
+                    code = _extract_code(repair_marker_fix, state.get("existing_test_names", []), Path(state["project_path"]), state.get("existing_fixture_names", []))
+                    _record_phase(state, "generator", "deterministic_repair", "Marqueur pytest ajouté au module réparé depuis le scénario Analyste non ambigu; assertions et comportement laissés intacts.")
+                    raw_responses.append("[AST repair: added only the analyst-proven unit/integration marker to the repair response; no further LLM call.]")
+                    raw_path.write_text("\n\n--- deterministic structural repair ---\n\n".join(raw_responses), encoding="utf-8")
+                    deterministic_marker_repair_applied = True
+                fixture_reuse.update(_test_fixture_arguments(code).intersection(state.get("existing_fixture_names", [])))
+                visibility_errors = _validate_fixture_visibility(code, state)
+                if visibility_errors:
+                    raise ValueError(" ".join(visibility_errors))
+                if not previous_code:
+                    plan_gaps = _deterministic_plan_gaps(code, state.get("analysis_plan", {}), state.get("project_intelligence", {}))
+                    if plan_gaps:
+                        raise ValueError("Repaired suite still misses deterministic analyst scenarios: " + " ".join(plan_gaps))
+                if state.get("require_test_type_markers"):
+                    validate_generated_test_types(code)
+            except (SyntaxError, ValueError) as second_error:
+                if not previous_code and "deterministic analyst scenarios" in str(second_error):
+                    repaired = _synthesize_simple_exception_branch_test(code, state)
+                    if repaired:
+                        remaining = [*_validate_fixture_visibility(repaired, state),
+                                     *_deterministic_plan_gaps(repaired, state.get("analysis_plan", {}), state.get("project_intelligence", {}))]
+                        try:
+                            ast.parse(repaired)
+                            if state.get("require_test_type_markers"):
+                                validate_generated_test_types(repaired)
+                        except (SyntaxError, ValueError) as validation_error:
+                            remaining.append(str(validation_error))
+                        if not remaining:
+                            code = repaired
+                            deterministic_plan_repair_applied = True
+                            raw_responses.append("[Deterministic AST repair appended a source-proven direct-exception branch test; prior tests preserved.]")
+                            raw_path.write_text("\n\n--- repair response ---\n\n".join(raw_responses), encoding="utf-8")
+                        else:
+                            return _generation_validation_failure(state, ValueError("Deterministic scenario repair failed preflight: " + " ".join(remaining)), llm_calls, persisted_calls, raw_path)
                     else:
-                        return _generation_validation_failure(state, ValueError("Deterministic scenario repair failed preflight: " + " ".join(remaining)), llm_calls, persisted_calls, raw_path)
+                        return _generation_validation_failure(state, second_error, llm_calls, persisted_calls, raw_path)
                 else:
                     return _generation_validation_failure(state, second_error, llm_calls, persisted_calls, raw_path)
-            else:
-                return _generation_validation_failure(state, second_error, llm_calls, persisted_calls, raw_path)
     if previous_code and previous_execution and not full_suite_repair:
         code = _merge_retry_tests(
             previous_code,
@@ -1518,7 +1726,7 @@ def generate_node(state: dict[str, Any]) -> dict[str, Any]:
         status="completed", inputs={"generation_mode": mode, "scenario_count": len(state.get("analysis_plan", {}).get("test_plan", [])),
                                      "repair_targets": repair_targets, "passing_tests_preserved": passing_names,
                                      "uncovered_files": len(state.get("uncovered_details", []))},
-        tools_used=["Ollama code generation", "AST syntax/import/name validation", "pytest history and coverage feedback", *(["AST source-proven direct-exception branch synthesis"] if deterministic_plan_repair_applied else [])],
+        tools_used=["configured LLM test generation", "AST syntax/import/name validation", "pytest history and coverage feedback", *(["AST source-proven direct-exception branch synthesis"] if deterministic_plan_repair_applied else [])],
         actions=["Built iteration-specific prompt from analyst plan and critic/executor evidence", "Removed conflicting generated fixture definitions and reused project fixtures: " + ", ".join(sorted(fixture_reuse)) if fixture_reuse else "Validated generated module without fixture conflicts", "Preserved passing tests and replaced only targeted failures" if previous_code else "Created initial generated suite", *(["Preserved model tests and appended a deterministic exception test for the uncovered analyst branch after the model repeated an off-plan candidate"] if deterministic_plan_repair_applied else [])],
         output_summary={"test_count": test_count, "test_types": generated_types, "test_file": str(iteration_file), "response_artifact": str(raw_path), "generation_seconds": generation_duration, "project_fixtures_reused": sorted(fixture_reuse), "candidate_fingerprint": candidate_fingerprint, "duplicate_of_evaluated_candidate": bool(repeated_without_new_evidence)},
         messages=[{"to": "validation", "type": "candidate_test_suite", "path": str(iteration_file), "test_count": test_count}],
@@ -1611,25 +1819,9 @@ def _deterministic_plan_gaps(source: str, plan: dict[str, Any], intelligence: di
         if not matching:
             gaps.append(f"{scenario.get('scenario_id', scenario.get('target'))}: generated tests do not call the planned target {scenario.get('target')}.")
             continue
-        try:
-            signature_node = ast.parse(f"def {declaration.get('signature')}: pass").body[0]
-            parameter_names = [arg.arg for arg in (*signature_node.args.posonlyargs, *signature_node.args.args)]
-            if parameter_names and parameter_names[0] in {"self", "cls"}:
-                parameter_names = parameter_names[1:]
-        except (SyntaxError, TypeError):
-            continue
-        concrete = []
-        for call in matching:
-            values: dict[str, Any] = {}
-            try:
-                values.update({name: ast.literal_eval(value) for name, value in zip(parameter_names, call.args)})
-                values.update({item.arg: ast.literal_eval(item.value) for item in call.keywords if item.arg})
-            except (ValueError, TypeError):
-                continue
-            if all(name in values for name in inputs):
-                concrete.append(values)
-        if concrete and not any(all(sample.get(key) == value for key, value in inputs.items()) for sample in concrete):
-            gaps.append(f"{scenario.get('scenario_id', scenario.get('target'))}: target is called, but no literal call exercises planned inputs {inputs!r}.")
+        # The plan's sample inputs are guidance, not an AST-shape contract.
+        # Parametrization, fixture values, computed expressions and wrappers
+        # are validated by the actual pytest behavior and coverage evidence.
     return gaps
 
 
@@ -1763,7 +1955,7 @@ def _generation_validation_failure(state: dict[str, Any], error: Exception, llm_
         agent="generator", role="Generate and validate an isolated pytest suite",
         iteration=int(state.get("iteration", 0)), status="partial",
         inputs={"generation_mode": state.get("generation_mode", "initial"), "existing_test_names": state.get("existing_test_names", [])},
-        tools_used=["Ollama code generation", "AST syntax/import/name validation"],
+        tools_used=["configured LLM test generation", "AST syntax/import/name validation"],
         actions=["Rejected invalid model output", "Forwarded the validation diagnostic to the critic for a targeted retry"],
         output_summary={"generation_status": "invalid_output", "error": message, "response_artifact": str(raw_path)},
         messages=[{"to": "critic", "type": "generation_validation_failure", "error": message}],
@@ -1785,6 +1977,34 @@ def execute_node(state: dict[str, Any]) -> dict[str, Any]:
     repair_attempt = int(state.get("repair_attempt", 0))
     iteration_dir = f"iteration-{state.get('iteration', 0)}" + (f"-repair-{repair_attempt}" if repair_attempt else "")
     result = run_in_docker(state["project_path"], Path(state["run_dir"]) / iteration_dir, state["generated_tests"], timeout_seconds=execution_timeout, image=state.get("docker_image", "smarttest-runner:latest"))
+    regression_evidence = None
+    fixed_project = state.get("benchmark_regression_project_path")
+    if fixed_project:
+        buggy_result = result
+        fixed_result = run_in_docker(
+            fixed_project, Path(state["run_dir"]) / f"{iteration_dir}-fixed",
+            state["generated_tests"], timeout_seconds=execution_timeout,
+            image=state.get("docker_image", "smarttest-runner:latest"),
+        )
+        buggy_failed = {
+            failure.get("name") for failure in buggy_result.get("test_failures", [])
+            if failure.get("outcome") in {"failure", "failed"}
+            and failure.get("name") in set(buggy_result.get("generated_failed_tests", []))
+        }
+        fixed_passed = set(fixed_result.get("generated_passed_tests", []))
+        detected = sorted(buggy_failed & fixed_passed)
+        fields = ("execution_status", "exit_code", "collected", "passed", "failed", "errors", "generated_passed_tests", "generated_failed_tests", "coverage")
+        regression_evidence = {
+            "protocol": "same generated suite on buggy base and fixed commit; reference patch withheld from agents",
+            "buggy": {key: buggy_result.get(key) for key in fields},
+            "fixed": {key: fixed_result.get(key) for key in fields},
+            "detected_regression_tests": detected,
+            "detection_success": bool(detected),
+        }
+        # Validity/coverage are measured on the fixed tree. Failing an
+        # assertion on the buggy tree is expected positive regression evidence.
+        result = fixed_result
+        result["regression_evidence"] = regression_evidence
     output = result.pop("output", "")
     if result.get("exit_code") and not result.get("test_failures"):
         result["runner_diagnostic"] = output[-4000:]
@@ -1894,12 +2114,14 @@ def execute_node(state: dict[str, Any]) -> dict[str, Any]:
             from experiments.generic_mutation import run_mutation_testing
 
             mutation_results = run_mutation_testing(
-                state["project_path"], state.get("generated_tests", ""),
+                state.get("benchmark_regression_project_path") or state["project_path"],
+                state.get("generated_tests", ""),
                 Path(state["run_dir"]) / f"iteration-{state.get('iteration', 0)}" / "mutation",
                 image=state.get("docker_image", "smarttest-runner:latest"),
                 timeout_seconds=int(state.get("timeout_seconds", 120)),
                 max_mutants=int(state.get("max_mutants", 20)),
                 baseline_clean=int((state.get("baseline_results") or {}).get("exit_code", 1)) == 0,
+                compare_baseline=bool(state.get("mutation_compare_baseline", False)),
             )
         except Exception as mutation_error:  # Mutation is diagnostic; preserve ordinary test execution.
             mutation_results = {"status": "error", "reason": f"{type(mutation_error).__name__}: {mutation_error}", "mutants": []}
@@ -1920,6 +2142,8 @@ def execute_node(state: dict[str, Any]) -> dict[str, Any]:
     return {
         "execution_result": result,
         "mutation_results": mutation_results,
+        "benchmark_regression_evidence": regression_evidence or state.get("benchmark_regression_evidence"),
+        "regression_detection_missing": bool(fixed_project and not (regression_evidence or {}).get("detection_success")),
         "execution_results": result,
         "detailed_failures": detailed_failures,
         "coverage_after": coverage.get("totals", {}).get("percent_covered"),
@@ -1964,9 +2188,7 @@ def _assertion_quality_metrics(tests: list[ast.FunctionDef | ast.AsyncFunctionDe
     weak = 0
     for node in assertions:
         expression = node.test
-        if isinstance(expression, ast.Constant) and expression.value is True:
-            weak += 1
-        elif isinstance(expression, ast.Compare) and all(isinstance(part, ast.Constant)
+        if isinstance(expression, ast.Constant) and expression.value is True or isinstance(expression, ast.Compare) and all(isinstance(part, ast.Constant)
                                                         for part in [expression.left, *expression.comparators]):
             weak += 1
     strong = max(0, len(assertions) - weak)
@@ -2053,6 +2275,7 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
     critic_repair_targets: list[str] = []
     semantic_unsupported: list[dict[str, Any]] = []
     semantic_dimensions: dict[str, float] = {}
+    semantic_dimension_justifications: dict[str, str] = {}
     semantic_method = "unavailable"
     parsed_critic: dict[str, Any] = {}
     validated_analyst_feedback: list[str] = []
@@ -2074,12 +2297,37 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
     execution_evidence["baseline_failures"] = (state.get("baseline_results") or {}).get("test_failures", [])[:8]
     execution_evidence["generated_tests_reproducing_baseline_failures"] = known_baseline_reproductions
     execution_evidence["mutation_results"] = state.get("mutation_results", {"status": "not_run"})
+    critic_profile = agent_profile("critic", state)
     critic_prompt = build_generic_critic_prompt(
         source=state.get("source_context", ""), task_context=(state.get("task_context", "") + "\nEXISTING PROJECT TESTS AND FIXTURE DEFINITIONS (use these to assess independence and already-covered scenarios):\n" + str(state.get("existing_tests_context", ""))[:3500]),
         tests=code, execution=execution_evidence, analysis_plan=state.get("analysis_plan", {}),
         iteration=int(state.get("iteration", 0)), history=state.get("iteration_history", []),
         project_intelligence=state.get("project_intelligence_context", ""),
+        require_test_markers=bool(state.get("require_test_type_markers", False)),
+        context_limits={key: int(critic_profile[f"{key}_chars"]) for key in ("source", "task", "tests", "execution", "intelligence", "history")},
     )
+    critic_prompt, critic_prompt_meta = configure_prompt(critic_prompt, "critic", critic_profile)
+    mutation_result = state.get("mutation_results") or {}
+    mutation_repair_targets = [
+        f"{item.get('file')} mutation {item.get('mutation')}"
+        for item in mutation_result.get("mutants", [])
+        if item.get("incremental_status") == "survived"
+    ]
+    for item in mutation_repair_targets[:8]:
+        feedback.append(
+            "Mutation-testing gap: the reference suite and this candidate both pass a mutated source version ("
+            + item + "). Add a test with an assertion that distinguishes the mutant; retain all current passing tests."
+        )
+    regression_evidence = state.get("benchmark_regression_evidence") or execution.get("regression_evidence")
+    confirmed_regression_tests = set((regression_evidence or {}).get("detected_regression_tests", []))
+    regression_critic_conflicts: list[dict[str, Any]] = []
+    if regression_evidence:
+        critic_prompt += (
+            "\n\nSWE-BENCH REGRESSION ORACLE (evaluator evidence; the gold patch is withheld):\n"
+            + json.dumps(regression_evidence, ensure_ascii=False)[:4500]
+            + "\nA generated test that fails by assertion on the buggy revision and passes on the fixed revision is a correct regression test, not a test defect. "
+              "A test that fails on both revisions is not confirmed as a regression test."
+        )
     run_dir = state.get("run_dir")
     if run_dir:
         prompt_dir = Path(run_dir) / "prompts"
@@ -2089,19 +2337,27 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
         max_calls = int(state.get("max_llm_calls", max(8, int(state.get("max_iterations", 2)) * 8)))
         if execution.get("execution_status") == "generation_error" or not tests:
             raise RuntimeError("Semantic critique skipped because no valid generated test candidate was executed; deterministic validation diagnostics are retained.")
+        if ("generated_passed_tests" in execution and not execution.get("generated_passed_tests")
+                and generated_failed > 0):
+            raise RuntimeError("Semantic critique skipped because every generated test failed; exact pytest evidence already supplies the repair targets.")
         if execution.get("execution_status") in {"collection_error", "environment_error", "timeout", "runner_error"}:
             raise RuntimeError("Semantic critique skipped because pytest collection or the execution environment did not produce a valid behavioral run; deterministic diagnostics route recovery.")
         if int(state.get("llm_calls", 0)) >= max_calls:
             raise RuntimeError(f"LLM call budget exhausted ({max_calls}) before critique.")
         critic_llm_attempted = True
-        persisted_calls = _record_llm_call(state.get("run_dir", "."), "critic", int(state.get("iteration", 0)), prompt_chars=len(critic_prompt), max_output_tokens=650)
+        persisted_calls = _record_llm_call(state.get("run_dir", "."), "critic", int(state.get("iteration", 0)), prompt_chars=len(critic_prompt), max_output_tokens=int(critic_profile["max_output_tokens"]))
         critic_llm_call_count += 1
         raw = _timed_llm_call(ask_llm_json,
             critic_prompt,
             run_dir=state.get("run_dir", "."), call_number=persisted_calls,
-            timeout_seconds=_bounded_llm_timeout(state, max(10, int(state.get("llm_timeout_seconds", 180)))),
-            wall_timeout_seconds=_bounded_llm_timeout(state, max(10, int(state.get("llm_timeout_seconds", 180)))) + 30,
-            max_output_tokens=650,
+            timeout_seconds=_bounded_llm_timeout(state, max(10, int(critic_profile["timeout_seconds"]))),
+            wall_timeout_seconds=_bounded_llm_timeout(state, max(10, int(critic_profile["timeout_seconds"]))),
+            max_output_tokens=int(critic_profile["max_output_tokens"]), model_name=critic_profile["model"],
+            num_ctx=critic_profile["num_ctx"], num_thread=critic_profile["num_thread"], keep_alive=critic_profile["keep_alive"],
+            provider=critic_profile["provider"], base_url=critic_profile["base_url"], api_key_env=critic_profile["api_key_env"], api_key_ref=critic_profile.get("api_key_ref"), temperature=critic_profile["temperature"], top_p=critic_profile.get("top_p"),
+            provider_status_callback=_provider_status_callback(state, "critic"),
+            reasoning_effort=critic_profile.get("reasoning_effort"),
+            json_schema=critic_response_json_schema(),
         )
         if run_dir:
             (Path(run_dir) / f"critic_response_iteration-{state.get('iteration', 0)}.txt").write_text(raw, encoding="utf-8")
@@ -2109,9 +2365,10 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
             parsed_critic = validate_critic_response(raw, code, execution_evidence, source_context=state.get("source_context", ""))
         except (ValueError, json.JSONDecodeError) as first_validation_error:
             critic_retry_error = f"{type(first_validation_error).__name__}: {first_validation_error}"
-            if persisted_calls < max_calls:
+            if persisted_calls < max_calls and os.getenv("SMARTTEST_CRITIC_JSON_REPAIR", "0").lower() in {"1", "true", "yes"}:
                 repair_schema = (
-                    '{"score":0,"dimensions":{"contract":0,"assertions":0,"edge_cases":0,"independence":0},'
+                    '{"dimensions":{"contract":0,"assertions":0,"edge_cases":0,"independence":0},'
+                    '"dimension_justifications":{"contract":"...","assertions":"...","edge_cases":"...","independence":"..."},'
                     '"issues":[{"test_name":"exact test name or test suite","severity":"critical|major|minor",'
                     '"category":"test_defect|source_defect|environment_defect|contract_uncertainty",'
                     '"evidence":"exact text from supplied code or execution evidence","reason":"short factual reason",'
@@ -2121,25 +2378,39 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
                 repair_prompt = (
                     "Correct your previous critic response, which failed validation: " + critic_retry_error + "\n"
                     "Return exactly one JSON object matching this required schema; include every key and use only the "
-                    "four dimension names shown. Each dimension is an integer from 0 to 25 and score is their sum. "
-                    "Use at most one concise, evidence-grounded issue; use an empty issues list when no defect is proved. Keep all summary and strategy text short. Do not include markdown or prose.\n"
+                    "four dimension names shown. Include a short evidence-grounded `dimension_justifications` entry for each. Each dimension is an integer from 0 to 25; do not return an aggregate score because Python computes the sum. "
+                    "Use at most one concise, evidence-grounded issue; use an empty issues list when no defect is proved. "
+                    "For every dimension below 10, cite the exact missing behavior or concrete defect in issues; otherwise score the demonstrated quality fairly. "
+                    "Never tell the generator to duplicate or include a pre-existing/reference test. Keep all text short. Do not include markdown or prose.\n"
                     "REQUIRED JSON SHAPE:\n" + repair_schema + "\n\n"
                     "Distinguish failures in generated tests from pre-existing project test/source/environment failures. "
+                    "Existing and reference tests are context only; never score their absence from GENERATED TESTS as a defect. "
                     "Never direct the generator to change existing tests or production code.\n"
+                    "SOURCE CONTRACT:\n" + str(state.get("source_context", ""))[:2500] + "\n\n"
+                    "TASK / SPECIFICATION:\n" + str(state.get("task_context", ""))[:1800] + "\n\n"
+                    "EXISTING REFERENCE TESTS (do not ask to copy these):\n" + str(state.get("existing_tests_context", ""))[:1800] + "\n\n"
+                    "ANALYST PLAN:\n" + json.dumps(state.get("analysis_plan", {}), ensure_ascii=False)[:1800] + "\n\n"
                     "GENERATED TESTS:\n" + code[:2_500] + "\n\n"
                     "EXECUTION AND BASELINE EVIDENCE:\n"
                     + json.dumps(execution_evidence, ensure_ascii=False)[:5_000]
                 )
+                critic_repair_profile = agent_profile("critic_json_repair", state)
+                repair_prompt, _ = configure_prompt(repair_prompt, "critic_json_repair", critic_repair_profile)
                 if run_dir:
                     (Path(run_dir) / f"prompts/critic_repair_iteration-{state.get('iteration', 0)}.txt").write_text(repair_prompt, encoding="utf-8")
-                persisted_calls = _record_llm_call(state.get("run_dir", "."), "critic_json_repair", int(state.get("iteration", 0)), prompt_chars=len(repair_prompt), max_output_tokens=450)
+                persisted_calls = _record_llm_call(state.get("run_dir", "."), "critic_json_repair", int(state.get("iteration", 0)), prompt_chars=len(repair_prompt), max_output_tokens=int(critic_repair_profile["max_output_tokens"]))
                 critic_llm_call_count += 1
                 raw = _timed_llm_call(ask_llm_json,
                     repair_prompt,
                     run_dir=state.get("run_dir", "."), call_number=persisted_calls,
-                    timeout_seconds=_bounded_repair_timeout(state),
-                    wall_timeout_seconds=_bounded_repair_timeout(state) + 10,
-                    max_output_tokens=450,
+                    timeout_seconds=_bounded_repair_timeout(state, int(critic_repair_profile["timeout_seconds"])),
+                    wall_timeout_seconds=_bounded_repair_timeout(state, int(critic_repair_profile["timeout_seconds"])),
+                    max_output_tokens=int(critic_repair_profile["max_output_tokens"]), model_name=critic_repair_profile["model"],
+                    num_ctx=critic_repair_profile["num_ctx"], num_thread=critic_repair_profile["num_thread"], keep_alive=critic_repair_profile["keep_alive"],
+                    provider=critic_repair_profile["provider"], base_url=critic_repair_profile["base_url"], api_key_env=critic_repair_profile["api_key_env"], api_key_ref=critic_repair_profile.get("api_key_ref"), temperature=critic_repair_profile["temperature"], top_p=critic_repair_profile.get("top_p"),
+                    provider_status_callback=_provider_status_callback(state, "critic"),
+                    reasoning_effort=critic_repair_profile.get("reasoning_effort"),
+                    json_schema=critic_response_json_schema(),
                 )
                 if run_dir:
                     (Path(run_dir) / f"critic_response_iteration-{state.get('iteration', 0)}_repair.json").write_text(raw, encoding="utf-8")
@@ -2151,6 +2422,11 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
             original_independence = parsed_critic["dimensions"]["independence"]
             parsed_critic["dimensions"]["independence"] = measured_independence
             parsed_critic["score"] = round(sum(parsed_critic["dimensions"].values()), 2)
+            parsed_critic.setdefault("dimension_justifications", {})["independence"] = (
+                "Python AST checks found no cross-test calls, mutable module globals, or non-function-scoped shared fixtures."
+                if measured_independence == 25 else
+                "Python AST/fixture-scope checks found a concrete shared-state or dependency risk."
+            )
             parsed_critic["independence_validation"] = {
                 "reported": original_independence,
                 "deterministic": measured_independence,
@@ -2158,6 +2434,15 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
                 "method": "AST cross-test dependency/global-state scan and pytest fixture-scope inspection",
             }
         semantic_score = parsed_critic["score"]
+        regression_critic_conflicts = [
+            issue for issue in [*parsed_critic.get("issues", []), *parsed_critic.get("refuted_issues", []), *parsed_critic.get("unsupported_issues", [])]
+            if issue.get("test_name") in confirmed_regression_tests
+            and issue.get("category", "test_defect") == "test_defect"
+        ]
+        if regression_critic_conflicts:
+            feedback.append(
+                "The regression oracle confirms that one or more tests fail on the buggy revision and pass on the fixed revision; contradictory Critic test-defect labels were not routed as repairs."
+            )
         for issue in parsed_critic.get("issues", []):
             if issue.get("test_name") in known_baseline_reproductions:
                 issue["reason"] += " An exception signature also appears in the baseline; this alone does not prove a project source defect. Compare the traceback frames and contract evidence."
@@ -2176,18 +2461,21 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
             if issue.get("test_name") in {test.name for test in tests}
             and issue.get("category", "test_defect") == "test_defect"
             and issue.get("severity") in {"critical", "major"}
+            and issue.get("test_name") not in confirmed_regression_tests
         })
         semantic_dimensions = parsed_critic["dimensions"]
+        semantic_dimension_justifications = parsed_critic.get("dimension_justifications", {})
         semantic_issues = [
             f"{issue['severity']} issue in {issue['test_name']} ({issue.get('category', 'review')}): {issue['reason']} Fix: {issue['suggestion']} Evidence: {issue['evidence']}"
             for issue in parsed_critic["issues"][:8]
         ]
-        semantic_method = "Ollama review of test code and execution evidence plus deterministic pytest/AST findings"
+        semantic_method = "LLM review of test code and execution evidence plus deterministic pytest/AST findings"
         generated_test_names = {test.name for test in tests}
         generator_findings = [
             issue for issue in parsed_critic.get("issues", [])
             if issue.get("test_name") in generated_test_names and issue.get("category") == "test_defect"
             and issue.get("test_name") not in unrepairable_generated
+            and issue.get("test_name") not in confirmed_regression_tests
         ]
         # Structured, grounded issues drive routing; free-form instructions
         # are retained for audit but never become an unscoped repair command.
@@ -2213,7 +2501,7 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
         semantic_method = (
             f"Deterministic pytest/AST critique; semantic LLM skipped: {error}"
             if not critic_llm_attempted else
-            f"Ollama critic unavailable or schema-invalid: {type(error).__name__}; objective diagnostics retained"
+            f"LLM Critic unavailable or schema-invalid: {type(error).__name__}; objective diagnostics retained"
         )
     critic_duration = round(time.perf_counter() - critic_started, 3)
     score = round(0.25 * semantic_score + 0.75 * heuristic_score, 2) if semantic_score is not None else heuristic_score
@@ -2223,7 +2511,7 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
     threshold = float(state.get("min_quality_score", 70))
     if score < threshold:
         feedback.append(f"Combined quality score {score:.1f} is below the required {threshold:.1f}.")
-    semantic_threshold = float(state.get("min_semantic_score", 50.0))
+    semantic_threshold = float(state.get("min_semantic_score", state.get("min_quality_score", 70.0)))
     if semantic_score is not None and semantic_score < semantic_threshold:
         feedback.append(
             f"Semantic Critic score {semantic_score:.1f} is below the minimum {semantic_threshold:.1f}; "
@@ -2237,9 +2525,14 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
         (before is None or after is None or float(after) >= float(before))
         and (branch_before is None or branch_after is None or float(branch_after) >= float(branch_before))
     )
+    if regression_evidence:
+        # Base and fixed commits may have different executable lines, so a
+        # percentage delta across those source revisions is descriptive only.
+        coverage_not_regressed = True
     if not coverage_not_regressed:
         feedback.append(f"Line/branch coverage regressed (lines {before}% → {after}%, branches {branch_before}% → {branch_after}%); add tests to retain baseline coverage.")
     coverage_saturated = bool(state.get("coverage_saturated"))
+    regression_target_met = bool(regression_evidence and regression_evidence.get("detection_success"))
     coverage_available = bool(state.get("coverage_available"))
     line_improved = before is not None and after is not None and float(after) > float(before) + 0.001
     branch_improved = branch_before is not None and branch_after is not None and float(branch_after) > float(branch_before) + 0.001
@@ -2256,16 +2549,18 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
         coverage_status = "gain_unvalidated"
     else:
         coverage_status = "no_improvement"
-        feedback.append(
-            f"Coverage did not increase from {before}% lines / {branch_before}% branches. "
-            "Target the remaining uncovered lines and branches in the next iteration."
-        )
+        if not regression_target_met and not coverage_saturated:
+            feedback.append(
+                f"Coverage did not increase from {before}% lines / {branch_before}% branches. "
+                "Target the remaining uncovered lines and branches in the next iteration."
+            )
     # Minor opportunities are feedback, not defects that reject a passing suite.
     critic_blockers = [
         f"{issue.get('test_name')}: {issue.get('reason')}"
         for issue in parsed_critic.get("issues", [])
         if issue.get("severity") in {"critical", "major"}
         and issue.get("category") in {"test_defect", "source_defect", "environment_defect"}
+        and not (issue.get("test_name") in confirmed_regression_tests and issue.get("category") == "test_defect")
     ]
     if test_type_error:
         critic_blockers.append(test_type_error)
@@ -2276,18 +2571,49 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
         issue for issue in [*parsed_critic.get("refuted_issues", []), *parsed_critic.get("unsupported_issues", [])]
         if issue.get("severity") in {"critical", "major"}
         and issue.get("test_name") in passed_generated_names
+        and issue.get("test_name") not in confirmed_regression_tests
     ]
     critic_score_conflict = bool(
         semantic_score is not None
-        and semantic_score < float(state.get("min_semantic_score", 50.0))
+        and semantic_score < semantic_threshold
         and execution.get("exit_code") == 0
         and generated_failed == 0
         and unresolved_critical_claims
     )
-    critic_uncertain = bool(parsed_critic.get("uncertain_issues") or critic_score_conflict)
+    unsupported_low_score = bool(
+        semantic_score is not None
+        and semantic_score < semantic_threshold
+        and execution.get("exit_code") == 0
+        and generated_failed == 0
+        and not parsed_critic.get("issues")
+    )
+    if unsupported_low_score:
+        critic_score_conflict = True
+        unresolved_critical_claims.append({
+            "test_name": "semantic score",
+            "severity": "major",
+            "category": "contract_uncertainty",
+            "evidence": "Passing generated tests have no grounded Critic issue explaining the below-threshold semantic score.",
+            "reason": "The score is not auditable from a concrete finding.",
+            "suggestion": "Request a grounded human review or a new evidence-backed assessment.",
+        })
+    unresolved_uncertainties = [
+        issue for issue in parsed_critic.get("uncertain_issues", [])
+        if issue.get("test_name") not in confirmed_regression_tests
+    ]
+    score_contract_invalid = not parsed_critic.get("score_consistent", True)
+    if score_contract_invalid:
+        feedback.append(
+            "Critic score contradicts the sum of its rubric dimensions; the semantic result is retained for audit but cannot support automatic acceptance."
+        )
+    regression_score_uncertain = bool(
+        regression_evidence and regression_evidence.get("detection_success")
+        and semantic_score is not None and semantic_score < semantic_threshold
+    )
+    critic_uncertain = bool(unresolved_uncertainties or critic_score_conflict or regression_score_uncertain or score_contract_invalid)
     if critic_score_conflict:
         feedback.append(
-            "Critic score conflicts with verified tests: one or more critical/major claims about passing tests were refuted or could not be grounded in the supplied evidence. "
+            "Critic score conflicts with verified tests: one or more critical/major claims about passing tests were refuted, or the below-threshold score has no grounded issue explaining it. "
             "The candidate is not accepted or rejected automatically; human review is required."
         )
     if critic_uncertain:
@@ -2296,9 +2622,18 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
     candidate_evaluated = bool(tests) and execution_status not in {
         "generation_error", "collection_error", "environment_error", "timeout", "runner_error",
     } and (generated_passed + generated_failed > 0 or execution_status in {"passed", "completed_with_failures"})
+    if candidate_evaluated and critic_llm_attempted and semantic_score is None:
+        critic_uncertain = True
+        feedback.append("Semantic assessment failed or returned an invalid contract; candidate relevance is uncertain and requires review.")
     accepted = (execution.get("exit_code") == 0 and candidate_evaluated and score >= threshold
                 and semantic_score is not None and semantic_score >= semantic_threshold
-                and coverage_not_regressed and coverage_goal_met and not critic_blockers and not critic_uncertain)
+                and coverage_not_regressed and (coverage_goal_met or regression_target_met)
+                and not critic_blockers and not critic_uncertain)
+    if regression_evidence:
+        regression_detected = bool(regression_evidence.get("detection_success"))
+        if not regression_detected:
+            accepted = False
+            feedback.append("Aucun test généré ne distingue encore la révision défectueuse de la révision corrigée; ajoute un test de régression fondé sur le ticket.")
     if semantic_score is None:
         feedback.append("Semantic critique was unavailable; deterministic execution diagnostics were retained for the next generation.")
     generated_names = set(execution.get("generated_failed_tests", []))
@@ -2306,7 +2641,7 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
         execution=execution,
         baseline=state.get("baseline_results") or {},
         critic_issues=(
-            parsed_critic.get("issues", [])
+            [issue for issue in parsed_critic.get("issues", []) if issue.get("test_name") not in confirmed_regression_tests]
             if semantic_score is not None and not critic_schema_error else []
         ),
         previous=state.get("problem_ledger", []),
@@ -2365,18 +2700,24 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
         for issue in parsed_critic.get("issues", [])
         if issue.get("category") == "test_defect"
         and issue.get("test_name") not in unrepairable_generated
+        and issue.get("test_name") not in confirmed_regression_tests
         and issue.get("severity") in {"critical", "major"}
     ]
     handoff_feedback.extend(generator_semantic_issues)
     if len(tests) == 0:
         handoff_feedback.append("No generated test functions were validated; produce new tests from the analyst plan.")
-    if not coverage_goal_met and state.get("coverage_available"):
+    if not coverage_goal_met and state.get("coverage_available") and not regression_target_met:
         handoff_feedback.append("Add tests only for the remaining uncovered source lines/branches in the analyst plan; coverage data is not itself a behavior oracle.")
     effective_generator_feedback = generator_semantic_issues
+    effective_generator_feedback.extend(
+        message for message in feedback if message.startswith("Mutation-testing gap:")
+    )
     baseline_has_failures = bool((state.get("baseline_results") or {}).get("test_failures"))
     effective_analyst_feedback = validated_analyst_feedback if semantic_score is not None and not baseline_has_failures else []
-    if effective_generator_feedback:
+    if generator_semantic_issues:
         effective_next_strategy = "Repair only the named, evidence-supported generated-test defects."
+    elif mutation_repair_targets:
+        effective_next_strategy = "Add a minimal assertion for each observed surviving source mutant; preserve passing tests."
     elif actionable_generated_names:
         effective_next_strategy = "Repair the failed generated tests identified by pytest evidence."
     elif effective_analyst_feedback:
@@ -2385,7 +2726,7 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
         effective_next_strategy = "No repair routed: the Critic recommendations were contradicted by source or test evidence."
     else:
         effective_next_strategy = "No targeted repair is supported by the current evidence."
-    result = validate_critic_assessment({"score": score, "assessment_status": "uncertain" if critic_uncertain else "evaluated" if candidate_evaluated else "not_evaluated_no_valid_suite", "heuristic_score": heuristic_score, "raw_heuristic_score": raw_heuristic_score, "semantic_score": semantic_score, "semantic_minimum_score": semantic_threshold, "semantic_dimensions": semantic_dimensions, "semantic_independence_validation": parsed_critic.get("independence_validation"), "semantic_unsupported_issues": semantic_unsupported, "semantic_refuted_issues": parsed_critic.get("refuted_issues", []), "semantic_uncertain_issues": parsed_critic.get("uncertain_issues", []), "critic_evidence_conflict": {"requires_human_review": critic_score_conflict, "unresolved_claims": unresolved_critical_claims}, "critic_schema_error": critic_schema_error, "critic_retry_error": critic_retry_error, "accepted": accepted, "test_functions": len(tests), "assertions": assertions, **assertion_metrics, "generated_tests_passed": generated_passed, "generated_tests_failed": generated_failed, "generated_passed_tests": execution.get("generated_passed_tests", []), "generated_failed_tests": execution.get("generated_failed_tests", []), "execution_pass_rate": round(100 * executed_ratio, 2), "generated_execution_pass_rate": generated_execution_rate, "line_coverage": ((execution.get("coverage") or {}).get("totals") or {}).get("percent_covered"), "branch_coverage": ((execution.get("coverage") or {}).get("totals") or {}).get("percent_branches_covered"), "mutation_status": (state.get("mutation_results") or {}).get("status", "not_run"), "mutation_score": (state.get("mutation_results") or {}).get("mutation_score"), "mutation_killed": (state.get("mutation_results") or {}).get("killed"), "mutation_survived": (state.get("mutation_results") or {}).get("survived"), "coverage_status": coverage_status, "coverage_goal_met": coverage_goal_met, "coverage_improved": coverage_improved, "feedback": feedback, "feedback_for_generator": effective_generator_feedback, "feedback_for_analyst": effective_analyst_feedback, "next_iteration_strategy": effective_next_strategy, "issues": parsed_critic.get("issues", []), "method": semantic_method, "duration_seconds": critic_duration})
+    result = validate_critic_assessment({"score": score, "assessment_status": "uncertain" if critic_uncertain else "evaluated" if candidate_evaluated else "not_evaluated_no_valid_suite", "heuristic_score": heuristic_score, "raw_heuristic_score": raw_heuristic_score, "semantic_score": semantic_score, "semantic_minimum_score": semantic_threshold, "critic_reported_score": parsed_critic.get("reported_score"), "semantic_score_consistent": parsed_critic.get("score_consistent"), "semantic_dimensions": semantic_dimensions, "semantic_dimension_justifications": semantic_dimension_justifications, "semantic_independence_validation": parsed_critic.get("independence_validation"), "semantic_unsupported_issues": semantic_unsupported, "semantic_refuted_issues": parsed_critic.get("refuted_issues", []), "regression_confirmed_critic_conflicts": regression_critic_conflicts, "semantic_uncertain_issues": parsed_critic.get("uncertain_issues", []), "critic_evidence_conflict": {"requires_human_review": critic_score_conflict, "unresolved_claims": unresolved_critical_claims}, "critic_schema_error": critic_schema_error, "critic_retry_error": critic_retry_error, "accepted": accepted, "test_functions": len(tests), "assertions": assertions, **assertion_metrics, "generated_tests_passed": generated_passed, "generated_tests_failed": generated_failed, "generated_passed_tests": execution.get("generated_passed_tests", []), "generated_failed_tests": execution.get("generated_failed_tests", []), "execution_pass_rate": round(100 * executed_ratio, 2), "generated_execution_pass_rate": generated_execution_rate, "line_coverage": ((execution.get("coverage") or {}).get("totals") or {}).get("percent_covered"), "branch_coverage": ((execution.get("coverage") or {}).get("totals") or {}).get("percent_branches_covered"), "mutation_status": (state.get("mutation_results") or {}).get("status", "not_run"), "mutation_score": (state.get("mutation_results") or {}).get("mutation_score"), "mutation_killed": (state.get("mutation_results") or {}).get("killed"), "mutation_survived": (state.get("mutation_results") or {}).get("survived"), "coverage_status": coverage_status, "coverage_goal_met": coverage_goal_met, "coverage_improved": coverage_improved, "coverage_comparison_interpretable": not bool(regression_evidence), "regression_target_met": regression_target_met, "feedback": feedback, "feedback_for_generator": effective_generator_feedback, "feedback_for_analyst": effective_analyst_feedback, "next_iteration_strategy": effective_next_strategy, "issues": parsed_critic.get("issues", []), "method": semantic_method, "duration_seconds": critic_duration})
     candidate = {
         "iteration": int(state.get("iteration", 0)) + 1,
         "generated_tests": code,
@@ -2443,7 +2784,7 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
         inputs={"test_count": len(tests), "execution_status": iteration_record["execution_status"],
                 "failure_count": len(execution.get("detailed_failure_reports", execution.get("test_failures", []))),
                 "uncovered_files": len(state.get("uncovered_details", []))},
-        tools_used=["AST assertion/redundancy inspection", "JUnit/pytest diagnostic review", "coverage comparison", "Ollama semantic review" if semantic_score is not None else "deterministic critic fallback"],
+        tools_used=["AST assertion/redundancy inspection", "JUnit/pytest diagnostic review", "coverage comparison", "LLM semantic review" if semantic_score is not None else "deterministic critic fallback"],
         actions=["Classified each grounded issue and distinguished execution from semantic evidence", "Selected test repair targets", "Set next-iteration strategy"],
         output_summary={"score": score, "semantic_score": semantic_score, "accepted": accepted,
                         "repair_targets": iteration_record["repair_targets"], "feedback_count": len(feedback),
@@ -2456,7 +2797,7 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
     run_dir = state.get("run_dir")
     if run_dir:
         (Path(run_dir) / "iteration_history.json").write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
-    return {"critic_result": result, "critic_feedback": "\n".join(handoff_feedback), "critic_feedback_structured": parsed_critic, "critic_repair_targets": critic_repair_targets, "actionable_generator_targets": sorted(actionable_generated_names | set(critic_repair_targets)), "critic_uncertain": critic_uncertain, "generator_feedback": handoff_feedback, "analyst_feedback": effective_analyst_feedback, "unresolved_issues": semantic_issues + [failure.get("recommendation", "") for failure in execution.get("detailed_failure_reports", [])], "problem_ledger": problem_ledger, "accepted": accepted, "best_candidate": best_candidate, "candidate_fingerprints": fingerprints, "stagnated": candidate_stagnated, "iteration_history": history, "current_iteration": int(state.get("iteration", 0)), "llm_calls": max(persisted_calls, int(state.get("llm_calls", 0)) + critic_llm_call_count), "agent_trace": trace.model_dump() if hasattr(trace, "model_dump") else trace.dict(), "agent_traces": [*state.get("agent_traces", []), trace.model_dump() if hasattr(trace, "model_dump") else trace.dict()], "stage": "criticized"}
+    return {"critic_result": result, "critic_feedback": "\n".join([*handoff_feedback, *[message for message in feedback if message.startswith("Mutation-testing gap:")]]), "critic_feedback_structured": parsed_critic, "critic_repair_targets": critic_repair_targets, "mutation_repair_targets": mutation_repair_targets, "actionable_generator_targets": sorted(actionable_generated_names | set(critic_repair_targets) | ({"mutation_survivor"} if mutation_repair_targets else set())), "critic_uncertain": critic_uncertain, "generator_feedback": handoff_feedback, "analyst_feedback": effective_analyst_feedback, "unresolved_issues": semantic_issues + [failure.get("recommendation", "") for failure in execution.get("detailed_failure_reports", [])], "problem_ledger": problem_ledger, "accepted": accepted, "best_candidate": best_candidate, "candidate_fingerprints": fingerprints, "stagnated": candidate_stagnated, "iteration_history": history, "current_iteration": int(state.get("iteration", 0)), "llm_calls": max(persisted_calls, int(state.get("llm_calls", 0)) + critic_llm_call_count), "agent_trace": trace.model_dump() if hasattr(trace, "model_dump") else trace.dict(), "agent_traces": [*state.get("agent_traces", []), trace.model_dump() if hasattr(trace, "model_dump") else trace.dict()], "stage": "criticized"}
 
 
 def finalize_node(state: dict[str, Any]) -> dict[str, Any]:
@@ -2540,11 +2881,24 @@ def finalize_node(state: dict[str, Any]) -> dict[str, Any]:
         run_outcome = "partially_improved"
     else:
         run_outcome = "not_validated"
+    profile_roles = ("analyst", "analyst_repair", "generator", "generator_repair", "critic", "critic_json_repair")
+    effective_agent_profiles = {}
+    for role in profile_roles:
+        try:
+            effective_agent_profiles[role] = agent_profile(role, state)
+        except (TypeError, ValueError):
+            continue
     report = {
         "run_id": state.get("run_id"), "project": state.get("project_info"), "adapter": state.get("adapter"),
         "status": status, "outcome": run_outcome,
         "candidate_evaluated": bool(critic and critic.get("assessment_status") in {"evaluated", "uncertain"}),
         "error": state.get("run_error"), "coverage_before": state.get("coverage_before"),
+        "error_attribution": state.get("run_blocker") or (
+            {"category": "workflow_error", "phase": state.get("stage"), "message": state.get("run_error")}
+            if state.get("run_error") else
+            {"category": "generation_validation", "phase": "generator_output_validation", "message": (execution or {}).get("failure_details") or "; ".join((execution or {}).get("generation_errors", []))}
+            if (execution or {}).get("execution_status") == "generation_error" else {}
+        ),
         "coverage_after": coverage_after, "branch_coverage_before": state.get("branch_coverage_before"),
         "branch_coverage_after": branch_after,
         "coverage_delta_percentage_points": round(float(coverage_after) - float(state["coverage_before"]), 2) if coverage_after is not None and state.get("coverage_before") is not None else None,
@@ -2577,10 +2931,10 @@ def finalize_node(state: dict[str, Any]) -> dict[str, Any]:
             "critic": "Review execution plus assertion relevance; route grounded feedback to generator and analyst.",
         },
         "agent_tools": {
-            "analyst": ["Python AST/source reader", "pytest/JUnit baseline reader", "line and branch coverage reader", "Ollama JSON planner with deterministic fallback"],
-            "generator": ["Ollama test generator", "project module/export index", "pytest fixture and existing-test context", "AST/symtable syntax, import, duplicate and name validation"],
+            "analyst": ["Python AST/source reader", "pytest/JUnit baseline reader", "line and branch coverage reader", "structured LLM planner with deterministic fallback"],
+            "generator": ["LLM test generator", "project module/export index", "pytest fixture and existing-test context", "AST/symtable syntax, import, duplicate and name validation"],
             "validation": ["dependency manifest/import scanner", "isolated Docker runner", "pytest collection/JUnit parser", "coverage.py", "timeout and runner diagnostics"],
-            "critic": ["deterministic execution and baseline-signature classifier", "AST assertion analysis", "Ollama JSON review with schema repair", "persistent problem ledger and targeted routing"],
+            "critic": ["deterministic execution and baseline-signature classifier", "AST assertion analysis", "structured LLM review with schema repair", "persistent problem ledger and targeted routing"],
         },
         "unresolved_issues": state.get("unresolved_issues", []),
         "problem_ledger": problem_ledger,
@@ -2611,6 +2965,13 @@ def finalize_node(state: dict[str, Any]) -> dict[str, Any]:
         "last_iteration_critic": state.get("critic_result"),
         "model": os.getenv("OLLAMA_MODEL", "qwen2.5-coder:7b"),
         "configuration": {
+            "llm_provider": os.getenv("SMARTTEST_LLM_PROVIDER", "ollama"),
+            "llm_base_url": os.getenv("SMARTTEST_LLM_BASE_URL", os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")),
+            "llm_api_key_env": os.getenv("SMARTTEST_LLM_API_KEY_ENV", "OPENAI_API_KEY"),
+            "llm_api_key_ref": os.getenv("SMARTTEST_LLM_API_KEY_REF"),
+            "llm_temperature": float(os.getenv("SMARTTEST_LLM_TEMPERATURE", "0")),
+            "llm_top_p": float(os.getenv("SMARTTEST_LLM_TOP_P")) if os.getenv("SMARTTEST_LLM_TOP_P") else None,
+            "llm_model": os.getenv("OLLAMA_MODEL", "qwen2.5-coder:7b"),
             "max_iterations": state.get("max_iterations"),
             "timeout_seconds": state.get("timeout_seconds"),
             "llm_timeout_seconds": state.get("llm_timeout_seconds"),
@@ -2618,6 +2979,8 @@ def finalize_node(state: dict[str, Any]) -> dict[str, Any]:
             "workflow_timeout_seconds": state.get("workflow_timeout_seconds"),
             "min_quality_score": state.get("min_quality_score"),
             "docker_image": state.get("docker_image"),
+            "agent_profiles": state.get("agent_profiles", {}),
+            "effective_agent_profiles": effective_agent_profiles,
         },
         "timings": {
             "generation_seconds": state.get("generation_duration_seconds"),

@@ -18,7 +18,7 @@ else:  # Pydantic v1 compatibility
             extra = "allow"
 
 
-class TestScenario(BaseModel):
+class TestScenario(_AllowExtra):
     scenario_id: str = ""
     description: str
     target: str = ""
@@ -31,6 +31,8 @@ class TestScenario(BaseModel):
     component: str = ""
     dependencies: list[str] = Field(default_factory=list)
     mocking_strategy: str = ""
+    coverage_evidence: dict[str, Any] = Field(default_factory=dict)
+    oracle_confidence: Literal["source_evaluated", "uncertain"] = "uncertain"
 
 
 def extract_test_types(source: str) -> dict[str, str]:

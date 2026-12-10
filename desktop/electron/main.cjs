@@ -7,11 +7,24 @@ const crypto = require('node:crypto');
 
 let backend;
 let windowRef;
+let quitting = false;
+const ownsSingleInstance = app.requestSingleInstanceLock();
+if (!ownsSingleInstance) app.quit();
 ipcMain.handle('smarttest:select-project', async () => {
   const result = await dialog.showOpenDialog(windowRef, { title: 'Open Local Project', properties: ['openDirectory'] });
   return result.canceled ? null : result.filePaths[0];
 });
-const desktopToken = crypto.randomBytes(32).toString('hex');
+const tokenPath = path.join(app.getPath('userData'), 'desktop-session-token');
+fs.mkdirSync(path.dirname(tokenPath), { recursive: true });
+let desktopToken;
+try {
+  desktopToken = fs.readFileSync(tokenPath, 'utf8').trim();
+  if (!/^[a-f0-9]{64}$/.test(desktopToken)) throw new Error('Invalid saved Desktop session token');
+} catch (error) {
+  if (error.code !== 'ENOENT') throw error;
+  desktopToken = crypto.randomBytes(32).toString('hex');
+  fs.writeFileSync(tokenPath, desktopToken, { mode: 0o600, flag: 'wx' });
+}
 process.env.SMARTTEST_DESKTOP_TOKEN = desktopToken;
 const devServer = !app.isPackaged;
 const repoRoot = process.env.SMARTTEST_REPO_ROOT || (devServer
@@ -56,7 +69,26 @@ async function createWindow() {
   } else await windowRef.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
   windowRef.on('closed', () => { windowRef = null; });
 }
-app.whenReady().then(createWindow).catch(error => { console.error(error); app.quit(); });
+if (ownsSingleInstance) app.whenReady().then(createWindow).catch(error => { console.error(error); app.quit(); });
 app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
-app.on('before-quit', () => { if (backend && !backend.killed) backend.kill(); });
+app.on('before-quit', event => {
+  if (quitting) return;
+  event.preventDefault();
+  quitting = true;
+  let finished = false;
+  const req = http.request({ hostname: '127.0.0.1', port: 8765, path: '/api/desktop/shutdown', method: 'POST', headers: { Authorization: `Bearer ${desktopToken}` } }, res => {
+    res.resume();
+    res.on('end', finishQuit);
+  });
+  req.on('error', finishQuit);
+  req.setTimeout(2500, () => { req.destroy(); finishQuit(); });
+  req.end();
+  function finishQuit() {
+    if (finished) return;
+    finished = true;
+    if (backend && !backend.killed) backend.kill();
+    backend = null;
+    app.quit();
+  }
+});
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });

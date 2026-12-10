@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -12,6 +14,49 @@ from fastapi.testclient import TestClient
 from desktop.backend.app.core import SmartTestService, parse_tests, safe_path as checked_path
 from desktop.backend.app.main import app
 from sandbox.generic_runner import _pytest_test_cases
+
+
+def test_llm_credential_is_only_kept_in_windows_credential_manager(tmp_path, monkeypatch):
+    service, _, _ = make_service(tmp_path)
+    saved = {}
+
+    class FakeWindowsKeyring:
+        def set_password(self, name, account, secret):
+            saved[(name, account)] = secret
+
+        def get_password(self, name, account):
+            return saved.get((name, account))
+
+    FakeWindowsKeyring.__module__ = "keyring.backends.Windows"
+    fake = types.ModuleType("keyring")
+    fake.get_keyring = lambda: FakeWindowsKeyring()
+    fake.set_password = lambda name, account, secret: saved.__setitem__((name, account), secret)
+    fake.get_password = lambda name, account: saved.get((name, account))
+    monkeypatch.setitem(sys.modules, "keyring", fake)
+    connection_calls = []
+
+    class FakeHTTPResponse:
+        def raise_for_status(self):
+            return None
+
+    def fake_get(url, **kwargs):
+        connection_calls.append((url, kwargs))
+        return FakeHTTPResponse()
+
+    monkeypatch.setattr("desktop.backend.app.core.httpx.get", fake_get)
+
+    result = service.save_llm_credential("sk-test-not-to-persist")
+    service.save_llm_settings({"provider": "openai-compatible", "model": "test-model", "base_url": "https://llm.example/v1"})
+    assert result == {"credential_configured": True}
+    assert service.get_llm_settings()["credential_configured"] is True
+    connection = service.test_llm_connection()
+    assert connection["connected"] is True
+    assert connection_calls[0][0] == "https://llm.example/v1/models"
+    assert connection_calls[0][1]["headers"]["Authorization"] == "Bearer sk-test-not-to-persist"
+    assert "sk-test-not-to-persist" not in service.llm_settings_path.read_text(encoding="utf-8")
+    with service.store.connect() as db:
+        persisted = " ".join(str(value) for row in db.execute("SELECT payload FROM audit") for value in row)
+    assert "sk-test-not-to-persist" not in persisted
 
 
 def wait_revalidation(service: SmartTestService, run_id: str, job_id: str, timeout: float = 4):
@@ -120,9 +165,134 @@ def test_mixed_preview_revalidates_and_applies_passing_ai_test_with_real_docker(
     assert repeated["applied_tests"] == applied["applied_tests"]
     assert service.proposals("run-1").count(next(item for item in service.proposals("run-1") if item["id"] == "test_added")) == 1
 
+
+def test_desktop_rejects_invalid_agent_profile_before_starting_workflow(tmp_path, monkeypatch):
+    service, project, _ = make_service(tmp_path)
+    with pytest.raises(HTTPException) as error:
+        service.start_run({"project": str(project), "agent_profiles": {"unknown-agent": {"model": "qwen2.5-coder:3b"}}})
+    assert error.value.status_code == 422
+    with pytest.raises(HTTPException) as effort_error:
+        service.start_run({"project": str(project), "agent_profiles": {"generator": {"reasoning_effort": "extreme"}}})
+    assert effort_error.value.status_code == 422
+    monkeypatch.setattr(service, "_run_pipeline", lambda *_args: None)
+    run_id = service.start_run({"project": str(project), "agent_profiles": {"generator": {"reasoning_effort": "low"}}})
+    assert run_id
+    started = next(item for item in service.get_run(run_id)["audit"] if item["action"] == "run_started")
+    assert started["payload"]["agent_profiles_effective"]["generator"]["reasoning_effort"] == "low"
+
+
+def test_start_run_persists_and_passes_independent_agent_token_budgets(tmp_path, monkeypatch):
+    service, project, _ = make_service(tmp_path)
+    captured = {}
+
+    class FinishedProcess:
+        pid = 4321
+        stdout = []
+        def wait(self): return 1
+
+    def fake_popen(args, **kwargs):
+        captured.update(args=args, env=kwargs["env"])
+        return FinishedProcess()
+
+    monkeypatch.setattr("desktop.backend.app.core.subprocess.Popen", fake_popen)
+    profiles = {"analyst": {"max_output_tokens": 321}, "generator": {"max_output_tokens": 777, "model": "openai/gpt-oss-120b"}}
+    settings = {"provider": "openai-compatible", "model": "openai/gpt-oss-120b", "base_url": "https://api.groq.com/openai/v1",
+                "temperature": 0, "top_p": None, "timeout_seconds": 180, "max_output_tokens": 512}
+    class DeferredThread:
+        def __init__(self, **kwargs): self.kwargs = kwargs
+        def start(self): return None
+    monkeypatch.setattr("desktop.backend.app.core.threading.Thread", DeferredThread)
+    run_id = service.start_run({"project": str(project), "agent_profiles": profiles, "llm_settings": settings})
+    service._run_pipeline(run_id, project, {"agent_profiles": profiles, "llm_settings": settings})
+    config_index = captured["args"].index("--agent-config")
+    saved_profiles = json.loads(Path(captured["args"][config_index + 1]).read_text(encoding="utf-8"))
+    assert saved_profiles == profiles
+    assert captured["env"]["SMARTTEST_LLM_MAX_OUTPUT_TOKENS"] == "512"
+    assert service.get_run(run_id)["launch_configuration"]["agent_profiles_effective"]["analyst"]["max_output_tokens"] == 321
+    assert service.get_run(run_id)["launch_configuration"]["agent_profiles_effective"]["generator"]["max_output_tokens"] == 777
+
+
+def test_startup_reconciles_orphaned_active_run_without_deleting_checkpoint(tmp_path, monkeypatch):
+    service, project, run_dir = make_service(tmp_path)
+    orphan_dir = run_dir / "orphan-run"
+    orphan_dir.mkdir()
+    checkpoint = orphan_dir / "workflow.sqlite"
+    checkpoint.write_bytes(b"checkpoint evidence")
+    restarted = SmartTestService(service.repo_root, service.data_dir)
+    monkeypatch.setattr(restarted, "_find_cli_process_for_run", lambda run_id: 2468 if run_id == "orphan-run" else None)
+    monkeypatch.setattr(restarted, "_process_command_line", lambda _pid: str(restarted.repo_root / "platform_cli.py") + " run project")
+    with restarted.store.connect() as db:
+        db.execute("INSERT INTO runs(id,project,status,created_at,run_dir,pid) VALUES(?,?,?,?,?,?)",
+                   ("orphan-run", str(project), "running", "now", str(orphan_dir), None))
+    terminated = []
+    monkeypatch.setattr(restarted, "_terminate_pid", lambda pid: terminated.append(pid) or True)
+    restarted._recover_interrupted_runs()
+    with restarted.store.connect() as db:
+        row = db.execute("SELECT status,pid,error FROM runs WHERE id='orphan-run'").fetchone()
+    assert row["status"] == "interrupted" and row["pid"] is None
+    assert "arrêté" in row["error"]
+    assert terminated == [2468]
+    assert checkpoint.read_bytes() == b"checkpoint evidence"
+    assert next(item for item in restarted.history() if item["id"] == "orphan-run")["status"] == "interrupted"
+
+
+def test_old_sqlite_running_row_does_not_block_new_desktop_run(tmp_path, monkeypatch):
+    service, project, _ = make_service(tmp_path)
+    with service.store.connect() as db:
+        db.execute("INSERT INTO runs(id,project,status,created_at) VALUES(?,?,?,?)", ("stale-row", str(project), "running", "now"))
+    monkeypatch.setattr(service, "_run_pipeline", lambda *_args: None)
+    run_id = service.start_run({"project": str(project)})
+    assert run_id != "stale-row"
+
+
+def test_cancelling_desktop_run_during_provider_wait_terminates_cli_and_sets_cancel_event(tmp_path, monkeypatch):
+    service, project, _ = make_service(tmp_path)
+
+    class WaitingProcess:
+        pid = 9753
+        def poll(self): return None
+
+    event = threading.Event()
+    service.run_cancellations["waiting-run"] = event
+    service.processes["waiting-run"] = WaitingProcess()
+    with service.store.connect() as db:
+        db.execute("INSERT INTO runs(id,project,status,created_at,pid) VALUES(?,?,?,?,?)",
+                   ("waiting-run", str(project), "running", "now", 9753))
+    stopped = []
+    monkeypatch.setattr(service, "_terminate_pid", lambda pid: stopped.append(pid) or True)
+    assert service.cancel("waiting-run")["status"] == "cancelled"
+    assert event.is_set()
+    assert stopped == [9753]
+
+
+def test_completed_workflow_status_is_separate_from_rejected_functional_outcome(tmp_path, monkeypatch):
+    service, project, _ = make_service(tmp_path)
+    run_id = "finished-rejected"
+    run_dir = service.repo_root / "experiments" / "projects" / project.name / run_id
+    run_dir.mkdir(parents=True)
+    (run_dir / "report.json").write_text(json.dumps({"status": "REJECTED", "outcome": "generation_block"}), encoding="utf-8")
+    with service.store.connect() as db:
+        db.execute("INSERT INTO runs(id,project,status,created_at) VALUES(?,?,?,?)", (run_id, str(project), "queued", "now"))
+    service.run_cancellations[run_id] = threading.Event()
+    assert service.llm_workload_lock.acquire(blocking=False)
+
+    class ExitedProcess:
+        pid = 1357
+        stdout = []
+        def wait(self): return 1
+
+    monkeypatch.setattr("desktop.backend.app.core.subprocess.Popen", lambda *_args, **_kwargs: ExitedProcess())
+    service._run_pipeline(run_id, project, {})
+    result = service.get_run(run_id)
+    assert result["status"] == "completed"
+    assert result["report"]["status"] == "REJECTED"
+    finished = next(item for item in result["audit"] if item["action"] == "pipeline_finished")
+    assert finished["payload"]["functional_outcome"] == "generation_block"
+
 def test_history_includes_only_persisted_report_metrics(tmp_path):
     service, _, _ = make_service(tmp_path)
     service.store.audit("run-1", "candidate_validation_finished", {"status": "passed", "candidate_score": 92})
+    service.store.audit("run-1", "apply_completed", {"tests": ["test_added"], "files": ["tests/generated.py"]})
     history = service.history()
     assert len(history) == 1
     assert history[0]["summary"] == {
@@ -134,7 +304,20 @@ def test_history_includes_only_persisted_report_metrics(tmp_path):
         "duration_seconds": 12.5,
     }
     assert history[0]["human_review"]["candidate_validations"] == 1
-    assert history[0]["human_review"]["executions"] == 1
+    assert history[0]["human_review"]["executions"] == 2
+
+
+def test_get_run_separates_original_langgraph_events_from_later_human_review(tmp_path):
+    service, _, run_dir = make_service(tmp_path)
+    service.store.audit("run-1", "proposal_human_relevance_confirmed", {
+        "test_id": "test_added", "revision": 0, "validation": {"accepted": True, "score": 80},
+    })
+    result = service.get_run("run-1")
+    assert result["events"] == [{"node": "critic", "status": "completed"}]
+    assert len(result["human_review_events"]) == 1
+    assert result["human_review_events"][0]["revalidation"] is True
+    assert result["human_review_events"][0]["output_summary"]["test_id"] == "test_added"
+    assert (run_dir / "events.jsonl").read_text(encoding="utf-8").count("critic") == 1
 
 
 def test_ast_parser_detects_functions_classes_imports_fixtures_and_parametrize():
@@ -165,6 +348,30 @@ def test_added_accepted_and_rejected_proposals_apply_independently(tmp_path, mon
     assert "def test_changed" not in target.read_text(encoding="utf-8")
     assert result["tests"] == ["test_added"]
     assert result["snapshot"]
+
+
+def test_apply_preserves_test_origin_type_revision_and_source_status(tmp_path, monkeypatch):
+    service, _, _ = make_service(tmp_path)
+    service.decide("run-1", "test_added", "accepted")
+    with service.store.connect() as db:
+        row = db.execute("SELECT payload FROM proposals WHERE run_id=? AND test_id=?", ("run-1", "test_added")).fetchone()
+        proposal = json.loads(row["payload"])
+        proposal.update({"manual_edit": False, "test_type": "integration", "code_revision": 3})
+        db.execute("UPDATE proposals SET payload=? WHERE run_id=? AND test_id=?",
+                   (json.dumps(proposal), "run-1", "test_added"))
+    validate_candidate_with_fake_docker(service, monkeypatch)
+    with service.store.connect() as db:
+        proposal["manual_edit"] = True
+        db.execute("UPDATE proposals SET payload=? WHERE run_id=? AND test_id=?",
+                   (json.dumps(proposal), "run-1", "test_added"))
+    result = service.apply("run-1")
+    applied = result["applied_tests"][0]
+    assert applied["origin"] == "human_modified"
+    assert applied["test_type"] == "integration"
+    assert applied["code_revision"] == 3
+    assert applied["source_status"] == "new"
+    stored = next(item for item in service.execution_results("run-1") if item["source"] == "apply_verification")["result"]["applied_tests"][0]
+    assert stored == applied
 
 
 def test_apply_appends_new_test_when_default_target_file_already_exists(tmp_path, monkeypatch):
@@ -274,6 +481,38 @@ def test_revalidation_http_endpoint_returns_job_instead_of_propagating_ollama_ti
     result = wait_revalidation(service, "run-1", response.json()["job_id"])
     assert result["status"] == "human_review_required"
     assert result["validation"]["deterministic"]["pytest_passed"] is True
+
+
+def test_individual_revalidation_forwards_groq_profile_and_strict_critic_schema(tmp_path, monkeypatch):
+    service, _, run_dir = make_service(tmp_path)
+    service.save_proposal_edit("run-1", "test_added", "def test_added():\n    assert 12 // 3 == 4\n")
+    report = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
+    report["model"] = "openai/gpt-oss-120b"
+    report["configuration"].update({"llm_provider": "openai-compatible", "llm_base_url": "https://api.groq.com/openai/v1",
+                                    "agent_profiles": {"critic": {"provider": "openai-compatible", "model": "openai/gpt-oss-120b",
+                                                                      "base_url": "https://api.groq.com/openai/v1", "max_output_tokens": 300}}})
+    (run_dir / "report.json").write_text(json.dumps(report), encoding="utf-8")
+    monkeypatch.setattr("sandbox.generic_runner.run_in_docker", lambda *args, **kwargs: {
+        "exit_code": 0, "test_cases": [{"name": "test_added", "status": "passed", "generated": True}],
+    })
+    service.preview("run-1", ["test_added"])
+    captured = {}
+    response = {"dimensions": {"contract": 20, "assertions": 20, "edge_cases": 20, "independence": 20},
+                "dimension_justifications": {key: "Grounded in the test and source." for key in ("contract", "assertions", "edge_cases", "independence")},
+                "issues": [], "summary": "Relevant", "feedback_for_generator": [],
+                "feedback_for_analyst": [], "next_iteration_strategy": "none"}
+    def fake_critic(prompt, **kwargs):
+        captured.update(kwargs)
+        return json.dumps(response)
+    monkeypatch.setattr("tools.ollama_json.ask_llm_json", fake_critic)
+    started = service.revalidate_proposal("run-1", "test_added")
+    result = wait_revalidation(service, "run-1", started["job_id"])
+    from tools.critic_schema import critic_response_json_schema
+    assert result["status"] == "completed"
+    assert captured["provider"] == "openai-compatible"
+    assert captured["model_name"] == "openai/gpt-oss-120b"
+    assert captured["max_output_tokens"] == 300
+    assert captured["json_schema"] == critic_response_json_schema()
 
 
 def test_invalid_semantic_json_falls_back_to_human_review_without_acceptance(tmp_path, monkeypatch):

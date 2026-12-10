@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 import copy
 import json
+import hashlib
 import shutil
 import tempfile
 from pathlib import Path
@@ -60,11 +61,37 @@ def _targets(tree: ast.Module) -> list[tuple[str, int, str]]:
             found.extend((type(op).__name__, node.lineno, f"compare:{i}") for i, op in enumerate(node.ops) if type(op).__name__ in {"Eq", "NotEq", "Lt", "LtE", "Gt", "GtE"})
         elif isinstance(node, ast.Constant) and isinstance(node.value, (bool, int, float)):
             found.append(("Constant", getattr(node, "lineno", 0), "literal"))
-    return found
+    # ast.walk can expose equivalent operator locations through enclosing
+    # nodes; one source location is one mutant, otherwise the score is
+    # inflated by running the same mutation more than once.
+    return list(dict.fromkeys(found))
 
 
 def _source_files(root: Path) -> list[Path]:
     return sorted(path for path in root.rglob("*.py") if not (set(path.relative_to(root).parts) & EXCLUDED_PARTS) and not path.is_symlink())
+
+
+def _diverse_mutant_sample(candidates: list[dict[str, Any]], limit: int, seed: int = 0) -> list[dict[str, Any]]:
+    """Round-robin mutation classes so a small budget does not sample only one operator family."""
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for item in candidates:
+        category = str(item["target"][2]).split(":", 1)[0]
+        groups.setdefault(category, []).append(item)
+    for category, rows in groups.items():
+        rows.sort(key=lambda row: hashlib.sha256(f"{seed}:{row['file']}:{row['target']}".encode()).hexdigest())
+    ordered: list[dict[str, Any]] = []
+    categories = sorted(groups)
+    while len(ordered) < min(limit, len(candidates)):
+        advanced = False
+        for category in categories:
+            if groups[category]:
+                ordered.append(groups[category].pop(0))
+                advanced = True
+                if len(ordered) >= limit:
+                    break
+        if not advanced:
+            break
+    return ordered
 
 
 def run_mutation_testing(
@@ -76,6 +103,8 @@ def run_mutation_testing(
     timeout_seconds: int = 120,
     max_mutants: int = 20,
     baseline_clean: bool = True,
+    compare_baseline: bool = False,
+    seed: int = 0,
 ) -> dict[str, Any]:
     """Mutate source copies and execute the same suite in the constrained Docker runner."""
     root = Path(project_root).resolve()
@@ -101,7 +130,7 @@ def run_mutation_testing(
                 continue
             ast.fix_missing_locations(mutant_tree)
             candidates.append({"file": str(path.relative_to(root)), "target": target, "source": ast.unparse(mutant_tree) + "\n"})
-    candidates = candidates[:max_mutants]
+    candidates = _diverse_mutant_sample(candidates, max_mutants, seed)
     if not candidates:
         result = {"status": "no_mutants", "reason": "no supported source operators or literals found", "mutants": [], "mutation_score": None}
         _save_report(output, result)
@@ -124,8 +153,14 @@ def run_mutation_testing(
             )
             target_path = project_copy / candidate["file"]
             target_path.write_text(candidate["source"], encoding="utf-8")
+            baseline_execution = None
+            if compare_baseline:
+                baseline_execution = run_in_docker(
+                    project_copy, output / "mutants" / f"mutant-{index:03d}" / "baseline", "",
+                    timeout_seconds=timeout_seconds, image=image,
+                )
             execution = run_in_docker(
-                project_copy, output / "mutants" / f"mutant-{index:03d}", tests_source,
+                project_copy, output / "mutants" / f"mutant-{index:03d}" / "candidate", tests_source,
                 timeout_seconds=timeout_seconds, image=image,
             )
             infra_error = (
@@ -135,9 +170,28 @@ def run_mutation_testing(
                 or execution.get("collection_errors", 0) > 0
             )
             status = "timeout" if execution.get("timed_out") else "invalid" if infra_error else "killed" if execution.get("exit_code") != 0 else "survived"
+            baseline_status = None
+            incremental_status = None
+            if baseline_execution is not None:
+                baseline_invalid = (
+                    baseline_execution.get("execution_status") in {"environment_error", "collection_error", "generation_error"}
+                    or baseline_execution.get("collected", 0) <= 0
+                    or baseline_execution.get("errors", 0) > 0
+                    or baseline_execution.get("collection_errors", 0) > 0
+                )
+                baseline_status = (
+                    "invalid" if baseline_invalid else
+                    "killed" if baseline_execution.get("exit_code") != 0 else "survived"
+                )
+                incremental_status = (
+                    "invalid" if baseline_invalid or infra_error else
+                    "baseline_already_killed" if baseline_status == "killed" else
+                    "killed" if status == "killed" else "survived"
+                )
             results.append({
                 "id": f"M{index:03d}", "file": candidate["file"], "mutation": candidate["target"],
                 "status": status, "failed_tests": execution.get("generated_failed_tests", []),
+                "baseline_status": baseline_status, "incremental_status": incremental_status,
                 "failure_details": execution.get("failure_details", "")[:1200],
                 "execution_status": execution.get("execution_status"),
                 "collected": execution.get("collected", 0),
@@ -154,6 +208,17 @@ def run_mutation_testing(
         "mutation_score": round(100 * killed / len(executed), 2) if executed else None,
         "mutants": results,
     }
+    if compare_baseline:
+        incremental = [item for item in results if item.get("incremental_status") in {"killed", "survived"}]
+        incremental_killed = sum(item["incremental_status"] == "killed" for item in incremental)
+        result.update({
+            "baseline_comparison": "same mutated source, reference suite alone vs reference plus generated suite",
+            "incremental_mutants_executed": len(incremental),
+            "incremental_killed": incremental_killed,
+            "incremental_survived": sum(item["incremental_status"] == "survived" for item in incremental),
+            "baseline_already_killed": sum(item.get("incremental_status") == "baseline_already_killed" for item in results),
+            "incremental_mutation_score": round(100 * incremental_killed / len(incremental), 2) if incremental else None,
+        })
     _save_report(output, result)
     return result
 

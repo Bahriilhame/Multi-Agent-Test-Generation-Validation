@@ -1,6 +1,8 @@
 
 FROM python:3.12-slim
 
+LABEL org.smarttest.python-version="3.12"
+
 WORKDIR /app
 
 # Installer les outils nécessaires aux tests

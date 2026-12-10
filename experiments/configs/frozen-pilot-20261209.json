@@ -1,0 +1,22 @@
+{
+  "protocol_name": "SmartTest-AI frozen test-generation pilot",
+  "protocol_version": 4,
+  "benchmark_score_claim": "adapted test-generation protocol; not official HumanEval/MBPP pass@k or SWE-bench resolution score",
+  "benchmarks": {
+    "mbpp": [16, 453, 117],
+    "humaneval": ["HumanEval/127", "HumanEval/124", "HumanEval/130"]
+  },
+  "seed": 42,
+  "suite_profile": "partial",
+  "strategies": ["reference", "direct", "multiagent"],
+  "docker_image": "smarttest-runner:latest",
+  "model": "qwen2.5-coder:3b",
+  "agent_config": "experiments/configs/pilot-qwen25-3b.json",
+  "tool_first_enabled": true,
+  "iterations": 2,
+  "llm_budget": 4,
+  "generation_tokens": 350,
+  "timeout_seconds": 120,
+  "minimum_quality_score": 70,
+  "holdout_independence": "The holdout consists of evaluator-only assertions partitioned from public official checks. It is hidden from prompts and agent-visible files but is not private, statistically independent, or protected against model pretraining leakage."
+}

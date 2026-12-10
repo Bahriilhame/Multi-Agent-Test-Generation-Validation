@@ -102,6 +102,8 @@ python platform_cli.py run https://github.com/organisation/projet.git --model qw
 
 Pour un dépôt privé, configure les identifiants Git dans l’environnement de la session avant le lancement; ne place pas de jeton dans l’URL. Les projets s’exécutent dans Docker. L’auto-installation de dépendances couvre les manifests `requirements*.txt`, les dépendances courantes de `pyproject.toml` et les imports tiers détectables; Pipenv, Conda, dépendances natives et projets installables localement peuvent nécessiter une image préparée et transmise avec `--docker-image`.
 
+Le moteur LLM accepte Ollama ou un endpoint distant compatible OpenAI Chat Completions. Desktop configure le fournisseur dans **Settings → Fournisseur LLM** et garde la clé dans le coffre d’identifiants du système; les profils par agent peuvent remplacer séparément le fournisseur, le modèle et les paramètres. La comparaison contrôlée local/distant et les étapes SWE-bench sont décrites dans [le protocole de comparaison fournisseur](experiments/reports/provider-comparison-protocol-20261209.md). Les endpoints distants doivent supporter `response_format` JSON Schema strict pour les sorties structurées.
+
 ## Comparer baseline et multi-agent
 
 1. Baseline : tests écrits à la main, sans appel au LLM.
@@ -142,7 +144,7 @@ Chaque commande crée un identifiant unique et stocke ses résultats dans `exper
 
    Le premier lancement télécharge le jeu officiel dans `datasets/humaneval/`. Les rapports individuels et de synthèse sont écrits sous `experiments/humaneval/<run_id>/`. Le protocole mesure l'effet des tests générés sur la solution de référence; il ne calcule pas le pass@k officiel de génération de solutions. Pour valider le téléchargement et Docker sans appeler Ollama : `python -m experiments.humaneval --limit 1 --baseline-only`.
 
-   Runner commun pour lancer HumanEval et MBPP séparément ou successivement avec même modèle, limite et graine : `python -m experiments.run_benchmarks --benchmarks all --limit 3 --seed 42 --model qwen2.5-coder:7b`. Les journaux consolidés sont dans `experiments/benchmark-suites/<run_id>/`; les résultats détaillés restent dans chaque benchmark.
+   Les anciens scripts restent disponibles pour reproduire leurs expériences historiques; leur champ `multiagent` correspond à la génération directe et n'exécute pas le graphe complet. Le protocole comparatif unifié décrit ci-dessous utilise les trois stratégies réellement distinctes.
 
 6. MBPP sur le split de test officiel (IDs 11–510) :
 
@@ -153,6 +155,22 @@ Chaque commande crée un identifiant unique et stocke ses résultats dans `exper
    Le premier lancement télécharge le jeu sanitized officiel dans `datasets/mbpp/`. Chaque run conserve le hash du jeu, les IDs choisis, les réponses du générateur et du critique, les tests, les résultats pytest, la couverture et un rapport sous `experiments/mbpp/<run_id>/`. Le Critique-Pertinence Ollama évalue la pertinence, les valeurs attendues, le domaine et la diversité; son rapport inclut aussi les échecs pytest et les imports manquants détectés par AST. Le score combiné pondère la revue sémantique à 70 % et le taux de réussite pytest à 30 %. Cela ajoute un appel Ollama par tâche, limité à 120 secondes au total et 256 tokens; en cas d'échec, les constats pytest/AST et le score heuristique sont conservés. `--critic-mode heuristic` désactive ce second appel et conserve l’ancien score déterministe. Pour valider le jeu de données et Docker sans appeler Ollama : `python -m experiments.mbpp --limit 1 --baseline-only`.
 
    Pour analyser les artefacts déjà sauvegardés sans régénérer ni réexécuter les suites : `python -m experiments.review_mbpp --run-id <run_id> --task-id <id>`. Le mode par défaut produit les constats déterministes AST/pytest sans Ollama. Ajoute `--critic-mode llm` pour la revue sémantique v2. Les résultats sont écrits dans des fichiers `critic_result_<version>.json` et `critic_response_<version>.txt`; le score historique reste inchangé.
+
+7. Protocole comparatif unifié HumanEval, MBPP et SWE-bench :
+
+   ```powershell
+   python -m experiments.run_benchmarks --benchmarks all --limit 1 --seed 42 --model qwen2.5-coder:7b --iterations 2 --llm-budget 6 --generation-tokens 600 --output-dir E:\SmartTest-AI\benchmark-pipeline
+   ```
+
+   Ce lanceur compare sur les mêmes IDs la suite de référence, la génération directe d'un seul appel et le graphe LangGraph Analyste → Générateur → Exécuteur → Critique avec réparations bornées. Les rapports JSON/Markdown conservent l'empreinte des datasets, les configurations, les tâches terminées, les couvertures lignes/branches, les mutations, la détection de défaut, la pertinence, les faux diagnostics, les appels/tokens Ollama et la durée. Une interruption se reprend avec `--run-id <id>`; les tâches/stratégies déjà enregistrées ne sont pas rejouées.
+
+   Le pilote utilise une instance par benchmark par défaut. Pour limiter l'essai à une tâche HumanEval ou MBPP connue : `--benchmarks humaneval --task-id HumanEval/61` ou `--benchmarks mbpp --task-id 455`. Pour un diagnostic sans LLM : ajoute `--baseline-only`. Pour SWE-bench, `--swe-environment auto` (par défaut) préfère l'image officielle propre à l'instance et y ajoute le runner SmartTest; si elle ne peut pas être préparée, le pipeline consigne l'erreur officielle puis essaie une image construite à partir des dépendances Python et système du projet.
+
+   `--suite-profile official` conserve l'intégralité de la suite publique. `--suite-profile partial` sépare déterministement les assertions en une suite visible (utilisée par les agents) et une suite d'évaluation réservée, exécutée séparément après chaque candidat. Le protocole n'expose jamais le holdout au prompt ou à l'état agentique. Avant un pilote, `python -m experiments.coverage_pilot --benchmark mbpp --scan-limit 16 --select-limit 4 --seed 42 --output E:\SmartTest-AI\benchmark-pipeline\coverage-screen` mesure la couverture initiale et sélectionne seulement les instances passées avec des lacunes mesurables.
+
+   Les profils par agent peuvent être fournis avec `--agent-config experiments/configs/pilot-qwen25-3b.json` ou via `state.agent_profiles`. Les rôles configurables sont `analyst`, `analyst_repair`, `generator`, `generator_repair`, `critic` et `critic_json_repair`; chaque profil accepte `model`, `timeout_seconds`, `num_ctx`, `num_thread`, `keep_alive`, `max_output_tokens`, `max_prompt_chars`, les limites de contexte et `prompt_suffix`/`prompt_file`. Les variables d'environnement `SMARTTEST_AGENT_<ROLE>_<FIELD>` fournissent le même réglage (par exemple `SMARTTEST_AGENT_CRITIC_MAX_OUTPUT_TOKENS=320`). Les réparations JSON Analyste/Critique sont désactivées par défaut; `SMARTTEST_ANALYST_JSON_REPAIR=1` et `SMARTTEST_CRITIC_JSON_REPAIR=1` les réactivent explicitement. Une réponse invalide retombe sur les constats et plans déterministes sans appel de réparation redondant.
+
+   Pour SWE-bench, les agents ne reçoivent que le ticket et le checkout au `base_commit`. Le correctif officiel est appliqué uniquement à une copie d'évaluation distincte; le même candidat est exécuté sur le code défectueux et corrigé. Un test qui échoue par assertion sur la base et passe après le correctif compte comme détection réussie. Le `test_patch` officiel n'est jamais fourni aux agents ni utilisé comme test généré. Les résultats produits sont des mesures adaptées à la génération de tests; ils ne sont pas les scores officiels pass@k de HumanEval, MBPP ou de résolution SWE-bench. L'évaluation officielle SWE-bench mesure la résolution de tickets par patch et reste séparée.
 
 ## Métriques
 

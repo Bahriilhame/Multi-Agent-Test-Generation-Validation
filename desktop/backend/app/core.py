@@ -16,10 +16,12 @@ import time
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 import os
 from typing import Any
 
 from fastapi import HTTPException
+import httpx
 from tools.agent_contracts import extract_test_types
 
 
@@ -37,6 +39,9 @@ class Store:
                 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, action TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS revalidation_jobs(id TEXT PRIMARY KEY, run_id TEXT NOT NULL, test_id TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, payload TEXT NOT NULL);
             """)
+            columns = {row[1] for row in db.execute("PRAGMA table_info(runs)")}
+            if "pid" not in columns:
+                db.execute("ALTER TABLE runs ADD COLUMN pid INTEGER")
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=10)
@@ -137,15 +142,114 @@ class SmartTestService:
         self.repo_root = repo_root.resolve()
         self.data_dir = data_dir.resolve()
         self.store = Store(self.data_dir / "desktop.sqlite3")
+        self.llm_settings_path = self.data_dir / "llm-settings.json"
         self.processes: dict[str, subprocess.Popen] = {}
+        self.run_cancellations: dict[str, threading.Event] = {}
         self.lock = threading.RLock()
-        # Keep this CPU-bound local model to one active workload per desktop backend.
-        # Ollama queues competing generations and makes each UI run appear stalled.
-        self.ollama_workload_lock = threading.Lock()
+        # Serialize LLM workloads and Docker-backed candidate validation in this desktop backend.
+        # Competing CPU/GPU model requests can queue and make the workflow appear stalled.
+        self.llm_workload_lock = threading.Lock()
         self.revalidation_cancellations: dict[str, threading.Event] = {}
         self.revalidation_semaphore = threading.Semaphore(1)
+        self._recover_interrupted_runs()
         self._recover_interrupted_revalidations()
         self.allowed_roots = [self.repo_root, Path.home(), self.data_dir]
+
+    def get_llm_settings(self) -> dict[str, Any]:
+        defaults = {"provider": "ollama", "model": "qwen2.5-coder:7b", "base_url": "http://localhost:11434",
+                    "temperature": 0.0, "top_p": None, "timeout_seconds": 180, "max_output_tokens": 512}
+        if self.llm_settings_path.is_file():
+            try:
+                saved = json.loads(self.llm_settings_path.read_text(encoding="utf-8"))
+                defaults.update({key: saved[key] for key in defaults if key in saved})
+            except (OSError, json.JSONDecodeError):
+                pass
+        defaults["credential_configured"] = self._credential_configured()
+        return defaults
+
+    @staticmethod
+    def _credential_configured() -> bool:
+        try:
+            import keyring
+            return bool(keyring.get_password("SmartTest-AI", "desktop-default"))
+        except Exception:
+            return bool(os.getenv("OPENAI_API_KEY"))
+
+    def save_llm_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        allowed = {"provider", "model", "base_url", "temperature", "top_p", "timeout_seconds", "max_output_tokens"}
+        if set(payload) - allowed:
+            raise HTTPException(422, "Unsupported LLM settings field")
+        current = self.get_llm_settings()
+        config = {key: current[key] for key in allowed if key in current}
+        config.update(payload)
+        if config["provider"] not in {"ollama", "openai-compatible"}:
+            raise HTTPException(422, "provider must be ollama or openai-compatible")
+        if not isinstance(config["model"], str) or not config["model"].strip() or len(config["model"]) > 160:
+            raise HTTPException(422, "model must be non-empty text (maximum 160 characters)")
+        if not isinstance(config["base_url"], str) or not config["base_url"].startswith(("http://", "https://")) or len(config["base_url"]) > 1000:
+            raise HTTPException(422, "base_url must be an HTTP(S) URL")
+        parsed_base_url = urlsplit(config["base_url"])
+        if parsed_base_url.username or parsed_base_url.password or parsed_base_url.query or parsed_base_url.fragment:
+            raise HTTPException(422, "Do not embed credentials or query parameters in base_url")
+        if not isinstance(config["temperature"], (int, float)) or not 0 <= config["temperature"] <= 2:
+            raise HTTPException(422, "temperature must be between 0 and 2")
+        if config["top_p"] is not None and (not isinstance(config["top_p"], (int, float)) or not 0 < config["top_p"] <= 1):
+            raise HTTPException(422, "top_p must be greater than 0 and at most 1")
+        if not isinstance(config["timeout_seconds"], int) or not 10 <= config["timeout_seconds"] <= 3600:
+            raise HTTPException(422, "timeout_seconds must be from 10 to 3600")
+        if not isinstance(config["max_output_tokens"], int) or not 32 <= config["max_output_tokens"] <= 8192:
+            raise HTTPException(422, "max_output_tokens must be from 32 to 8192")
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.llm_settings_path.write_text(json.dumps({key: config[key] for key in allowed}, indent=2), encoding="utf-8")
+        return self.get_llm_settings()
+
+    def save_llm_credential(self, secret: str) -> dict[str, bool]:
+        if not secret or len(secret) > 4096:
+            raise HTTPException(422, "API key must contain 1 to 4096 characters")
+        try:
+            import keyring
+            backend = keyring.get_keyring()
+            backend_module = type(backend).__module__.lower()
+            if os.name == "nt" and "windows" not in backend_module:
+                raise RuntimeError("Windows Credential Manager backend is not active")
+            if not any(name in backend_module for name in ("windows", "macos", "secretservice", "kwallet")):
+                raise RuntimeError("No trusted operating-system credential backend is active")
+            keyring.set_password("SmartTest-AI", "desktop-default", secret)
+        except Exception as error:
+            raise HTTPException(503, "Secure OS credential storage is unavailable; no key was saved") from error
+        return {"credential_configured": True}
+
+    def delete_llm_credential(self) -> dict[str, bool]:
+        try:
+            import keyring
+            keyring.delete_password("SmartTest-AI", "desktop-default")
+        except Exception as error:
+            if "PasswordDeleteError" not in type(error).__name__ and "NotFound" not in type(error).__name__:
+                raise HTTPException(503, "Secure OS credential storage is unavailable") from error
+        return {"credential_configured": False}
+
+    def test_llm_connection(self) -> dict[str, Any]:
+        config = self.get_llm_settings()
+        base = config["base_url"].rstrip("/")
+        if config["provider"] == "ollama":
+            url = base + "/api/tags"
+            headers = {}
+        else:
+            url = (base if base.endswith("/v1") else base + "/v1") + "/models"
+            try:
+                import keyring
+                key = keyring.get_password("SmartTest-AI", "desktop-default") or os.getenv("OPENAI_API_KEY")
+            except Exception:
+                key = os.getenv("OPENAI_API_KEY")
+            if not key:
+                raise HTTPException(422, "Enregistrez d'abord une clé API dans le coffre sécurisé.")
+            headers = {"Authorization": f"Bearer {key}"}
+        try:
+            response = httpx.get(url, headers=headers, timeout=8)
+            response.raise_for_status()
+        except httpx.HTTPError as error:
+            raise HTTPException(502, f"LLM connection check failed: {type(error).__name__}") from error
+        return {"connected": True, "provider": config["provider"], "model": config["model"], "checked_endpoint": url}
 
     def _recover_interrupted_revalidations(self):
         with self.store.connect() as db:
@@ -222,18 +326,182 @@ class SmartTestService:
 
     def start_run(self, payload: dict[str, Any]) -> str:
         project = self.authorize_project(payload["project"])
-        if not self.ollama_workload_lock.acquire(blocking=False):
-            raise HTTPException(409, "Une exécution Ollama est déjà en cours. Attendez sa fin avant de lancer un autre workflow.")
+        profiles = payload.get("agent_profiles") or {}
+        allowed_roles = {"analyst", "analyst_repair", "generator", "generator_repair", "critic", "critic_json_repair"}
+        allowed_fields = {"provider", "model", "base_url", "api_key_env", "api_key_ref", "temperature", "top_p", "reasoning_effort", "timeout_seconds", "num_ctx", "num_thread", "keep_alive", "max_output_tokens", "max_prompt_chars", "source_chars", "task_chars", "tests_chars", "execution_chars", "intelligence_chars", "history_chars", "prompt_suffix"}
+        if not isinstance(profiles, dict) or set(profiles) - allowed_roles:
+            raise HTTPException(422, "agent_profiles must be an object keyed by supported agent roles")
+        for role, profile in profiles.items():
+            if not isinstance(profile, dict) or set(profile) - allowed_fields:
+                raise HTTPException(422, f"Invalid profile fields for agent {role}")
+            for name, value in profile.items():
+                if name == "provider" and value not in {"ollama", "openai-compatible"}:
+                    raise HTTPException(422, f"{role}.provider must be ollama or openai-compatible")
+                if name == "reasoning_effort" and value is not None and (not isinstance(value, str) or value not in {"low", "medium", "high"}):
+                    raise HTTPException(422, f"{role}.reasoning_effort must be low, medium or high")
+                if name == "base_url" and value is not None:
+                    endpoint = urlsplit(value)
+                    if endpoint.scheme not in {"http", "https"} or not endpoint.hostname or endpoint.username or endpoint.password or endpoint.query or endpoint.fragment:
+                        raise HTTPException(422, f"{role}.base_url must be HTTP(S) and cannot embed credentials")
+                if name == "api_key_env" and value is not None and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", value):
+                    raise HTTPException(422, f"{role}.api_key_env must be an environment variable name")
+                if name == "api_key_ref" and value is not None and not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", value):
+                    raise HTTPException(422, f"{role}.api_key_ref must be a credential alias")
+                if name in {"model", "provider", "base_url", "api_key_env", "api_key_ref", "keep_alive", "prompt_suffix", "reasoning_effort"} and value is not None and not isinstance(value, str):
+                    raise HTTPException(422, f"{role}.{name} must be text")
+                if name in {"model", "provider", "base_url", "api_key_env", "api_key_ref", "keep_alive", "prompt_suffix", "reasoning_effort"}:
+                    limit = 120 if name == "model" else 100 if name == "keep_alive" else 12_000
+                    if value is not None and len(value) > limit:
+                        raise HTTPException(422, f"{role}.{name} exceeds {limit} characters")
+                elif name in {"temperature", "top_p"}:
+                    valid = isinstance(value, (int, float)) and not isinstance(value, bool)
+                    bounds = (0, 2) if name == "temperature" else (0, 1)
+                    if not valid or not bounds[0] <= value <= bounds[1] or name == "top_p" and value == 0:
+                        raise HTTPException(422, f"{role}.{name} is outside the supported range")
+                else:
+                    maximum = {"timeout_seconds": 3600, "num_ctx": 32768, "num_thread": 256,
+                               "max_output_tokens": 4096, "max_prompt_chars": 50000,
+                               "source_chars": 50000, "task_chars": 50000, "tests_chars": 50000,
+                               "execution_chars": 50000, "intelligence_chars": 50000, "history_chars": 50000}[name]
+                    if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= maximum:
+                        raise HTTPException(422, f"{role}.{name} must be an integer from 1 to {maximum}")
+        if len(json.dumps(profiles, ensure_ascii=False)) > 100_000:
+            raise HTTPException(422, "agent_profiles exceeds the 100 KB limit")
+        if not self.llm_workload_lock.acquire(blocking=False):
+            raise HTTPException(409, "Une exécution LLM/Docker est déjà en cours. Attendez sa fin avant de lancer un autre workflow.")
         run_id = uuid.uuid4().hex[:16]
+        settings = payload.get("llm_settings") or self.get_llm_settings()
+        effective_profiles = self._effective_agent_profiles(settings, profiles)
         try:
             with self.store.connect() as db:
                 db.execute("INSERT INTO runs(id,project,status,created_at) VALUES(?,?,?,?)", (run_id, str(project), "queued", now()))
+            self.run_cancellations[run_id] = threading.Event()
+            self.store.audit(run_id, "run_started", {
+                "provider": settings.get("provider"), "model": payload.get("model") or settings.get("model"),
+                "requested_global_max_output_tokens": settings.get("max_output_tokens"),
+                "agent_profiles_requested": profiles, "agent_profiles_effective": effective_profiles,
+                "timeout_seconds": settings.get("timeout_seconds"),
+                "started_at": now(),
+            })
             thread = threading.Thread(target=self._run_pipeline, args=(run_id, project, payload), daemon=True)
             thread.start()
         except Exception:
-            self.ollama_workload_lock.release()
+            self.run_cancellations.pop(run_id, None)
+            self.llm_workload_lock.release()
             raise
         return run_id
+
+    @staticmethod
+    def _effective_agent_profiles(settings: dict[str, Any], profiles: dict[str, Any]) -> dict[str, Any]:
+        from tools.agent_runtime import agent_profile
+
+        roles = ("analyst", "analyst_repair", "generator", "generator_repair", "critic", "critic_json_repair")
+        defaults = {
+            "provider": settings.get("provider", "ollama"),
+            "model": settings.get("model", "qwen2.5-coder:7b"),
+            "base_url": settings.get("base_url"),
+            "temperature": settings.get("temperature", 0),
+            "top_p": settings.get("top_p"),
+            "timeout_seconds": settings.get("timeout_seconds", 180),
+            "max_output_tokens": settings.get("max_output_tokens", 512),
+        }
+        result = {}
+        for role in roles:
+            merged = defaults | (profiles.get(role) or {})
+            result[role] = agent_profile(role, {"agent_profiles": {role: merged}, "llm_timeout_seconds": merged["timeout_seconds"]})
+        return result
+
+    def _recover_interrupted_runs(self):
+        """Reconcile persisted active rows with CLI processes across backend restarts."""
+        with self.store.connect() as db:
+            rows = db.execute("SELECT id,pid,status,run_dir FROM runs WHERE status IN ('pending','queued','running')").fetchall()
+        for row in rows:
+            pid = row["pid"]
+            terminated = False
+            persisted_report = self.read_json(Path(row["run_dir"]) / "report.json", {}) if row["run_dir"] else {}
+            if isinstance(persisted_report, dict) and persisted_report:
+                with self.store.connect() as db:
+                    db.execute("UPDATE runs SET status='completed',error=NULL,pid=NULL WHERE id=? AND status IN ('pending','queued','running')", (row["id"],))
+                self.store.audit(row["id"], "run_recovered_as_completed", {"report_status": persisted_report.get("status"), "functional_outcome": persisted_report.get("outcome")})
+                continue
+            pid = pid or self._find_cli_process_for_run(str(row["id"]))
+            detail = "Backend redémarré avant la fin du workflow; le run est conservé comme interrompu et peut être repris explicitement depuis son checkpoint."
+            if pid:
+                command = self._process_command_line(int(pid))
+                expected = str((self.repo_root / "platform_cli.py").resolve()).lower()
+                if command and expected in command.lower() and re.search(r"(?:^|\s)run(?:\s|$)", command, re.IGNORECASE):
+                    terminated = self._terminate_pid(int(pid))
+                    detail += " Processus CLI orphelin arrêté." if terminated else " Le processus CLI orphelin n'a pas pu être arrêté automatiquement."
+                elif command is None:
+                    detail += " Aucun processus associé n'était actif."
+                elif not command:
+                    detail += " L'identité du processus n'a pas pu être vérifiée; aucun autre PID n'a été arrêté."
+                else:
+                    detail += " Le PID n'a pas été arrêté car son identité ne correspondait pas au CLI SmartTest-AI."
+            with self.store.connect() as db:
+                db.execute("UPDATE runs SET status='interrupted',error=?,pid=NULL WHERE id=? AND status IN ('pending','queued','running')", (detail, row["id"]))
+            self.store.audit(row["id"], "run_recovered_as_interrupted", {"previous_status": row["status"], "pid": pid, "process_terminated": terminated, "detail": detail})
+
+    def _process_command_line(self, pid: int) -> str | None:
+        if os.name == "nt":
+            script = f"$p=Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}'; if($p){{[Console]::Write($p.CommandLine)}}"
+            try:
+                result = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=5)
+                if result.returncode:
+                    return ""
+                return result.stdout.strip() or None
+            except (OSError, subprocess.SubprocessError):
+                return ""
+        try:
+            return Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return ""
+
+    def _find_cli_process_for_run(self, run_id: str) -> int | None:
+        """Locate pre-migration CLI children whose SQLite row has no stored PID."""
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", run_id):
+            return None
+        expected = str((self.repo_root / "platform_cli.py").resolve()).lower()
+        if os.name == "nt":
+            expected_literal = expected.replace("'", "''")
+            script = (
+                "$id='" + run_id + "'; $p=Get-CimInstance Win32_Process | Where-Object "
+                + r"{$_.Name -match '^(python|pythonw)(\.exe)?$' -and $_.CommandLine -and "
+                + "$_.CommandLine.ToLower().Contains('" + expected_literal + "') -and $_.CommandLine.Contains('--run-id') -and $_.CommandLine.Contains($id)} "
+                + "| Select-Object -First 1 -ExpandProperty ProcessId; if($p){[Console]::Write($p)}"
+            )
+            try:
+                result = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=8)
+                value = result.stdout.strip()
+                return int(value) if result.returncode == 0 and value.isdigit() else None
+            except (OSError, subprocess.SubprocessError, ValueError):
+                return None
+        try:
+            for entry in Path("/proc").iterdir():
+                if not entry.name.isdigit() or int(entry.name) == os.getpid():
+                    continue
+                try:
+                    command = (entry / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").lower()
+                except OSError:
+                    continue
+                if expected in command and run_id.lower() in command and "--run-id" in command and re.search(r"(?:^|\s)run(?:\s|$)", command):
+                    return int(entry.name)
+        except OSError:
+            return None
+        return None
+
+    @staticmethod
+    def _terminate_pid(pid: int) -> bool:
+        try:
+            if os.name == "nt":
+                result = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, text=True, timeout=10)
+                return result.returncode == 0
+            os.killpg(pid, signal.SIGTERM)
+            return True
+        except (OSError, subprocess.SubprocessError):
+            return False
 
     def _run_pipeline(self, run_id: str, project: Path, payload: dict[str, Any]):
         args = [sys.executable, str(self.repo_root / "platform_cli.py"), "run", str(project), "--iterations", str(max(1, min(5, int(payload.get("iterations", 2))))),
@@ -241,24 +509,56 @@ class SmartTestService:
                 "--llm-timeout", str(max(10, int(payload.get("llm_timeout", 600)))), "--workflow-timeout", str(max(60, int(payload.get("workflow_timeout", 7200)))), "--run-id", run_id]
         if payload.get("model"):
             args.extend(["--model", str(payload["model"])])
+        llm_settings = payload.get("llm_settings") or self.get_llm_settings()
+        child_env = os.environ.copy()
+        child_env.update({
+            "SMARTTEST_LLM_PROVIDER": str(llm_settings.get("provider", "ollama")),
+            "SMARTTEST_LLM_BASE_URL": str(llm_settings.get("base_url", "http://localhost:11434")),
+            "SMARTTEST_LLM_API_KEY_REF": "desktop-default",
+            "SMARTTEST_LLM_TEMPERATURE": str(llm_settings.get("temperature", 0)),
+            "SMARTTEST_LLM_TIMEOUT_SECONDS": str(llm_settings.get("timeout_seconds", 180)),
+            "SMARTTEST_LLM_MAX_OUTPUT_TOKENS": str(llm_settings.get("max_output_tokens", 512)),
+        })
+        if llm_settings.get("top_p") is not None:
+            child_env["SMARTTEST_LLM_TOP_P"] = str(llm_settings["top_p"])
+        child_env["SMARTTEST_LLM_API_KEY_ENV"] = "SMARTTEST_DESKTOP_API_KEY"
+        child_env["OLLAMA_MODEL"] = str(payload.get("model") or llm_settings.get("model", "qwen2.5-coder:7b"))
+        profiles = payload.get("agent_profiles") or {}
+        if profiles:
+            profile_path = self.data_dir / "agent-configs" / f"{run_id}.json"
+            profile_path.parent.mkdir(parents=True, exist_ok=True)
+            profile_path.write_text(json.dumps(profiles, ensure_ascii=False, indent=2), encoding="utf-8")
+            args.extend(["--agent-config", str(profile_path)])
+            self.store.audit(run_id, "agent_profiles_configured", {"profiles": profiles, "config_path": str(profile_path)})
         if payload.get("mutation_testing"):
             args.extend(["--mutation-testing", "--max-mutants", str(max(1, min(100, int(payload.get("max_mutants", 20)))))])
-        kwargs: dict[str, Any] = {"cwd": self.repo_root, "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT,
+        kwargs: dict[str, Any] = {"cwd": self.repo_root, "env": child_env, "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT,
                                   "text": True, "encoding": "utf-8", "errors": "replace", "bufsize": 1}
         if os.name == "nt":
             kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         else:
             kwargs["start_new_session"] = True
         try:
-            proc = subprocess.Popen(args, **kwargs)
-            with self.lock:
-                self.processes[run_id] = proc
-            with self.store.connect() as db:
-                db.execute("UPDATE runs SET status=? WHERE id=?", ("running", run_id))
             safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", project.name).strip("._")[:60] or "project"
             run_dir = self.repo_root / "experiments" / "projects" / safe_name / run_id
-            with self.store.connect() as db:
-                db.execute("UPDATE runs SET run_dir=? WHERE id=?", (str(run_dir), run_id))
+            with self.lock:
+                cancellation = self.run_cancellations.get(run_id)
+                if cancellation and cancellation.is_set():
+                    with self.store.connect() as db:
+                        db.execute("UPDATE runs SET status='cancelled',error='Cancelled before CLI process creation.' WHERE id=?", (run_id,))
+                    self.store.audit(run_id, "run_cancelled_before_start", {})
+                    return
+            proc = subprocess.Popen(args, **kwargs)
+            terminate_after_register = False
+            with self.lock:
+                self.processes[run_id] = proc
+                cancellation = self.run_cancellations.get(run_id)
+                terminate_after_register = bool(cancellation and cancellation.is_set())
+                if not terminate_after_register:
+                    with self.store.connect() as db:
+                        db.execute("UPDATE runs SET status=?,pid=?,run_dir=? WHERE id=?", ("running", proc.pid, str(run_dir), run_id))
+            if terminate_after_register:
+                self._terminate_pid(proc.pid)
             log_path = self.data_dir / "logs" / f"{run_id}.log"
             log_path.parent.mkdir(parents=True, exist_ok=True)
             with log_path.open("w", encoding="utf-8") as log:
@@ -270,11 +570,16 @@ class SmartTestService:
             with self.store.connect() as db:
                 existing = db.execute("SELECT status FROM runs WHERE id=?", (run_id,)).fetchone()
                 cancelled = bool(existing and existing["status"] == "cancelled")
-                status = "cancelled" if cancelled else "completed" if code == 0 else "failed"
-                db.execute("UPDATE runs SET status=?,error=? WHERE id=?", (status, None if status != "failed" else f"CLI exited with code {code}", run_id))
+                report = self.read_json(run_dir / "report.json", {}) if run_dir.is_dir() else {}
+                workflow_finished = isinstance(report, dict) and bool(report)
+                status = "cancelled" if cancelled else "completed" if workflow_finished else "failed"
+                error = None if status != "failed" else f"CLI exited with code {code} without a final workflow report"
+                db.execute("UPDATE runs SET status=?,error=?,pid=NULL WHERE id=?", (status, error, run_id))
             if run_dir.is_dir() and status != "cancelled":
                 self._load_proposals(run_id, project, run_dir)
-            self.store.audit(run_id, "pipeline_finished", {"exit_code": code, "status": status})
+            self.store.audit(run_id, "pipeline_finished", {"exit_code": code, "status": status,
+                              "functional_outcome": report.get("outcome") if isinstance(report, dict) else None,
+                              "report_status": report.get("status") if isinstance(report, dict) else None})
         except Exception as exc:
             with self.store.connect() as db:
                 db.execute("UPDATE runs SET status='failed',error=? WHERE id=?", (str(exc), run_id))
@@ -282,7 +587,8 @@ class SmartTestService:
         finally:
             with self.lock:
                 self.processes.pop(run_id, None)
-            self.ollama_workload_lock.release()
+                self.run_cancellations.pop(run_id, None)
+            self.llm_workload_lock.release()
 
     def _load_proposals(self, run_id: str, project: Path, run_dir: Path):
         candidates = [run_dir / "generated_tests" / "test_generated_best.py", run_dir / "generated_tests" / "test_generated_final.py"]
@@ -341,6 +647,16 @@ class SmartTestService:
         result = dict(row)
         run_dir = Path(result["run_dir"]) if result.get("run_dir") else None
         result["report"] = self.read_json(run_dir / "report.json", {}) if run_dir else {}
+        with self.store.connect() as db:
+            result["audit"] = [{**dict(event), "payload": json.loads(event["payload"])} for event in
+                               db.execute("SELECT id,action,payload,created_at FROM audit WHERE run_id=? ORDER BY id", (run_id,))]
+        result["launch_configuration"] = {}
+        for event in result["audit"]:
+            if event.get("action") == "run_started":
+                result["launch_configuration"] = event.get("payload", {})
+                break
+        usage_path = run_dir / "llm_calls.json" if run_dir else None
+        result["live_llm_usage"] = self.read_json(usage_path, {"total": 0, "calls": []}) if usage_path else {"total": 0, "calls": []}
         result["events"] = self.read_jsonl(run_dir / "events.jsonl") if run_dir else []
         result["traces"] = self.read_jsonl(run_dir / "agent_traces.jsonl") if run_dir else []
         result["iteration_history"] = self.read_json(run_dir / "iteration_history.json", []) if run_dir else []
@@ -348,10 +664,7 @@ class SmartTestService:
         result["critic_responses"] = [p.read_text(encoding="utf-8", errors="replace") for p in sorted(run_dir.glob("critic_response_iteration-*.txt"))] if run_dir else []
         result["proposals"] = self.proposals(run_id)
         result["candidate_validation"] = self._latest_candidate_validation(run_id, result["proposals"])
-        with self.store.connect() as db:
-            result["audit"] = [{**dict(event), "payload": json.loads(event["payload"])} for event in
-                               db.execute("SELECT id,action,payload,created_at FROM audit WHERE run_id=? ORDER BY id", (run_id,))]
-        result["events"].extend(self._revalidation_events(result["audit"]))
+        result["human_review_events"] = self._revalidation_events(result["audit"])
         result["logs"] = (self.data_dir / "logs" / f"{run_id}.log").read_text(encoding="utf-8", errors="replace")[-60000:] if (self.data_dir / "logs" / f"{run_id}.log").is_file() else ""
         return result
 
@@ -431,8 +744,8 @@ class SmartTestService:
             statuses = "'queued','running'" if retry_unavailable else "'queued','running','human_review_required'"
             active = db.execute(f"SELECT * FROM revalidation_jobs WHERE run_id=? AND test_id=? AND status IN ({statuses}) ORDER BY created_at DESC LIMIT 1", (run_id, test_id)).fetchone()
             if active: return {"job_id": active["id"], "test_id": test_id, "status": active["status"], **json.loads(active["payload"])}
-        if not self.ollama_workload_lock.acquire(blocking=False):
-            raise HTTPException(409, "Un appel Ollama est déjà en cours. Réessayez la revalidation après la fin du workflow actif.")
+        if not self.llm_workload_lock.acquire(blocking=False):
+            raise HTTPException(409, "Un workflow LLM/Docker est déjà en cours. Réessayez la revalidation après sa fin.")
         job_id = uuid.uuid4().hex
         payload = {"revision": proposal.get("code_revision", 0), "fingerprint": fingerprint, "progress": 0, "phase": "queued", "logs": ["Revalidation ciblée en attente."], "deterministic": None}
         try:
@@ -443,7 +756,7 @@ class SmartTestService:
             self.store.audit(run_id, "proposal_revalidation_started", {"job_id": job_id, "test_id": test_id, "revision": payload["revision"]})
             threading.Thread(target=self._run_revalidation, args=(job_id, run_id, test_id, cancel), daemon=True).start()
         except Exception:
-            self.ollama_workload_lock.release()
+            self.llm_workload_lock.release()
             raise
         return {"job_id": job_id, "test_id": test_id, "status": "queued", **payload}
 
@@ -531,6 +844,14 @@ class SmartTestService:
         if not accepted:
             raise HTTPException(409, "Accept at least one test proposal before validating the candidate set.")
         fingerprint, manifest = self._candidate_manifest(accepted)
+        cached_review = run.get("candidate_validation")
+        if (cached_review and cached_review.get("candidate_fingerprint") == fingerprint
+                and cached_review.get("status") == "passed" and cached_review.get("accepted") is True):
+            with self.store.connect() as db:
+                cached_row = db.execute("SELECT payload FROM execution_results WHERE id=? AND run_id=?",
+                                        (cached_review.get("execution_result_id"), run_id)).fetchone()
+            if cached_row:
+                return {**cached_review, "cached": True, "execution": json.loads(cached_row["payload"])}
         run_critic = (run.get("report") or {}).get("critic") or {}
         run_execution = (run.get("report") or {}).get("execution") or {}
         run_passed = {str(value).split("[", 1)[0].split("::")[-1] for value in
@@ -684,14 +1005,29 @@ class SmartTestService:
             self._save_revalidation_job(job_id, "running", payload, event="proposal_revalidation_progress")
             report = run.get("report") or {}
             from tools.critic_schema import validate_critic_response
+            from tools.critic_schema import critic_response_json_schema
             from tools.ollama_json import ask_llm_json
-            revalidation_timeout = max(30, min(1800, int(os.getenv("SMARTTEST_REVALIDATION_TIMEOUT_SECONDS", "300"))))
-            raw = ask_llm_json(prompt, timeout_seconds=revalidation_timeout, wall_timeout_seconds=revalidation_timeout, max_output_tokens=300, model_name=(report.get("configuration") or {}).get("model"), cancel_event=cancel)
+            configuration = report.get("configuration") or {}
+            critic_profile = (configuration.get("agent_profiles") or {}).get("critic", {})
+            revalidation_timeout = max(30, min(1800, int(critic_profile.get("timeout_seconds") or configuration.get("llm_timeout_seconds") or os.getenv("SMARTTEST_REVALIDATION_TIMEOUT_SECONDS", "300"))))
+            raw = ask_llm_json(
+                prompt, timeout_seconds=revalidation_timeout, wall_timeout_seconds=revalidation_timeout,
+                max_output_tokens=int(critic_profile.get("max_output_tokens") or 300),
+                model_name=critic_profile.get("model", configuration.get("llm_model", report.get("model"))),
+                provider=critic_profile.get("provider", configuration.get("llm_provider", "ollama")),
+                base_url=critic_profile.get("base_url", configuration.get("llm_base_url")),
+                api_key_env=critic_profile.get("api_key_env", configuration.get("llm_api_key_env", "SMARTTEST_DESKTOP_API_KEY")),
+                api_key_ref=critic_profile.get("api_key_ref", configuration.get("llm_api_key_ref", "desktop-default")),
+                temperature=critic_profile.get("temperature", configuration.get("llm_temperature", 0)),
+                top_p=critic_profile.get("top_p", configuration.get("llm_top_p")),
+                num_ctx=critic_profile.get("num_ctx"), num_thread=critic_profile.get("num_thread"),
+                keep_alive=critic_profile.get("keep_alive"), json_schema=critic_response_json_schema(), cancel_event=cancel,
+            )
             if cancel.is_set(): return
             critic = validate_critic_response(raw, code, evidence, source_context=source_context)
             minimum = (report.get("critic") or {}).get("semantic_minimum_score", 70)
             blockers = any(issue.get("severity") in {"critical", "major"} and issue.get("category") in {"test_defect", "source_defect", "environment_defect"} for issue in critic["issues"])
-            validation = {"revision": proposal.get("code_revision", 0), "fingerprint": fingerprint, "accepted": critic["score"] >= minimum and not blockers and not critic["uncertain_issues"], "method": "semantic_critic", "llm_status": "completed", "score": critic["score"], "dimensions": critic["dimensions"], "issues": critic["issues"], "unsupported_issues": critic["unsupported_issues"], "summary": critic["summary"], "deterministic": deterministic, "duration_seconds": round(time.monotonic() - started, 2), "validated_at": now()}
+            validation = {"revision": proposal.get("code_revision", 0), "fingerprint": fingerprint, "accepted": critic["score"] >= minimum and not blockers and not critic["uncertain_issues"], "method": "semantic_critic", "llm_status": "completed", "score": critic["score"], "dimensions": critic["dimensions"], "dimension_justifications": critic["dimension_justifications"], "issues": critic["issues"], "unsupported_issues": critic["unsupported_issues"], "summary": critic["summary"], "deterministic": deterministic, "duration_seconds": round(time.monotonic() - started, 2), "validated_at": now()}
             current = next((item for item in self.proposals(run_id) if item["id"] == test_id), None)
             if not current or current.get("code_revision", 0) != proposal.get("code_revision", 0) or digest(current["proposed_code"].encode()) != fingerprint:
                 payload.update({"progress": 100, "phase": "stale", "logs": [*payload["logs"], "Le test a changé pendant la revalidation; cette réponse périmée est ignorée."]})
@@ -714,7 +1050,7 @@ class SmartTestService:
         finally:
             if acquired: self.revalidation_semaphore.release()
             with self.lock: self.revalidation_cancellations.pop(job_id, None)
-            self.ollama_workload_lock.release()
+            self.llm_workload_lock.release()
 
     def _llm_unavailable(self, job_id: str, run_id: str, test_id: str, error: str, started: float):
         job = self.get_revalidation_job(run_id, job_id)
@@ -803,7 +1139,7 @@ class SmartTestService:
                 "message": str(test_case.get("message") or "")[:300],
             },
         }
-        return ("You are Critique-Pertinence. Review only this one pytest test for semantic relevance against the source. Other tests in the same Docker run may fail: judge this named test by its own pytest case status and do not treat the suite exit code as this test's failure. Do not infer semantic correctness from passing execution or coverage. Return only JSON: {\"score\":0-100,\"dimensions\":{\"contract\":0-25,\"assertions\":0-25,\"edge_cases\":0-25,\"independence\":0-25},\"issues\":[{\"test_name\":\"exact test name\",\"severity\":\"critical|major|minor\",\"category\":\"test_defect|source_defect|environment_defect|contract_uncertainty\",\"evidence\":\"exact substring from test or execution\",\"reason\":\"factual\",\"suggestion\":\"action\"}],\"summary\":\"short\",\"feedback_for_generator\":[],\"feedback_for_analyst\":[],\"next_iteration_strategy\":\"short\"}. Dimensions must sum to score; use [] if no grounded issue.\n"
+        return ("You are Critique-Pertinence. Review only this one pytest test for semantic relevance against the source. Other tests in the same Docker run may fail: judge this named test by its own pytest case status and do not treat the suite exit code as this test's failure. Do not infer semantic correctness from passing execution or coverage. Return only JSON: {\"dimensions\":{\"contract\":0-25,\"assertions\":0-25,\"edge_cases\":0-25,\"independence\":0-25},\"dimension_justifications\":{\"contract\":\"brief evidence\",\"assertions\":\"brief evidence\",\"edge_cases\":\"brief evidence\",\"independence\":\"brief evidence\"},\"issues\":[{\"test_name\":\"exact test name\",\"severity\":\"critical|major|minor\",\"category\":\"test_defect|source_defect|environment_defect|contract_uncertainty\",\"evidence\":\"exact substring from test or execution\",\"reason\":\"factual\",\"suggestion\":\"action\"}],\"summary\":\"short\",\"feedback_for_generator\":[],\"feedback_for_analyst\":[],\"next_iteration_strategy\":\"short\"}. Python computes the global score as the sum of dimensions; do not return a score. Use [] if no grounded issue.\n"
                 f"TEST {proposal['name']}:\n{code[:3500]}\nSOURCE (only referenced definitions):\n{source[:6000]}\n"
                 f"LATEST PASSING PYTEST EVIDENCE:\n{json.dumps(compact_evidence, ensure_ascii=False, separators=(',', ':'))[:800]}\n"
                 f"DETERMINISTIC CHECKS:\n{json.dumps(deterministic, ensure_ascii=False)}\nTotal prompt bounded to one test and relevant evidence; cite exact evidence.")
@@ -982,6 +1318,7 @@ class SmartTestService:
             if isinstance(exc, HTTPException): raise
             raise HTTPException(500, f"Apply failed and rollback was attempted: {exc}") from exc
         self._snapshot(run_id, project, "after_apply", list(planned))
+        source_status_by_id = {proposal["id"]: proposal.get("status") for proposal in proposals}
         with self.store.connect() as db:
             for proposal in proposals:
                 proposal["status"] = "applied" if proposal["status"] != "deleted" else "deleted"
@@ -1008,9 +1345,16 @@ class SmartTestService:
             case_by_name.setdefault(normalized, []).append(case)
         applied_tests = [{
             "id": proposal["id"], "name": proposal.get("name", proposal["id"]), "destination": proposal["target"],
+            "origin": "human_modified" if proposal.get("manual_edit") or proposal.get("proposed_code") != proposal.get("ai_generated_code", proposal.get("proposed_code")) else "ai_generated",
+            "test_type": proposal.get("test_type", "unclassified"),
+            "code_revision": int(proposal.get("code_revision", 0)),
+            "source_status": source_status_by_id.get(proposal["id"]),
             "status": next((case.get("status") for case in case_by_name.get(proposal.get("name"), []) if case.get("status") != "passed"),
                            "passed" if case_by_name.get(proposal.get("name")) else "not_collected"),
         } for proposal in proposals]
+        verification_result["applied_tests"] = applied_tests
+        with self.store.connect() as db:
+            db.execute("UPDATE execution_results SET payload=? WHERE id=?", (json.dumps(verification_result, ensure_ascii=False), verification_id))
         verification = {"result_id": verification_id, "status": verification_result.get("execution_status"),
                         "exit_code": verification_result.get("exit_code"), "passed": verification_result.get("passed"),
                         "failed": verification_result.get("failed"), "duration_seconds": verification_result.get("duration_seconds"),
@@ -1069,16 +1413,32 @@ class SmartTestService:
     def cancel(self, run_id: str) -> dict[str, str]:
         with self.lock:
             proc = self.processes.get(run_id)
-        if not proc or proc.poll() is not None:
-            raise HTTPException(409, "Run is not active")
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, check=False)
-        else:
-            os.killpg(proc.pid, signal.SIGTERM)
-        with self.store.connect() as db:
-            db.execute("UPDATE runs SET status='cancelled' WHERE id=?", (run_id,))
-        self.store.audit(run_id, "run_cancelled", {})
+            cancellation = self.run_cancellations.get(run_id)
+            if cancellation:
+                cancellation.set()
+            with self.store.connect() as db:
+                row = db.execute("SELECT status,pid FROM runs WHERE id=?", (run_id,)).fetchone()
+                if not row:
+                    raise HTTPException(404, "Run not found")
+                if row["status"] not in {"pending", "queued", "running"}:
+                    raise HTTPException(409, "Run is not active")
+                pid = proc.pid if proc and proc.poll() is None else row["pid"]
+                if pid:
+                    self._terminate_pid(int(pid))
+                db.execute("UPDATE runs SET status='cancelled',error='Cancelled by user.',pid=NULL WHERE id=?", (run_id,))
+        self.store.audit(run_id, "run_cancelled", {"pid": pid, "process_terminated": bool(pid)})
         return {"status": "cancelled"}
+
+    def cancel_active_runs(self) -> dict[str, Any]:
+        with self.store.connect() as db:
+            active = [row[0] for row in db.execute("SELECT id FROM runs WHERE status IN ('pending','queued','running')")]
+        outcomes = []
+        for run_id in active:
+            try:
+                outcomes.append({"run_id": run_id, **self.cancel(run_id)})
+            except HTTPException as exc:
+                outcomes.append({"run_id": run_id, "status": "error", "detail": exc.detail})
+        return {"cancelled": len([item for item in outcomes if item["status"] == "cancelled"]), "runs": outcomes}
 
     def history(self) -> list[dict[str, Any]]:
         with self.store.connect() as db:
@@ -1098,7 +1458,7 @@ class SmartTestService:
                 "duration_seconds": timings.get("workflow_wall_seconds", report.get("duration_seconds")),
             }
             with self.store.connect() as db:
-                row["human_review"] = dict(db.execute("SELECT SUM(CASE WHEN action='proposal_edit_saved' THEN 1 ELSE 0 END) AS edits, SUM(CASE WHEN action IN ('proposal_preview_finished','candidate_validation_finished') THEN 1 ELSE 0 END) AS executions, SUM(CASE WHEN action='candidate_validation_finished' THEN 1 ELSE 0 END) AS candidate_validations, SUM(CASE WHEN action IN ('proposal_critic_revalidated','proposal_revalidation_llm_unavailable','proposal_human_relevance_confirmed') THEN 1 ELSE 0 END) AS revalidations, MAX(CASE WHEN action IN ('proposal_edit_saved','proposal_preview_finished','candidate_validation_finished','proposal_critic_revalidated','proposal_revalidation_llm_unavailable','proposal_human_relevance_confirmed') THEN created_at END) AS last_activity FROM audit WHERE run_id=?", (row["id"],)).fetchone())
+                row["human_review"] = dict(db.execute("SELECT SUM(CASE WHEN action='proposal_edit_saved' THEN 1 ELSE 0 END) AS edits, SUM(CASE WHEN action IN ('proposal_preview_finished','candidate_validation_finished','apply_completed') THEN 1 ELSE 0 END) AS executions, SUM(CASE WHEN action='candidate_validation_finished' THEN 1 ELSE 0 END) AS candidate_validations, SUM(CASE WHEN action IN ('proposal_critic_revalidated','proposal_revalidation_llm_unavailable','proposal_human_relevance_confirmed') THEN 1 ELSE 0 END) AS revalidations, MAX(CASE WHEN action IN ('proposal_edit_saved','proposal_preview_finished','candidate_validation_finished','apply_completed','proposal_critic_revalidated','proposal_revalidation_llm_unavailable','proposal_human_relevance_confirmed') THEN created_at END) AS last_activity FROM audit WHERE run_id=?", (row["id"],)).fetchone())
         return rows
 
     def preview(self, run_id: str, test_ids: list[str] | None = None, timeout: int = 120, code: str | None = None) -> dict[str, Any]:
@@ -1133,7 +1493,12 @@ class SmartTestService:
             for item in selected
         }
         result["preview_code_revisions"] = {item["id"]: int(item.get("code_revision", 0)) for item in selected}
-        result["review_origin"] = "human_modified" if any(item.get("manual_edit") for item in selected) else "ai_generated"
+        result["review_origin"] = "human_modified" if any(item.get("manual_edit") or item.get("proposed_code") != item.get("ai_generated_code", item.get("proposed_code")) for item in selected) else "ai_generated"
+        result["reviewed_tests"] = [{
+            "id": item["id"], "name": item.get("name", item["id"]),
+            "origin": "human_modified" if item.get("manual_edit") or item.get("proposed_code") != item.get("ai_generated_code", item.get("proposed_code")) else "ai_generated",
+            "test_type": item.get("test_type", "unclassified"), "code_revision": int(item.get("code_revision", 0)),
+        } for item in selected]
         result_id = uuid.uuid4().hex
         with self.store.connect() as db:
             db.execute("INSERT INTO execution_results(id,run_id,created_at,proposal_ids,payload) VALUES(?,?,?,?,?)",

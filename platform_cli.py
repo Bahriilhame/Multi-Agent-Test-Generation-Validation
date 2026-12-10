@@ -40,6 +40,7 @@ def main() -> int:
     run.add_argument("--workflow-timeout", type=int, help="Maximum total seconds for analysis, all iterations and final review (default: calculated from iteration/per-call limits)")
     run.add_argument("--docker-image", default=os.getenv("SMARTTEST_DOCKER_IMAGE", "auto"), help="Use auto to build a cached test image from project dependencies, or supply a prebuilt image")
     run.add_argument("--task-statement", type=Path, help="Optional UTF-8 file containing an issue description or task context")
+    run.add_argument("--agent-config", type=Path, help="Optional JSON object containing independent per-agent runtime/prompt profiles")
     run.add_argument("--mutation-testing", action="store_true", help="Run bounded, isolated AST mutation checks after candidate tests pass")
     run.add_argument("--max-mutants", type=int, default=20, help="Maximum source mutations to test when --mutation-testing is enabled (1-100)")
     run.add_argument("--run-id", help=argparse.SUPPRESS)
@@ -77,6 +78,24 @@ def main() -> int:
         parser.error("SOURCE is required unless --resume-run is used.")
     if args.model:
         os.environ["OLLAMA_MODEL"] = args.model
+    agent_profiles = {}
+    if args.agent_config:
+        try:
+            agent_profiles = json.loads(args.agent_config.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            parser.error(f"Could not read --agent-config JSON: {error}")
+        allowed_roles = {"analyst", "analyst_repair", "generator", "generator_repair", "critic", "critic_json_repair"}
+        allowed_fields = {"provider", "model", "base_url", "api_key_env", "api_key_ref", "temperature", "top_p", "reasoning_effort", "timeout_seconds", "num_ctx", "num_thread", "keep_alive", "max_output_tokens", "max_prompt_chars", "source_chars", "task_chars", "tests_chars", "execution_chars", "intelligence_chars", "history_chars", "prompt_suffix", "prompt_file"}
+        if not isinstance(agent_profiles, dict) or set(agent_profiles) - allowed_roles:
+            parser.error("--agent-config must be an object keyed by supported agent roles")
+        for role, profile in agent_profiles.items():
+            if not isinstance(profile, dict) or set(profile) - allowed_fields:
+                parser.error(f"Invalid profile or unsupported key for agent {role!r}")
+            try:
+                from tools.agent_runtime import agent_profile
+                agent_profile(role, {"agent_profiles": agent_profiles})
+            except (TypeError, ValueError) as error:
+                parser.error(f"Invalid configuration for agent {role!r}: {error}")
     if args.resume_run:
         matches = list((BASE_DIR / "experiments" / "projects").glob(f"*/{args.resume_run}"))
         if len(matches) != 1:
@@ -146,7 +165,8 @@ def main() -> int:
                     "run_dir": str(run_dir), "iteration": 0, "max_iterations": args.iterations,
                     "max_repair_attempts": args.repair_attempts,
                     "mutation_testing": args.mutation_testing, "max_mutants": args.max_mutants,
-                    "min_quality_score": args.min_quality, "timeout_seconds": args.timeout,
+                    "min_quality_score": args.min_quality, "min_semantic_score": args.min_quality,
+                    "timeout_seconds": args.timeout,
                     "llm_timeout_seconds": args.llm_timeout, "workflow_timeout_seconds": args.workflow_timeout,
                     "workflow_elapsed_seconds": 0.0, "workflow_started_at": datetime.now(UTC).isoformat(),
                     "workflow_session_completed_seconds": 0.0,
@@ -154,6 +174,7 @@ def main() -> int:
                     "require_test_type_markers": True, "llm_calls": 0,
                     "max_llm_calls": max(8, args.iterations * (4 + 4 * args.repair_attempts)),
                     "docker_image": args.docker_image, "source_kind": source_kind, "errors": [], "task_context": task_context,
+                    "agent_profiles": agent_profiles,
                 }
                 state = workflow.invoke(initial_state, config)
         report = state.get("final_report", {})

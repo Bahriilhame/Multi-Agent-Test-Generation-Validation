@@ -90,6 +90,41 @@ describe('SmartTest-AI Desktop shell', () => {
     expect(fetch).not.toHaveBeenCalledWith(expect.stringContaining('/api/runs'), expect.objectContaining({ method: 'POST' }));
   });
 
+  it('does not restore an interrupted SQLite row as an active workflow', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/health')) return Response.json({ status: 'ok', repo_root: 'C:\\repo' });
+      if (url.endsWith('/runs')) return Response.json([{ id: 'orphan-run', project: 'C:\\repo\\demo', status: 'interrupted' }]);
+      return Response.json({ status: 'ok' });
+    }));
+    render(<App/>);
+    expect(await screen.findByText('Configurer le workflow')).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'AI Workflow' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Interrompre' })).not.toBeInTheDocument();
+    expect(fetch).not.toHaveBeenCalledWith(expect.stringContaining('/api/runs/orphan-run'));
+  });
+
+  it('shows the actual provider, model, live budget and calls while a run is active', async () => {
+    const live = { ...run, id: 'run-live-profile', status: 'running', proposals: [],
+      launch_configuration: { provider: 'openai-compatible', model: 'openai/gpt-oss-120b', requested_global_max_output_tokens: 512,
+        timeout_seconds: 180, started_at: new Date(Date.now() - 2500).toISOString(),
+        agent_profiles_effective: { generator: { provider: 'openai-compatible', model: 'openai/gpt-oss-120b', max_output_tokens: 777 } } },
+      live_llm_usage: { total: 1, calls: [{ agent: 'generator', outcome: 'running', max_output_tokens: 777 }] } };
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/health')) return Response.json({ status: 'ok', repo_root: 'C:\\repo' });
+      if (url.endsWith('/runs')) return Response.json([{ id: live.id, project: live.project, status: live.status }]);
+      if (url.endsWith(`/runs/${live.id}`)) return Response.json(live);
+      return Response.json({ status: 'ok' });
+    }));
+    render(<App/>);
+    expect(await screen.findByRole('heading', { name: 'AI Workflow' })).toBeInTheDocument();
+    expect(await screen.findByText(/openai-compatible · openai\/gpt-oss-120b/)).toBeInTheDocument();
+    expect(screen.getByText(/openai\/gpt-oss-120b · 777 tokens demandés · openai-compatible/)).toBeInTheDocument();
+    expect(screen.getByText(/1 · durée .* s cumulées/)).toBeInTheDocument();
+    expect(screen.queryByText(/Fournisseur LLM \/ Docker.*ollama/)).not.toBeInTheDocument();
+  });
+
   it('starts a real API run and opens Test Review when proposals arrive', async () => {
     render(<App/>);
     fireEvent.click(await screen.findByRole('button', { name: /Lancer le workflow/i }));
@@ -185,7 +220,12 @@ describe('SmartTest-AI Desktop shell', () => {
       if (url.endsWith('/revalidations/job-1')) { runData = { ...runData, proposals: [{ ...humanProposal, critic_validation: proof }] }; return Response.json({ job_id: 'job-1', test_id: 'test_new', status: 'completed', progress: 100, duration_seconds: .4, validation: proof, logs: ['semantic review complete'] }); }
       if (url.endsWith('/proposals/test_new/decision') && init?.method === 'POST') { runData = { ...runData, proposals: [{ ...humanProposal, critic_validation: proof, decision: 'accepted' }] }; return Response.json(runData.proposals[0]); }
       if (url.endsWith('/candidate-validation') && init?.method === 'POST') { runData = { ...runData, candidate_validation: { status: 'passed', accepted: true, proposal_ids: ['test_new'], candidate_technical_score: 95, candidate_semantic_score: 84, candidate_score: 91, manifest: [{ id: 'test_new', code_fingerprint: 'test-fingerprint', code_revision: 1, target: proposal.target }] } }; return Response.json({ ...runData.candidate_validation, execution: { id: 'candidate-preview', exit_code: 0 } }); }
-      if (url.endsWith('/apply') && init?.method === 'POST') return Response.json({ status: 'applied', tests: ['test_new'], applied_tests: [{ id: 'test_new', name: 'test_new', destination: 'tests/test_smarttest_generated.py', status: 'passed' }], verification: { status: 'passed', passed: 1, failed: 0, result_id: 'apply-result' }, snapshot: 'snapshot-123' });
+      if (url.endsWith('/apply') && init?.method === 'POST') {
+        const appliedTests = [{ id: 'test_new', name: 'test_new', origin: 'human_modified', test_type: 'integration', code_revision: 1, source_status: 'new', destination: 'tests/test_smarttest_generated.py', status: 'passed' }];
+        const verification = { status: 'passed', passed: 1, failed: 0, result_id: 'apply-result' };
+        runData = { ...runData, proposals: runData.proposals.map((item: any) => ({ ...item, status: 'applied' })), audit: [...(runData.audit || []), { id: 'apply-event', action: 'apply_completed', payload: { applied_tests: appliedTests, verification, files: ['tests/test_smarttest_generated.py'] }, created_at: '2026-12-02T10:00:01Z' }] };
+        return Response.json({ status: 'applied', tests: ['test_new'], applied_tests: appliedTests, verification, snapshot: 'snapshot-123' });
+      }
       return Response.json({ status: 'ok' });
     }));
     render(<App/>);
@@ -204,7 +244,15 @@ describe('SmartTest-AI Desktop shell', () => {
     await waitFor(() => expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/runs/run-abc/apply'), expect.objectContaining({ method: 'POST' })));
     const calls = (fetch as any).mock.calls.map(([url, init]: [string, RequestInit]) => `${init?.method || 'GET'} ${url}`);
     expect(calls.findIndex((call: string) => call.includes('/candidate-validation'))).toBeLessThan(calls.findIndex((call: string) => call.includes('/apply')));
-    expect(await screen.findByText(/Apply applied: test_new → tests\/test_smarttest_generated.py: passed/)).toBeInTheDocument();
+    expect(await screen.findByText(/Apply applied: Human Modified · integration · v1 · test_new → tests\/test_smarttest_generated.py: passed/)).toBeInTheDocument();
+    expect(document.querySelector('.bottom-panel')).toBeInTheDocument();
+    expect(document.querySelector('.review-footer')).toBeInTheDocument();
+    expect(screen.getByRole('toolbar', { name: 'Actions de revue du test sélectionné' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Refuser' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Refuser' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Accepter' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Accepter' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /Appliquer \(0\)/ })).toBeInTheDocument();
     expect(fetch).not.toHaveBeenCalledWith(expect.stringMatching(/\/api\/runs$/), expect.objectContaining({ method: 'POST' }));
     expect(fetch).not.toHaveBeenCalledWith(expect.stringContaining('/preview'), expect.anything());
   });
@@ -299,13 +347,40 @@ describe('SmartTest-AI Desktop shell', () => {
     expect(screen.getAllByText('test_same')).toHaveLength(1);
   });
 
-  it('shows measured Ollama durations and prompt/response sizes in workflow evidence', async () => {
+  it('shows measured LLM durations and prompt/response sizes in workflow evidence', async () => {
     (run as any).report.llm_usage = { calls: [{ agent: 'analyst', duration_seconds: 235.468, prompt_chars: 4988, response_chars: 2390 }] };
     render(<App/>);
     fireEvent.click(await screen.findByRole('button', { name: /Lancer le workflow/i }));
     fireEvent.click(await screen.findByRole('button', { name: 'Workflow' }));
-    expect(await screen.findByText('Ollama · analyst')).toBeInTheDocument();
-    expect(screen.getByText('235.468s · 4988 → 2390 chars')).toBeInTheDocument();
+    expect(await screen.findByText('LLM · analyst')).toBeInTheDocument();
+    expect(screen.getByText('235.468s · —→— tokens · 4988→2390 chars')).toBeInTheDocument();
     delete (run as any).report.llm_usage;
+  });
+
+  it('shows quota waits, network retry telemetry and truncated model responses as real provider events', async () => {
+    (run as any).report.llm_usage = { calls: [{ agent: 'generator', outcome: 'completed', duration_seconds: 6.1,
+      prompt_tokens: 4100, output_tokens: 512, prompt_chars: 5000, response_chars: 700,
+      finish_reason: 'length', response_truncated: true, provider_retries: 1,
+      provider_retry_wait_seconds: 3.015, provider_retry_kinds: { rate_limit: 1 } }] };
+    (run as any).events = [{ node: 'generator', status: 'waiting_provider', detail: 'Quota fournisseur (HTTP 429); reprise dans 3.0 s.' }];
+    render(<App/>);
+    fireEvent.click(await screen.findByRole('button', { name: /Lancer le workflow/i }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Workflow' }));
+    expect((await screen.findAllByText(/Attente fournisseur/)).length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText(/1 reprise\(s\) fournisseur \/ 3.015s \(1 rate_limit\)/)).toBeInTheDocument();
+    expect(screen.getByText(/fin length \(tronquée\)/)).toBeInTheDocument();
+    delete (run as any).report.llm_usage;
+    (run as any).events = [];
+  });
+
+  it('labels Docker preparation failures as infrastructure blockers, not test failures', async () => {
+    (run as any).report.error_attribution = { category: 'network', phase: 'dependency_image',
+      message: 'Docker Hub TLS handshake timeout; bounded retries exhausted' };
+    render(<App/>);
+    fireEvent.click(await screen.findByRole('button', { name: /Lancer le workflow/i }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Workflow' }));
+    expect(await screen.findByText(/Blocage avant validation comportementale · network/)).toBeInTheDocument();
+    expect(screen.getByText(/Docker Hub TLS handshake timeout/)).toBeInTheDocument();
+    delete (run as any).report.error_attribution;
   });
 });

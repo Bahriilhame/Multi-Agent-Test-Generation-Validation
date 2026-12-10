@@ -4,7 +4,7 @@ import logging
 import httpx
 from dotenv import load_dotenv
 from langchain_ollama import ChatOllama
-from tools.llm_usage import capture_response_usage
+from tools.llm_provider import ainvoke
 
 load_dotenv()
 
@@ -28,24 +28,30 @@ NUM_THREAD = int(os.getenv("OLLAMA_NUM_THREAD", "4"))
 logger = logging.getLogger(__name__)
 
 
-def ollama_runtime_options() -> dict[str, int | str]:
+def ollama_runtime_options(*, num_ctx: int | None = None, num_thread: int | None = None, keep_alive: str | None = None, top_p: float | None = None) -> dict[str, int | float | str]:
     """Return one shared set of resource options for every Ollama agent."""
-    options: dict[str, int | str] = {"num_ctx": NUM_CTX, "keep_alive": KEEP_ALIVE}
-    if NUM_THREAD > 0:
-        options["num_thread"] = NUM_THREAD
+    selected_threads = NUM_THREAD if num_thread is None else int(num_thread)
+    options: dict[str, int | str] = {
+        "num_ctx": NUM_CTX if num_ctx is None else int(num_ctx),
+        "keep_alive": KEEP_ALIVE if keep_alive is None else str(keep_alive),
+    }
+    if selected_threads > 0:
+        options["num_thread"] = selected_threads
+    if top_p is not None:
+        options["top_p"] = float(top_p)
     return options
 
 
-def get_llm(timeout_seconds: float | None = None, max_output_tokens: int | None = None):
+def get_llm(timeout_seconds: float | None = None, max_output_tokens: int | None = None, *, model_name: str | None = None, num_ctx: int | None = None, num_thread: int | None = None, keep_alive: str | None = None):
     """Initialise le modèle IA local avec Ollama."""
 
     request_timeout = timeout_seconds or REQUEST_TIMEOUT_SECONDS
     return ChatOllama(
-        model=MODEL_NAME,
+        model=model_name or MODEL_NAME,
         base_url=BASE_URL,
         temperature=0,
         num_predict=max_output_tokens or MAX_OUTPUT_TOKENS,
-        **ollama_runtime_options(),
+        **ollama_runtime_options(num_ctx=num_ctx, num_thread=num_thread, keep_alive=keep_alive),
         client_kwargs={"timeout": request_timeout},
         async_client_kwargs={"timeout": request_timeout},
     )
@@ -58,21 +64,39 @@ def ask_llm(
     max_retries: int | None = None,
     wall_timeout_seconds: float | None = None,
     max_output_tokens: int | None = None,
+    model_name: str | None = None,
+    num_ctx: int | None = None,
+    num_thread: int | None = None,
+    keep_alive: str | None = None,
+    provider: str | None = None,
+    base_url: str | None = None,
+    api_key_env: str | None = None,
+    api_key_ref: str | None = None,
+    temperature: float | None = None,
+    top_p: float | None = None,
+    provider_status_callback=None,
+    reasoning_effort: str | None = None,
+    cancel_event=None,
 ) -> str:
     """Envoie un prompt au modèle et retourne sa réponse."""
 
     if wall_timeout_seconds is not None:
         async def invoke_with_deadline() -> str:
-            llm = get_llm(timeout_seconds=timeout_seconds, max_output_tokens=max_output_tokens)
-            response = await asyncio.wait_for(llm.ainvoke(prompt), timeout=wall_timeout_seconds)
-            capture_response_usage(response)
-            return response.content
+            return await asyncio.wait_for(ainvoke(
+                prompt, provider=provider, model_name=model_name, base_url=base_url,
+                api_key_env=api_key_env, api_key_ref=api_key_ref, temperature=temperature,
+                top_p=top_p, timeout_seconds=timeout_seconds, max_output_tokens=max_output_tokens,
+                num_ctx=num_ctx, num_thread=num_thread, keep_alive=keep_alive,
+                provider_status_callback=provider_status_callback,
+                reasoning_effort=reasoning_effort,
+                cancel_event=cancel_event,
+            ), timeout=wall_timeout_seconds)
 
         try:
             return asyncio.run(invoke_with_deadline())
         except asyncio.TimeoutError as error:
             raise TimeoutError(
-                f"L'appel Ollama a dépassé la limite totale de {wall_timeout_seconds:g} secondes."
+                f"L'appel LLM a dépassé la limite totale de {wall_timeout_seconds:g} secondes."
             ) from error
 
     first_timeout = REQUEST_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
@@ -82,25 +106,27 @@ def ask_llm(
     last_error = None
 
     for attempt, timeout_seconds in enumerate(timeouts, start=1):
-        llm = get_llm(timeout_seconds=timeout_seconds)
         try:
-            response = llm.invoke(prompt)
-            capture_response_usage(response)
-            return response.content
+            return asyncio.run(ainvoke(prompt, provider=provider, model_name=model_name, base_url=base_url,
+                api_key_env=api_key_env, api_key_ref=api_key_ref, temperature=temperature, top_p=top_p,
+                timeout_seconds=timeout_seconds, max_output_tokens=max_output_tokens,
+                num_ctx=num_ctx, num_thread=num_thread, keep_alive=keep_alive,
+                provider_status_callback=provider_status_callback, reasoning_effort=reasoning_effort,
+                cancel_event=cancel_event))
         except httpx.ReadTimeout as error:
             last_error = error
             logger.warning(
-                "Timeout Ollama à la tentative %s/%s après %s s (%s)",
-                attempt, len(timeouts), timeout_seconds, MODEL_NAME,
+                "Timeout LLM à la tentative %s/%s après %s s (%s)",
+                attempt, len(timeouts), timeout_seconds, model_name or MODEL_NAME,
             )
             if attempt == len(timeouts):
                 break
         except Exception:
-            logger.exception("Échec de l'appel Ollama (%s, %s)", MODEL_NAME, BASE_URL)
+            logger.exception("Échec de l'appel LLM (%s)", model_name or MODEL_NAME)
             raise
 
     raise TimeoutError(
-        f"Ollama n'a pas répondu après {len(timeouts)} tentative(s). "
+        f"Le fournisseur LLM n'a pas répondu après {len(timeouts)} tentative(s). "
         f"Dernier délai : {timeouts[-1]} secondes. Vérifie le serveur, "
         "le modèle chargé et la mémoire disponible."
     ) from last_error

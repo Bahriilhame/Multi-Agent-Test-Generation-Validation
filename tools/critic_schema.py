@@ -10,27 +10,76 @@ DIMENSIONS = ("contract", "assertions", "edge_cases", "independence")
 SEVERITIES = {"critical", "major", "minor"}
 
 
+def critic_response_json_schema() -> dict[str, Any]:
+    """Provider-neutral strict JSON Schema for Critique-Pertinence."""
+    issue = {
+        "type": "object", "additionalProperties": False,
+        "required": ["test_name", "severity", "category", "evidence", "reason", "suggestion"],
+        "properties": {
+            "test_name": {"type": "string"},
+            "severity": {"type": "string", "enum": ["critical", "major", "minor"]},
+            "category": {"type": "string", "enum": ["test_defect", "source_defect", "environment_defect", "contract_uncertainty"]},
+            "evidence": {"type": "string"}, "reason": {"type": "string"}, "suggestion": {"type": "string"},
+        },
+    }
+    return {
+        "type": "object", "additionalProperties": False,
+        "required": ["dimensions", "dimension_justifications", "issues", "summary", "feedback_for_generator", "feedback_for_analyst", "next_iteration_strategy"],
+        "properties": {
+            "dimensions": {"type": "object", "additionalProperties": False,
+                           "required": list(DIMENSIONS), "properties": {
+                               name: {"type": "integer", "minimum": 0, "maximum": 25} for name in DIMENSIONS}},
+            "dimension_justifications": {"type": "object", "additionalProperties": False,
+                                          "required": list(DIMENSIONS), "properties": {
+                                              name: {"type": "string", "maxLength": 500} for name in DIMENSIONS}},
+            "issues": {"type": "array", "maxItems": 3, "items": issue},
+            "summary": {"type": "string"},
+            "feedback_for_generator": {"type": "array", "maxItems": 3, "items": {"type": "string"}},
+            "feedback_for_analyst": {"type": "array", "maxItems": 3, "items": {"type": "string"}},
+            "next_iteration_strategy": {"type": "string"},
+        },
+    }
+
+
 def validate_critic_response(raw: str, tests_source: str, execution: dict[str, Any] | None = None, *, source_context: str = "") -> dict[str, Any]:
-    match = re.search(r"\{.*\}", raw, re.DOTALL)
-    if not match:
-        raise ValueError("Critic response contains no JSON object.")
-    report = json.loads(match.group(0))
-    score = report.get("score")
+    text = raw.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE).strip()
+    try:
+        report = json.loads(text)
+    except json.JSONDecodeError:
+        decoder = json.JSONDecoder()
+        start = text.find("{")
+        if start < 0:
+            raise ValueError("Critic response contains no JSON object.")
+        report, end = decoder.raw_decode(text[start:])
+        if text[start + end:].strip():
+            raise ValueError("Critic response contains text outside its JSON object.")
+    if not isinstance(report, dict):
+        raise ValueError("Critic response must be one JSON object.")
+    reported_score = report.get("score")  # Accepted only for replaying historical artifacts.
     dimensions = report.get("dimensions")
-    if not isinstance(score, (int, float)) or not 0 <= score <= 100 or not isinstance(dimensions, dict):
-        raise ValueError("Critic score or dimensions are missing/invalid.")
+    if not isinstance(dimensions, dict):
+        raise ValueError("Critic dimensions are missing/invalid.")
     for key in DIMENSIONS:
         value = dimensions.get(key)
         if not isinstance(value, (int, float)) or not 0 <= value <= 25:
             raise ValueError(f"Invalid critic dimension: {key}")
     expected_score = sum(float(dimensions[key]) for key in DIMENSIONS)
-    score_consistent = abs(float(score) - expected_score) <= 0.5
+    if reported_score is not None and (not isinstance(reported_score, (int, float)) or not 0 <= reported_score <= 100):
+        raise ValueError("Legacy critic score is invalid.")
+    score_consistent = reported_score is None or abs(float(reported_score) - expected_score) <= 0.5
+    justifications = report.get("dimension_justifications", {})
+    if not isinstance(justifications, dict):
+        raise ValueError("Critic dimension_justifications must be an object.")
+    if justifications and any(not isinstance(justifications.get(key), str) or not justifications[key].strip() for key in DIMENSIONS):
+        raise ValueError("Critic must justify each score dimension with concise text.")
     tree = ast.parse(tests_source)
     test_nodes = {node.name: node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_")}
     names = set(test_nodes)
     execution_text = json.dumps(execution or {}, ensure_ascii=False)
     issues = report.get("issues")
-    if not isinstance(issues, list):
+    if not isinstance(issues, list) or len(issues) > 3:
         raise TypeError("Critic issues must be a JSON list.")
     grounded, unsupported, refuted, uncertain = [], [], [], []
     source = source_context or (execution or {}).get("source_context", "") or (execution or {}).get("source", "")
@@ -216,6 +265,9 @@ def validate_critic_response(raw: str, tests_source: str, execution: dict[str, A
             isinstance(issue, dict)
             and (issue.get("test_name") in names or issue.get("test_name") in {"test suite", "pytest collection", "environment"})
             and issue.get("severity") in SEVERITIES
+            # Keep legacy stored responses readable; the native Ollama schema
+            # requires category for every new Critic response.
+            and issue.get("category") in {None, "test_defect", "source_defect", "environment_defect", "contract_uncertainty"}
             and isinstance(issue.get("evidence"), str)
             and bool(issue["evidence"].strip())
             and (issue["evidence"] in tests_source or issue["evidence"] in execution_text)
@@ -360,9 +412,10 @@ def validate_critic_response(raw: str, tests_source: str, execution: dict[str, A
         # the aggregate instead of discarding useful findings when a small
         # model mis-adds its total score.
         "score": round(expected_score, 2),
-        "reported_score": round(float(score), 2),
+        "reported_score": round(float(reported_score), 2) if reported_score is not None else None,
         "score_consistent": score_consistent,
         "dimensions": {key: round(float(dimensions[key]), 2) for key in DIMENSIONS},
+        "dimension_justifications": {key: str(justifications.get(key, ""))[:500] for key in DIMENSIONS},
         "issues": grounded,
         "unsupported_issues": unsupported,
         "refuted_issues": refuted,
