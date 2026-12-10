@@ -240,14 +240,31 @@ def build_project_intelligence(
             continue
         declarations = []
         parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+
+        def enclosing_functions(node):
+            scopes = []
+            parent = parents.get(node)
+            while parent:
+                if isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    scopes.append(parent)
+                parent = parents.get(parent)
+            return scopes
+
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                nested_scopes = enclosing_functions(node)
                 class_owner = parents.get(node)
                 while class_owner and not isinstance(class_owner, ast.ClassDef):
                     class_owner = parents.get(class_owner)
+                qualified_parts = [scope.name for scope in reversed(nested_scopes)]
+                if class_owner:
+                    qualified_parts.insert(0, class_owner.name)
+                qualified_parts.append(node.name)
                 declarations.append({
                     "kind": "async_function" if isinstance(node, ast.AsyncFunctionDef) else "function",
-                    "name": node.name, "qualified_name": f"{class_owner.name}.{node.name}" if class_owner else node.name,
+                    "name": node.name, "qualified_name": ".".join(qualified_parts),
+                    "callable_visibility": "nested_helper" if nested_scopes else "public_callable",
+                    "enclosing_public_callable": nested_scopes[-1].name if nested_scopes else None,
                     "line": node.lineno, "end_line": getattr(node, "end_lineno", node.lineno),
                     "signature": _function_signature(node), "decorators": [_decorator_name(d) for d in node.decorator_list],
                     "docstring": (ast.get_docstring(node) or "")[:300],
@@ -282,14 +299,19 @@ def build_project_intelligence(
                 while owner and not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     owner = parents.get(owner)
                 if owner:
-                    function_name = owner.name
-                    class_owner = parents.get(owner)
+                    branch_callable = owner.name
+                    scopes = enclosing_functions(owner)
+                    public_owner = scopes[-1] if scopes else owner
+                    function_name = public_owner.name
+                    class_owner = parents.get(public_owner)
                     while class_owner and not isinstance(class_owner, ast.ClassDef):
                         class_owner = parents.get(class_owner)
                     if class_owner:
                         function_name = f"{class_owner.name}.{function_name}"
                     branch["target"] = f"{relative}::{function_name}"
-                    branch["function_signature"] = _function_signature(owner)
+                    branch["branch_callable"] = branch_callable
+                    branch["nested_helper"] = bool(scopes)
+                    branch["function_signature"] = _function_signature(public_owner)
                 else:
                     branch["target"] = relative
                 coverage = uncovered_by_file.get(relative, {})

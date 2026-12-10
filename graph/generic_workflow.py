@@ -62,7 +62,11 @@ def _safe(node):
                 if run_dir:
                     with (Path(run_dir) / "agent_traces.jsonl").open("a", encoding="utf-8") as stream:
                         stream.write(json.dumps(trace, ensure_ascii=False) + "\n")
-            node_status = "failed" if result.get("run_error") else "partial" if trace and trace.get("status") == "partial" else "completed"
+            node_status = ("suspended" if result.get("provider_suspension") else
+                           "failed" if result.get("run_error") else
+                           "partial" if trace and trace.get("status") == "partial" else "completed")
+            if result.get("provider_suspension"):
+                event["provider_suspension"] = result["provider_suspension"]
             event.update({"timestamp": datetime.now(UTC).isoformat(), "status": node_status})
             if run_dir:
                 with (Path(run_dir) / "events.jsonl").open("a", encoding="utf-8") as stream:
@@ -78,9 +82,21 @@ def _safe(node):
             if run_dir:
                 with (Path(run_dir) / "events.jsonl").open("a", encoding="utf-8") as stream:
                     stream.write(json.dumps(event, ensure_ascii=False) + "\n")
+            quota_kind = getattr(error, "quota_kind", None)
+            retry_after = getattr(error, "retry_after", None)
             blocker = ({"category": category, "phase": phase, "retryable": bool(getattr(error, "retryable", False)), "message": str(error)[:6000]}
                        if category or phase else None)
-            return {"run_error": message, "run_blocker": blocker, "errors": [*state.get("errors", []), message], "stage": "error"}
+            if blocker and quota_kind:
+                blocker["quota_kind"] = quota_kind
+            if blocker and retry_after is not None:
+                blocker["retry_after_seconds"] = retry_after
+            suspension = ({"kind": quota_kind, "retry_after_seconds": retry_after,
+                           "reason": str(error)[:1200], "phase": phase or node_name}
+                          if category == "provider_quota_exhausted" and quota_kind == "TPD" else None)
+            if suspension:
+                event["provider_suspension"] = suspension
+            return {"run_error": message, "run_blocker": blocker, "provider_suspension": suspension,
+                    "errors": [*state.get("errors", []), message], "stage": "error"}
     return wrapped
 
 
@@ -88,6 +104,16 @@ def _after(state):
     # Full baseline coverage is not a reason to skip the generated-test
     # execution/critic/repair cycle. It only satisfies the coverage objective.
     return "finalize" if state.get("run_error") else "generator"
+
+
+def _after_analyst(state):
+    if state.get("run_error"):
+        return "finalize"
+    if state.get("analyst_no_actionable_work"):
+        _record_stop_reason(state, "no_actionable_objective",
+                            "The last executed candidate has no uncovered line/branch, grounded repair target, or distinct measurable scenario; preserved the best candidate without another generation.")
+        return "finalize"
+    return "generator"
 
 
 def _after_generation(state):
@@ -105,8 +131,7 @@ def _after_generation(state):
 
 
 def _retry_or_finish(state):
-    if (state.get("run_error") or state.get("accepted") or state.get("stagnated")
-            or (state.get("critic_uncertain") and not state.get("mutation_repair_targets"))):
+    if (state.get("provider_suspension") or state.get("run_error") or state.get("accepted") or state.get("stagnated")):
         return "finalize"
     execution = state.get("execution_result") or {}
     if execution.get("execution_status") in {"environment_error", "timeout", "runner_error"}:
@@ -132,6 +157,14 @@ def _retry_or_finish(state):
             and int(state.get("repair_attempt", 0)) < int(state.get("max_repair_attempts", 2))
             and int(state.get("llm_calls", 0)) < max_calls):
         return "repair"
+    if state.get("critic_uncertain") and not has_generator_work:
+        _record_stop_reason(state, "critic_uncertainty_without_repair_target",
+                            "Critic evidence or score rationale is uncertain, and no grounded test, mutation, execution or coverage repair target remains. Preserve the candidate for explicit review instead of generating again.")
+        return "finalize"
+    if not has_generator_work and state.get("best_candidate"):
+        _record_stop_reason(state, "no_actionable_objective",
+                            "No failing generated test, grounded Critic repair, uncovered measurable branch, or surviving mutant targets the current candidate; stop without another generation.")
+        return "finalize"
     if int(state.get("llm_calls", 0)) >= max_calls:
         return "finalize"
     if int(state.get("iteration", 0)) + 1 < max(1, int(state.get("max_iterations", 2))):
@@ -193,7 +226,7 @@ def build_generic_workflow(checkpointer=None, *, interrupt_before=None):
     graph.add_node("finalize", _safe(finalize_node))
     graph.add_edge(START, "analyze")
     graph.add_conditional_edges("analyze", _after, {"finalize": "finalize", "generator": "analyst"})
-    graph.add_conditional_edges("analyst", lambda s: "finalize" if s.get("run_error") else "generator", {"finalize": "finalize", "generator": "generator"})
+    graph.add_conditional_edges("analyst", _after_analyst, {"finalize": "finalize", "generator": "generator"})
     graph.add_conditional_edges("generator", _after_generation, {"finalize": "finalize", "critic": "critic", "validation": "validation"})
     graph.add_conditional_edges("validation", lambda s: "finalize" if s.get("run_error") else "critic", {"finalize": "finalize", "critic": "critic"})
     graph.add_conditional_edges("critic", _retry_or_finish, {"finalize": "finalize", "retry": "retry", "repair": "repair"})

@@ -157,7 +157,8 @@ class SmartTestService:
 
     def get_llm_settings(self) -> dict[str, Any]:
         defaults = {"provider": "ollama", "model": "qwen2.5-coder:7b", "base_url": "http://localhost:11434",
-                    "temperature": 0.0, "top_p": None, "timeout_seconds": 180, "max_output_tokens": 512}
+                    "temperature": 0.0, "top_p": None, "timeout_seconds": 180, "max_output_tokens": 512,
+                    "rpm_limit": None, "tpm_limit": None}
         if self.llm_settings_path.is_file():
             try:
                 saved = json.loads(self.llm_settings_path.read_text(encoding="utf-8"))
@@ -176,7 +177,7 @@ class SmartTestService:
             return bool(os.getenv("OPENAI_API_KEY"))
 
     def save_llm_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
-        allowed = {"provider", "model", "base_url", "temperature", "top_p", "timeout_seconds", "max_output_tokens"}
+        allowed = {"provider", "model", "base_url", "temperature", "top_p", "timeout_seconds", "max_output_tokens", "rpm_limit", "tpm_limit"}
         if set(payload) - allowed:
             raise HTTPException(422, "Unsupported LLM settings field")
         current = self.get_llm_settings()
@@ -199,6 +200,9 @@ class SmartTestService:
             raise HTTPException(422, "timeout_seconds must be from 10 to 3600")
         if not isinstance(config["max_output_tokens"], int) or not 32 <= config["max_output_tokens"] <= 8192:
             raise HTTPException(422, "max_output_tokens must be from 32 to 8192")
+        for field, maximum in (("rpm_limit", 100_000), ("tpm_limit", 10_000_000)):
+            if config[field] is not None and (not isinstance(config[field], int) or not 1 <= config[field] <= maximum):
+                raise HTTPException(422, f"{field} must be null or from 1 to {maximum}")
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.llm_settings_path.write_text(json.dumps({key: config[key] for key in allowed}, indent=2), encoding="utf-8")
         return self.get_llm_settings()
@@ -519,6 +523,9 @@ class SmartTestService:
             "SMARTTEST_LLM_TIMEOUT_SECONDS": str(llm_settings.get("timeout_seconds", 180)),
             "SMARTTEST_LLM_MAX_OUTPUT_TOKENS": str(llm_settings.get("max_output_tokens", 512)),
         })
+        for setting, environment in (("rpm_limit", "SMARTTEST_LLM_RPM_LIMIT"), ("tpm_limit", "SMARTTEST_LLM_TPM_LIMIT")):
+            if llm_settings.get(setting) is not None:
+                child_env[environment] = str(llm_settings[setting])
         if llm_settings.get("top_p") is not None:
             child_env["SMARTTEST_LLM_TOP_P"] = str(llm_settings["top_p"])
         child_env["SMARTTEST_LLM_API_KEY_ENV"] = "SMARTTEST_DESKTOP_API_KEY"
@@ -1452,6 +1459,9 @@ class SmartTestService:
             row["summary"] = {
                 "coverage_before": report.get("coverage_before"),
                 "coverage_after": report.get("coverage_after"),
+                "combined_coverage_before": report.get("combined_coverage_before"),
+                "combined_coverage_after": report.get("combined_coverage_after"),
+                "coverage_metric_version": report.get("coverage_metric_version"),
                 "generated_tests": critic.get("test_functions"),
                 "generated_passed": critic.get("generated_tests_passed"),
                 "generated_failed": critic.get("generated_tests_failed"),
@@ -1531,17 +1541,24 @@ class SmartTestService:
                 if item["name"] in tested_names or item["id"] in tested_names
             })
             if artifact.name == "execution-result.json" and artifact.parent.parent == run_dir:
-                execution = {**execution, "coverage": (run.get("report") or {}).get("coverage_after", execution.get("coverage"))}
+                report = run.get("report") or {}
+                coverage_report = report.get("coverage_after_report")
+                if isinstance(coverage_report, dict):
+                    execution = {**execution, "coverage": coverage_report}
             results.append({"id": f"{run_id}-{digest(str(artifact.relative_to(run_dir)).encode())[:12]}", "run_id": run_id,
                             "created_at": datetime.fromtimestamp(artifact.stat().st_mtime, UTC).isoformat(), "source": "workflow",
                             "proposal_ids": proposal_ids, "result": execution, "artifact": artifact.relative_to(run_dir).as_posix()})
         if not artifacts:
             execution = (run.get("report") or {}).get("execution")
             if isinstance(execution, dict):
+                execution = dict(execution)
+                coverage_report = (run.get("report") or {}).get("coverage_after_report")
+                if isinstance(coverage_report, dict):
+                    execution["coverage"] = coverage_report
                 tested_names = set(execution.get("generated_passed_tests", [])) | set(execution.get("generated_failed_tests", []))
                 proposal_ids = [item["id"] for item in run.get("proposals", []) if item["name"] in tested_names or item["id"] in tested_names]
                 results.append({"id": f"{run_id}-workflow", "run_id": run_id, "created_at": run["created_at"], "source": "workflow",
-                                "proposal_ids": proposal_ids, "result": {**execution, "coverage": (run.get("report") or {}).get("coverage_after")}})
+                                "proposal_ids": proposal_ids, "result": execution})
         # Every artifact is one real pytest invocation; expose it once, newest first.
         unique = {item["id"]: item for item in results if item.get("run_id") == run_id}
         return sorted(unique.values(), key=lambda item: item["created_at"], reverse=True)

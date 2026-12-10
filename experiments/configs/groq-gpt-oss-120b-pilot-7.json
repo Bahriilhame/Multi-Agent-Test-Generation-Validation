@@ -1,0 +1,28 @@
+{
+  "protocol_name": "SmartTest-AI frozen seven-instance test-generation pilot",
+  "protocol_version": 1,
+  "benchmark_score_claim": "Adapted test-generation protocol only; not official HumanEval, MBPP or SWE-bench score",
+  "benchmarks": {
+    "humaneval": ["HumanEval/127", "HumanEval/124", "HumanEval/130"],
+    "mbpp": ["16", "453", "117"],
+    "swebench": ["django__django-13551"]
+  },
+  "seed": 42,
+  "strategies": ["reference", "direct", "multiagent"],
+  "suite_profile": "partial",
+  "provider": "openai-compatible",
+  "model": "openai/gpt-oss-120b",
+  "base_url": "https://api.groq.com/openai/v1",
+  "docker_image": "auto",
+  "swe_environment": "official",
+  "swe_split": "test",
+  "tool_first": true,
+  "iterations": 2,
+  "llm_budget": 6,
+  "generation_tokens": 750,
+  "timeout_seconds": 180,
+  "minimum_quality_score": 70,
+  "agent_config": "experiments/configs/groq-gpt-oss-120b-agents.json",
+  "selection_file": "experiments/configs/groq-gpt-oss-120b-pilot-7-selection.json",
+  "holdout_independence": "Evaluator-only partition from public official checks, hidden from agent files and prompts; not private, statistically independent, or protected from pretraining knowledge."
+}

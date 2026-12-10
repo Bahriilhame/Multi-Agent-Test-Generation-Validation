@@ -48,9 +48,43 @@ def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _coverage(execution: dict[str, Any] | None) -> tuple[float | None, float | None]:
+def _coverage_details(execution: dict[str, Any] | None) -> dict[str, float | None]:
     totals = ((execution or {}).get("coverage") or {}).get("totals") or {}
-    return totals.get("percent_covered"), totals.get("percent_branches_covered")
+    # Coverage.py's percent_covered is a combined statement+branch ratio when
+    # branch=True. Never label that value as line coverage.
+    statements = totals.get("percent_statements_covered")
+    if statements is None:
+        covered, count = totals.get("covered_lines"), totals.get("num_statements")
+        statements = round(100 * covered / count, 2) if isinstance(covered, (int, float)) and isinstance(count, (int, float)) and count else None
+    return {
+        "line": statements,
+        "branch": totals.get("percent_branches_covered"),
+        "combined": totals.get("percent_covered"),
+    }
+
+
+def _coverage(execution: dict[str, Any] | None) -> tuple[float | None, float | None]:
+    metrics = _coverage_details(execution)
+    return metrics["line"], metrics["branch"]
+
+
+def _mutation_metrics(mutation: dict[str, Any] | None) -> dict[str, Any]:
+    """Return global and incremental mutation rates with explicit denominators."""
+    value = mutation or {}
+    mutants = value.get("mutants") or []
+    executed = int(value.get("mutants_executed") or 0)
+    killed = int(value.get("killed") or 0)
+    inc_n = int(value.get("incremental_mutants_executed") or 0)
+    inc_killed = int(value.get("incremental_killed") or 0)
+    return {
+        "global_score": value.get("mutation_score"), "global_killed": killed, "global_denominator": executed,
+        "incremental_score": value.get("incremental_mutation_score"), "incremental_killed": inc_killed,
+        "incremental_denominator": inc_n,
+        "additional_detected": int(value.get("incremental_killed") or 0),
+        "additional_denominator": inc_n,
+        "baseline_already_killed": int(value.get("baseline_already_killed") or 0),
+        "incremental_comparable": inc_n > 0,
+    }
 
 
 def _coverage_delta(before: Any, after: Any) -> float | None:
@@ -152,14 +186,33 @@ def _read_json(path: Path, default: Any = None) -> Any:
         return default
 
 
-def _usage(path: Path) -> dict[str, int]:
+def _usage(path: Path) -> dict[str, Any]:
     value = _read_json(path, {}) or {}
     calls = value.get("calls", [])
     return {
         "calls": len(calls),
         "prompt": sum(int(call.get("prompt_tokens") or 0) for call in calls),
         "output": sum(int(call.get("output_tokens") or 0) for call in calls),
+        "provider_retries": sum(int(call.get("provider_retries") or 0) for call in calls),
+        "provider_retry_wait_seconds": round(sum(float(call.get("provider_retry_wait_seconds") or 0) for call in calls), 3),
+        "provider_attempts": sum(int(call.get("provider_attempts") if call.get("provider_attempts") is not None else
+                                      ((1 if call.get("outcome") in {"completed", "failed"} or int(call.get("provider_retries") or 0) else 0) + int(call.get("provider_retries") or 0)))
+                                  for call in calls),
+        "provider_quota_waits": sum(int(call.get("provider_quota_waits") or 0) for call in calls),
+        "provider_quota_wait_seconds": round(sum(float(call.get("provider_quota_wait_seconds") or 0) for call in calls), 3),
+        "estimated_prompt_tokens": sum(int(call.get("estimated_prompt_tokens") or 0) for call in calls),
+        "estimated_total_tokens": sum(int(call.get("estimated_total_tokens") or 0) for call in calls),
     }
+
+
+def _append_llm_call(path: Path, call: dict[str, Any]) -> None:
+    call.setdefault("timestamp", datetime.now(UTC).isoformat())
+    data = _read_json(path, {}) or {}
+    calls = data.setdefault("calls", [])
+    calls.append(call)
+    data["total"] = len(calls)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def _swe_source_context(task: dict[str, Any], root: Path) -> tuple[str, list[str]]:
@@ -218,11 +271,31 @@ def _common_critic(
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "evaluation.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     usage = _usage(run_dir / "llm_calls.json")
+    call_rows = (_read_json(run_dir / "llm_calls.json", {}) or {}).get("calls", [])
+    comparable_global = result.get("score") if result.get("assessment_status") == "evaluated" and isinstance(result.get("semantic_score"), (int, float)) else None
+    critic_view = dict(result)
+    critic_view["reported_score"] = result.get("score")
+    critic_view["technical_score"] = result.get("heuristic_score")
+    critic_view["global_score"] = comparable_global
+    critic_view["score"] = comparable_global
     return {
         "status": "accepted" if result.get("accepted") else "uncertain" if result.get("assessment_status") == "uncertain" else "not_accepted",
-        "score": result.get("score"), "semantic_score": result.get("semantic_score"),
-        "accepted": result.get("accepted"), "critic": result,
+        "assessment_status": result.get("assessment_status"),
+        "technical_score": result.get("heuristic_score"), "semantic_score": result.get("semantic_score"),
+        "global_score": result.get("score") if result.get("assessment_status") == "evaluated" and isinstance(result.get("semantic_score"), (int, float)) else None,
+        "score": result.get("score") if result.get("assessment_status") == "evaluated" and isinstance(result.get("semantic_score"), (int, float)) else None,
+        "accepted": result.get("accepted"), "critic": critic_view,
+        "provider_suspension": _provider_suspension({"critic": critic_view}),
         "llm_calls": usage["calls"], "tokens": {"prompt": usage["prompt"], "output": usage["output"]},
+        "provider_retries": usage["provider_retries"], "provider_retry_wait_seconds": usage["provider_retry_wait_seconds"],
+        "provider_attempts": usage["provider_attempts"], "provider_quota_waits": usage["provider_quota_waits"],
+        "provider_quota_wait_seconds": usage["provider_quota_wait_seconds"],
+        "llm_duration_seconds": round(sum(float(call.get("duration_seconds") or 0) for call in call_rows), 3),
+        "llm_active_seconds": round(sum(max(0.0, float(call.get("duration_seconds") or 0)
+                                         - float(call.get("provider_retry_wait_seconds") or 0)
+                                         - float(call.get("provider_quota_wait_seconds") or 0)) for call in call_rows), 3),
+        "provider_attempts": usage["provider_attempts"], "provider_quota_waits": usage["provider_quota_waits"],
+        "provider_quota_wait_seconds": usage["provider_quota_wait_seconds"],
         "evaluator": "same post-hoc Critique-Pertinence node, schema, evidence validator, and thresholds for all generated candidates",
     }
 
@@ -299,16 +372,58 @@ def _direct(
     (run_dir / "generation_prompt.txt").write_text(prompt, encoding="utf-8")
     usage, token = begin_capture()
     started = time.perf_counter()
+    response = ""
+    call_error = None
     try:
         response = ask_llm(prompt, max_output_tokens=int(profile["max_output_tokens"]), max_retries=0,
                            model_name=profile["model"], timeout_seconds=profile["timeout_seconds"],
                            num_ctx=profile["num_ctx"], num_thread=profile["num_thread"], keep_alive=profile["keep_alive"],
                            provider=profile["provider"], base_url=profile["base_url"], api_key_env=profile["api_key_env"], api_key_ref=profile.get("api_key_ref"), temperature=profile["temperature"], top_p=profile.get("top_p"))
+    except Exception as exc:
+        call_error = exc
     finally:
         end_capture(token)
     elapsed = round(time.perf_counter() - started, 3)
+    _append_llm_call(run_dir / "llm_calls.json", {
+        "agent": "generator", "iteration": 0, "duration_seconds": elapsed,
+        "outcome": "failed" if call_error else "completed", "attempt": 1,
+        "prompt_chars": len(prompt), "response_chars": len(str(response)) if not call_error else None,
+        "provider": profile["provider"], "model": profile["model"],
+        "requested_output_tokens": int(profile["max_output_tokens"]), "effective_output_tokens": int(profile["max_output_tokens"]),
+        "prompt_tokens": usage.get("prompt_tokens"), "output_tokens": usage.get("output_tokens"),
+        "provider_retries": usage.get("provider_retries", 0), "provider_retry_wait_seconds": usage.get("provider_retry_wait_seconds", 0),
+        "provider_attempts": usage.get("provider_attempts", 0), "provider_quota_waits": usage.get("provider_quota_waits", 0),
+        "provider_quota_wait_seconds": usage.get("provider_quota_wait_seconds", 0),
+        "finish_reason": usage.get("finish_reason"), "error_type": type(call_error).__name__ if call_error else None,
+        "error_detail": str(call_error)[:2000] if call_error else None,
+    })
+    generation_usage = _usage(run_dir / "llm_calls.json")
+    generation_calls = (_read_json(run_dir / "llm_calls.json", {}) or {}).get("calls", [])
+    generation_duration = round(sum(float(call.get("duration_seconds") or 0) for call in generation_calls), 3)
+    if call_error:
+        return {"status": "error", "error_phase": "generation", "error_type": type(call_error).__name__,
+                "error": str(call_error), "provider_category": getattr(call_error, "category", None),
+                "provider_quota_kind": getattr(call_error, "quota_kind", None),
+                "provider_retry_after_seconds": getattr(call_error, "retry_after", None),
+                "llm_calls": generation_usage["calls"], "generation_llm_calls": generation_usage["calls"],
+                "common_evaluator_llm_calls": 0, "tokens": {"prompt": generation_usage["prompt"], "output": generation_usage["output"]},
+                "provider_retries": generation_usage["provider_retries"], "provider_retry_wait_seconds": generation_usage["provider_retry_wait_seconds"],
+                "provider_attempts": generation_usage["provider_attempts"], "provider_quota_waits": generation_usage["provider_quota_waits"],
+                "provider_quota_wait_seconds": generation_usage["provider_quota_wait_seconds"],
+                "llm_duration_seconds": generation_duration, "duration_seconds": round(time.perf_counter() - total_started, 3)}
+    (run_dir / f"generation_response_attempt-{len(generation_calls):02d}.txt").write_text(str(response), encoding="utf-8")
     generated = humaneval.extract_python_code(response)
-    names = humaneval.validate_generated_code(generated)
+    try:
+        names = humaneval.validate_generated_code(generated)
+    except (SyntaxError, ValueError) as exc:
+        return {"status": "error", "error_phase": "generation_syntax", "error_type": type(exc).__name__,
+                "error": str(exc), "generated_tests": generated, "llm_calls": generation_usage["calls"], "generation_llm_calls": generation_usage["calls"],
+                "common_evaluator_llm_calls": 0, "tokens": {"prompt": generation_usage["prompt"], "output": generation_usage["output"]},
+                "provider_retries": generation_usage["provider_retries"], "provider_retry_wait_seconds": generation_usage["provider_retry_wait_seconds"],
+                "provider_attempts": generation_usage["provider_attempts"], "provider_quota_waits": generation_usage["provider_quota_waits"],
+                "provider_quota_wait_seconds": generation_usage["provider_quota_wait_seconds"],
+                "llm_duration_seconds": generation_duration, "duration_seconds": round(time.perf_counter() - total_started, 3),
+                "prompt_profile": {"role": "generator", "model": profile["model"], "max_output_tokens": profile["max_output_tokens"]}}
     execution = run_in_docker(root, run_dir / "pytest-generated", generated, image=image, timeout_seconds=timeout)
     tests_ast = ast.parse(generated)
     has_assertions = sum(isinstance(node, ast.Assert) for node in ast.walk(tests_ast))
@@ -332,16 +447,27 @@ def _direct(
         "assertions": has_assertions,
         "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
         "prompt_chars": len(prompt), "prompt_profile": {"role": "generator", "model": profile["model"], "max_output_tokens": profile["max_output_tokens"], "timeout_seconds": profile["timeout_seconds"], "context_truncated": prompt_meta["prompt_truncated"]},
-        "llm_duration_seconds": elapsed,
+        "llm_duration_seconds": generation_duration + float(common.get("llm_duration_seconds") or 0),
+        "llm_active_seconds": max(0.0, generation_duration - generation_usage["provider_retry_wait_seconds"] - generation_usage["provider_quota_wait_seconds"]) + float(common.get("llm_active_seconds") or 0),
+        "docker_duration_seconds": float(execution.get("duration_seconds") or 0),
         "duration_seconds": round(time.perf_counter() - total_started, 3),
-        "llm_calls": 1 + common["llm_calls"], "generation_llm_calls": 1,
+        "llm_calls": generation_usage["calls"] + common["llm_calls"], "generation_llm_calls": generation_usage["calls"],
         "common_evaluator_llm_calls": common["llm_calls"],
-        "tokens": {"prompt": int(usage.get("prompt_tokens") or 0) + common["tokens"]["prompt"],
-                   "output": int(usage.get("output_tokens") or 0) + common["tokens"]["output"]},
+        "provider_retries": generation_usage["provider_retries"] + int(common.get("provider_retries") or 0),
+        "provider_retry_wait_seconds": round(generation_usage["provider_retry_wait_seconds"] + float(common.get("provider_retry_wait_seconds") or 0), 3),
+        "provider_attempts": generation_usage["provider_attempts"] + int(common.get("provider_attempts") or 0),
+        "provider_quota_waits": generation_usage["provider_quota_waits"] + int(common.get("provider_quota_waits") or 0),
+        "provider_quota_wait_seconds": round(generation_usage["provider_quota_wait_seconds"] + float(common.get("provider_quota_wait_seconds") or 0), 3),
+        "provider_attempts": generation_usage["provider_attempts"] + int(common.get("provider_attempts") or 0),
+        "provider_quota_waits": generation_usage["provider_quota_waits"] + int(common.get("provider_quota_waits") or 0),
+        "tokens": {"prompt": generation_usage["prompt"] + common["tokens"]["prompt"],
+                   "output": generation_usage["output"] + common["tokens"]["output"]},
         "execution": execution,
         **_test_pass_metrics(execution),
         "mutation": mutation,
         "line_coverage_before": before_line, "line_coverage": after_line,
+        "combined_coverage_before": _coverage_details(baseline)["combined"],
+        "combined_coverage": _coverage_details(execution)["combined"],
         "line_coverage_delta": round(after_line - before_line, 2) if before_line is not None and after_line is not None else None,
         "branch_coverage_before": before_branch, "branch_coverage": after_branch,
         "branch_coverage_delta": round(after_branch - before_branch, 2) if before_branch is not None and after_branch is not None else None,
@@ -407,9 +533,12 @@ def _swe_direct(task: dict[str, Any], base: Path, fixed: Path, run_dir: Path, im
         "duration_seconds": round(time.perf_counter() - total_started, 3),
         "llm_calls": 1 + common["llm_calls"], "generation_llm_calls": 1,
         "common_evaluator_llm_calls": common["llm_calls"],
+        "provider_retries": int(usage.get("provider_retries") or 0) + int(common.get("provider_retries") or 0),
+        "provider_retry_wait_seconds": round(float(usage.get("provider_retry_wait_seconds") or 0) + float(common.get("provider_retry_wait_seconds") or 0), 3),
         "tokens": {"prompt": int(usage.get("prompt_tokens") or 0) + common["tokens"]["prompt"],
                    "output": int(usage.get("output_tokens") or 0) + common["tokens"]["output"]},
-        "line_coverage": (fixed_result.get("coverage") or {}).get("totals", {}).get("percent_covered"),
+        "line_coverage": _coverage_details(fixed_result)["line"],
+        "combined_coverage": _coverage_details(fixed_result)["combined"],
         "branch_coverage": (fixed_result.get("coverage") or {}).get("totals", {}).get("percent_branches_covered"),
         "line_coverage_before": buggy_line,
         "line_coverage_delta": round(fixed_line - buggy_line, 2) if fixed_line is not None and buggy_line is not None else None,
@@ -468,6 +597,50 @@ def _multiagent(
     for call in usage.get("calls", []):
         tokens["prompt"] += int(call.get("prompt_tokens") or 0)
         tokens["output"] += int(call.get("output_tokens") or 0)
+    provider_suspension = report.get("provider_suspension")
+    if provider_suspension:
+        # Do not send a post-hoc Critic request after the agent graph has already
+        # observed an exhausted daily allowance. Persist the candidate/evidence
+        # and leave the common verdict explicitly pending for an explicit replay.
+        calls = usage.get("calls", [])
+        execution = report.get("execution") or state.get("execution_result") or {}
+        internal = report.get("critic") or {}
+        internal_verdict = (
+            "accepted" if internal.get("assessment_status") == "evaluated" and internal.get("accepted") is True else
+            "not_accepted" if internal.get("assessment_status") == "evaluated" else
+            "uncertain" if internal.get("assessment_status") == "uncertain" else "not_evaluated"
+        )
+        return {
+            "status": "provider_suspended", "operational_status": "provider_suspended",
+            "workflow_status": report.get("status"), "provider_suspension": provider_suspension,
+            "quality_status": "provider_suspended", "internal_verdict": internal_verdict,
+            "common_verdict": "not_evaluated_provider_suspended",
+            "common_evaluation": {"status": "not_evaluated_provider_suspended",
+                                  "reason": "Daily provider quota exhausted before the common evaluator call."},
+            "candidate_best_iteration": (report.get("coverage_goal") or {}).get("best_iteration"),
+            "best_candidate_preserved": bool(generated.strip()),
+            "accepted": report.get("accepted"), "generated_tests": generated,
+            "test_count": len(re.findall(r"^\s*(?:async\s+)?def\s+test_", generated, re.MULTILINE)),
+            "critic": internal, "execution": execution, **_test_pass_metrics(execution),
+            "line_coverage_before": _coverage_details(report.get("baseline") or {})["line"],
+            "line_coverage": _coverage_details(execution)["line"],
+            "combined_coverage": _coverage_details(execution)["combined"],
+            "branch_coverage_before": _coverage_details(report.get("baseline") or {})["branch"],
+            "branch_coverage": _coverage_details(execution)["branch"],
+            "relevance": None, "agent_critic_relevance": internal.get("semantic_score"),
+            "llm_calls": int(report.get("llm_calls", state.get("llm_calls", len(calls))) or 0),
+            "pipeline_llm_calls": int(report.get("llm_calls", state.get("llm_calls", len(calls))) or 0),
+            "common_evaluator_llm_calls": 0, "tokens": tokens,
+            "provider_retries": sum(int(call.get("provider_retries") or 0) for call in calls),
+            "provider_retry_wait_seconds": round(sum(float(call.get("provider_retry_wait_seconds") or 0) for call in calls), 3),
+            "provider_attempts": sum(int(call.get("provider_attempts") or 0) for call in calls),
+            "provider_quota_waits": sum(int(call.get("provider_quota_waits") or 0) for call in calls),
+            "provider_quota_wait_seconds": round(sum(float(call.get("provider_quota_wait_seconds") or 0) for call in calls), 3),
+            "duration_seconds": elapsed, "run_error": report.get("error"),
+            "llm_duration_seconds": round(sum(float(call.get("duration_seconds") or 0) for call in calls), 3),
+            "autonomous_repair_attempts": len([row for row in state.get("iteration_history", []) if int(row.get("repair_attempt", 0)) > 0]),
+            "tool_first_enabled": tool_first_enabled,
+        }
     history = state.get("iteration_history", [])
     repair_rows = [index for index, row in enumerate(history) if int(row.get("repair_attempt", 0)) > 0]
     repair_successes = 0
@@ -496,25 +669,53 @@ def _multiagent(
     graph_tokens = tokens.copy()
     tokens = {"prompt": graph_tokens["prompt"] + common["tokens"]["prompt"],
               "output": graph_tokens["output"] + common["tokens"]["output"]}
+    graph_retries = sum(int(call.get("provider_retries") or 0) for call in usage.get("calls", []))
+    graph_retry_wait = sum(float(call.get("provider_retry_wait_seconds") or 0) for call in usage.get("calls", []))
+    graph_attempts = sum(int(call.get("provider_attempts") or (1 if call.get("outcome") in {"completed", "failed"} else 0)) for call in usage.get("calls", []))
+    graph_quota_waits = sum(int(call.get("provider_quota_waits") or 0) for call in usage.get("calls", []))
+    graph_quota_wait = sum(float(call.get("provider_quota_wait_seconds") or 0) for call in usage.get("calls", []))
     elapsed = round(time.perf_counter() - before, 3)
+    before_coverage = _coverage_details(baseline)
+    after_coverage = _coverage_details(execution)
+    internal = report.get("critic") or {}
+    internal_verdict = (
+        "accepted" if internal.get("assessment_status") == "evaluated" and internal.get("accepted") is True else
+        "not_accepted" if internal.get("assessment_status") == "evaluated" else
+        "uncertain" if internal.get("assessment_status") == "uncertain" else "not_evaluated"
+    )
+    generated_count = len(re.findall(r"^\s*(?:async\s+)?def\s+test_", generated, re.MULTILINE))
+    best_iteration = (report.get("coverage_goal") or {}).get("best_iteration")
     return {
-        "status": report.get("status"), "accepted": report.get("accepted"),
+        "status": report.get("status"), "workflow_status": report.get("status"),
+        "internal_verdict": internal_verdict, "common_verdict": common.get("status"),
+        "candidate_best_iteration": best_iteration,
+        "best_candidate_preserved": bool(generated_path.is_file() and generated.strip()),
+        "accepted": report.get("accepted"),
         "quality_status": common["status"], "common_evaluation": common,
-        "generated_tests": generated, "test_count": state.get("generated_test_count"),
-        "critic": report.get("critic"), "execution": execution,
+        "generated_tests": generated, "test_count": generated_count,
+        "critic": internal, "execution": execution,
         **_test_pass_metrics(execution),
         "mutation": mutation,
-        "line_coverage_before": report.get("coverage_before"), "line_coverage": report.get("coverage_after"),
-        "line_coverage_delta": report.get("coverage_delta_percentage_points"),
-        "branch_coverage_before": report.get("branch_coverage_before"), "branch_coverage": report.get("branch_coverage_after"),
-        "branch_coverage_delta": _coverage_delta(report.get("branch_coverage_before"), report.get("branch_coverage_after")),
+        "line_coverage_before": before_coverage["line"], "line_coverage": after_coverage["line"],
+        "combined_coverage_before": before_coverage["combined"], "combined_coverage": after_coverage["combined"],
+        "line_coverage_delta": _coverage_delta(before_coverage["line"], after_coverage["line"]),
+        "branch_coverage_before": before_coverage["branch"], "branch_coverage": after_coverage["branch"],
+        "branch_coverage_delta": _coverage_delta(before_coverage["branch"], after_coverage["branch"]),
         "coverage_comparison_interpretable": (report.get("critic") or {}).get("coverage_comparison_interpretable", True),
         "relevance": common.get("semantic_score"), "agent_critic_relevance": (report.get("critic") or {}).get("semantic_score"),
         "false_diagnostic_count": len(common["critic"].get("semantic_refuted_issues") or []),
         "unsupported_diagnostic_count": len(common["critic"].get("semantic_unsupported_issues") or []),
         "llm_calls": graph_calls + common["llm_calls"], "pipeline_llm_calls": graph_calls,
         "common_evaluator_llm_calls": common["llm_calls"], "tokens": tokens,
+        "provider_retries": graph_retries + int(common.get("provider_retries") or 0),
+        "provider_retry_wait_seconds": round(graph_retry_wait + float(common.get("provider_retry_wait_seconds") or 0), 3),
+        "provider_attempts": graph_attempts + int(common.get("provider_attempts") or 0),
+        "provider_quota_waits": graph_quota_waits + int(common.get("provider_quota_waits") or 0),
+        "provider_quota_wait_seconds": round(graph_quota_wait + float(common.get("provider_quota_wait_seconds") or 0), 3),
         "duration_seconds": elapsed, "run_error": state.get("run_error"),
+        "llm_duration_seconds": round(sum(float(call.get("duration_seconds") or 0) for call in usage.get("calls", [])) + float(common.get("llm_duration_seconds") or 0), 3),
+        "llm_active_seconds": round(sum(max(0.0, float(call.get("duration_seconds") or 0) - float(call.get("provider_retry_wait_seconds") or 0) - float(call.get("provider_quota_wait_seconds") or 0)) for call in usage.get("calls", [])) + float(common.get("llm_active_seconds") or 0), 3),
+        "docker_duration_seconds": round(sum(float(value.get("duration_seconds") or 0) for value in [execution, baseline]), 3),
         "regression_evidence": report.get("benchmark_regression_evidence") or state.get("benchmark_regression_evidence"),
         "autonomous_repair_attempts": len(repair_rows),
         "autonomous_repair_successes": repair_successes,
@@ -535,6 +736,13 @@ def _select(benchmark: str, tasks: list[dict[str, Any]], ids: list[str], limit: 
     selected = list(tasks)
     random.Random(seed).shuffle(selected)
     return selected[:min(limit, len(selected))]
+
+
+def _selected_ids(args: argparse.Namespace, benchmark: str) -> list[str]:
+    """Resolve a single-benchmark selection from CLI IDs or the cross-benchmark map."""
+    if getattr(args, "selection", None) is not None:
+        return [str(item) for item in args.selection.get(benchmark, [])]
+    return [str(item) for item in getattr(args, "task_id", [])]
 
 
 def _swe_prepare(task: dict[str, Any], work: Path) -> tuple[Path, Path, str]:
@@ -607,15 +815,61 @@ def _swe_runner_image(task: dict[str, Any], base: Path, folder: Path, mode: str)
 def _error_record(error: Exception, phase: str) -> dict[str, Any]:
     return {"status": "error", "error_phase": phase,
             "error_type": type(error).__name__, "error": str(error),
+            "provider_category": getattr(error, "category", None),
+            "provider_quota_kind": getattr(error, "quota_kind", None),
+            "provider_retry_after_seconds": getattr(error, "retry_after", None),
             "llm_calls": 0, "tokens": {"prompt": 0, "output": 0},
             "duration_seconds": 0.0}
 
 
+def _provider_suspension(record: dict[str, Any]) -> dict[str, Any] | None:
+    """Recognize a daily provider quota anywhere in a saved strategy/evaluator result."""
+    fragments: list[str] = []
+    quota_kind = record.get("provider_quota_kind")
+
+    def visit(value: Any, key: str = "") -> None:
+        nonlocal quota_kind
+        if isinstance(value, dict):
+            if value.get("quota_kind"):
+                quota_kind = value["quota_kind"]
+            elif value.get("kind") == "TPD":
+                quota_kind = "TPD"
+            for child_key, child in value.items():
+                if child_key in {"error", "error_detail", "critic_retry_error", "provider_category", "message", "detail"}:
+                    if isinstance(child, str):
+                        fragments.append(child)
+                visit(child, child_key)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child, key)
+
+    visit(record)
+    text = " ".join(fragments)
+    if quota_kind != "TPD" and not re.search(r"\b(?:tokens?\s*per\s*day|daily\s+tokens?|token\s+daily|TPD)\b", text, re.I):
+        return None
+    retry_after = record.get("provider_retry_after_seconds")
+    if retry_after is None:
+        match = re.search(r"retry_after_seconds[\"']?\s*[:=]\s*([0-9.]+)", text, re.I)
+        if match:
+            retry_after = float(match.group(1))
+    if retry_after is None:
+        match = re.search(r"try again in\s+([0-9.]+)\s*s", text, re.I)
+        if match:
+            retry_after = float(match.group(1))
+    return {"kind": "TPD", "retry_after_seconds": retry_after,
+            "reason": (text[:1500] or "Provider daily token allowance exhausted.")}
+
+
+def _strategy_is_complete(record: dict[str, Any]) -> bool:
+    if record.get("operational_status") == "provider_suspended":
+        return False
+    return record.get("status") not in {"error", "interrupted", "ERROR", "TIMEOUT", "provider_suspended"}
+
+
 def _needs_execution(result: dict[str, Any], strategies: list[str]) -> bool:
-    retryable = {"error", "interrupted", "ERROR", "TIMEOUT"}
     return any(
         name not in result.get("strategies", {})
-        or result["strategies"][name].get("status") in retryable
+        or not _strategy_is_complete(result["strategies"][name])
         for name in strategies
     )
 
@@ -697,9 +951,11 @@ def run(args: argparse.Namespace) -> int:
         manifest = {
             "run_id": run_id, "benchmarks": args.benchmarks, "selected_ids": {}, "swe_split": args.swe_split,
             "swe_environment": args.swe_environment,
-            "protocol_version": 4,
+            "protocol_version": 5,
             "shared_evaluator": "post-hoc Critique-Pertinence; same prompt/schema/evidence validator and thresholds for direct and multiagent candidates",
-            "mutation_metric": "incremental source mutants killed beyond the reference suite alone",
+                "metric_version": "2.0",
+                "coverage_metric_definition": "line=Coverage.py percent_statements_covered; branch=percent_branches_covered; combined=percent_covered (statements+branches)",
+                "mutation_metric": "Global score counts all executed mutants; incremental score counts only mutants surviving reference tests and killed by candidate tests, with each denominator reported separately.",
             "seed": args.seed, "model": args.model, "docker_image": args.docker_image,
             "strategies": args.strategies,
             "ollama_runtime": runtime_config,
@@ -712,14 +968,24 @@ def run(args: argparse.Namespace) -> int:
             "created_at": datetime.now(UTC).isoformat(),
             "protocol": "same official task IDs and agent-visible partial suite; reference vs one-shot direct vs LangGraph; all candidates receive the same post-hoc Critique-Pertinence evaluator at the configured quality threshold; evaluator-only holdout is a partition of public official checks and is not an independent private oracle; metrics are not official benchmark scores",
         }
+    provider_suspension: dict[str, Any] | None = None
+    manifest["status"] = "running"
+    manifest.pop("provider_suspension", None)
+    manifest["resumed_at"] = datetime.now(UTC).isoformat() if args.run_id else manifest.get("resumed_at")
+    (run_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     os.environ["OLLAMA_MODEL"] = args.model
     # llm_client reads its model at import time; synchronize both strategies.
     llm_client.MODEL_NAME = args.model
-    overall = {"run_id": run_id, "benchmark_metrics_type": "adapted test-generation protocol; not official benchmark score", "tasks": []}
+    overall = {"run_id": run_id, "metric_version": "2.0", "benchmark_metrics_type": "adapted test-generation protocol; not official benchmark score", "tasks": []}
     names = ("humaneval", "mbpp", "swebench") if args.benchmarks == "all" else (args.benchmarks,)
     for benchmark in names:
+        if provider_suspension:
+            break
+        if args.selection is not None and benchmark not in args.selection:
+            continue
         tasks, fingerprint = _load(benchmark, args.swe_split)
-        selected = _select(benchmark, tasks, args.task_id, args.limit, args.seed)
+        selected_ids = _selected_ids(args, benchmark)
+        selected = _select(benchmark, tasks, selected_ids, args.limit, args.seed)
         prior_ids = manifest.get("selected_ids", {}).get(benchmark)
         selected_ids = [_task_id(benchmark, task) for task in selected]
         if args.run_id and prior_ids is not None and prior_ids != selected_ids:
@@ -728,6 +994,8 @@ def run(args: argparse.Namespace) -> int:
         manifest.setdefault("dataset_fingerprints", {})[benchmark] = fingerprint
         (run_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
         for task in selected:
+            if provider_suspension:
+                break
             task_id = _task_id(benchmark, task)
             folder = run_dir / benchmark / _safe_id(task_id)
             folder.mkdir(parents=True, exist_ok=True)
@@ -753,7 +1021,7 @@ def run(args: argparse.Namespace) -> int:
                 result["reference_tests_sha256"] = hashlib.sha256(reference.encode("utf-8")).hexdigest()
                 result["holdout_tests_sha256"] = hashlib.sha256(holdout_reference.encode("utf-8")).hexdigest() if holdout_reference else None
                 for strategy in args.strategies:
-                    if strategy in result["strategies"] and result["strategies"][strategy].get("status") not in {"error", "interrupted", "ERROR", "TIMEOUT"}:
+                    if strategy in result["strategies"] and _strategy_is_complete(result["strategies"][strategy]):
                         continue
                     project = folder / strategy / "project"
                     project.mkdir(parents=True, exist_ok=True)
@@ -776,8 +1044,9 @@ def run(args: argparse.Namespace) -> int:
                                       "line_coverage_before": base_line, "line_coverage_delta": 0.0,
                                       "branch_coverage_before": base_branch, "branch_coverage_delta": 0.0,
                                       "coverage_comparison_interpretable": True,
-                                      "line_coverage": (execution.get("coverage") or {}).get("totals", {}).get("percent_covered"),
-                                      "branch_coverage": (execution.get("coverage") or {}).get("totals", {}).get("percent_branches_covered"),
+                                      "line_coverage": _coverage_details(execution)["line"],
+                                      "combined_coverage": _coverage_details(execution)["combined"],
+                                      "branch_coverage": _coverage_details(execution)["branch"],
                                       "llm_calls": 0, "tokens": {"prompt": 0, "output": 0}, "duration_seconds": round(time.perf_counter()-started, 3)}
                         elif strategy == "direct":
                             reference_execution = (result.get("strategies", {}).get("reference") or {}).get("execution")
@@ -792,10 +1061,18 @@ def run(args: argparse.Namespace) -> int:
                     except Exception as error:  # noqa: BLE001 - persist per-strategy errors and continue the corpus.
                         record = _error_record(error, "strategy_execution")
                     record["duration_seconds"] = round(time.perf_counter() - started, 3)
+                    if isinstance(record.get("mutation"), dict):
+                        record["mutation_metrics"] = _mutation_metrics(record["mutation"])
+                    record["suite_counts"] = {
+                        "visible_reference_checks": suite_split.get("initial_checks"),
+                        "holdout_checks": suite_split.get("holdout_checks"),
+                        "generated_test_functions": (len(record.get("test_names") or []) if record.get("generated_tests") is not None else None),
+                        "collected_total": (record.get("execution") or {}).get("collected") if isinstance(record.get("execution"), dict) else None,
+                    }
                     if strategy != "reference" and holdout_reference:
                         prompt_root = folder / strategy if strategy == "direct" else folder / strategy / "graph"
                         record["holdout_visibility_audit"] = _holdout_prompt_overlap(holdout_reference, prompt_root)
-                    if holdout_reference and strategy != "reference" and record.get("generated_tests"):
+                    if holdout_reference and strategy != "reference" and record.get("generated_tests") and record.get("status") not in {"error", "ERROR"}:
                         holdout_project = folder / "evaluator_holdout" / strategy / "project"
                         _write_case(holdout_project, source, holdout_reference)
                         holdout_execution = run_in_docker(
@@ -814,7 +1091,19 @@ def run(args: argparse.Namespace) -> int:
                         holdout_execution = run_in_docker(holdout_project, folder / "evaluator_holdout" / "reference" / "pytest", "", image=image, timeout_seconds=args.timeout)
                         record["evaluator_holdout"] = {"hidden_reference_checks": suite_split["holdout_checks"], "passed": holdout_execution.get("exit_code") == 0, "execution": holdout_execution, "agent_visible": False}
                     result["strategies"][strategy] = record
+                    provider_suspension = _provider_suspension(record)
+                    if provider_suspension:
+                        record["operational_status"] = "provider_suspended"
+                        record["blocker_category"] = "provider_quota_exhausted"
+                        provider_suspension.update({"benchmark": benchmark, "task_id": task_id, "strategy": strategy})
+                        manifest["status"] = "provider_suspended"
+                        manifest["provider_suspension"] = provider_suspension
+                        manifest["suspended_at"] = datetime.now(UTC).isoformat()
                     result_path.write_text(json.dumps(result, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+                    if provider_suspension:
+                        (run_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+                        print(f"{benchmark}/{task_id} {strategy}: suspended (provider daily quota)", flush=True)
+                        break
                     print(f"{benchmark}/{task_id} {strategy}: {record.get('status')}", flush=True)
             else:
                 if _needs_execution(result, args.strategies):
@@ -829,7 +1118,7 @@ def run(args: argparse.Namespace) -> int:
                         )
                     except Exception as error:  # noqa: BLE001 - persist environment failures instead of aborting the run.
                         for strategy in args.strategies:
-                            if strategy in result["strategies"] and result["strategies"][strategy].get("status") not in {"error", "interrupted", "ERROR", "TIMEOUT"}:
+                            if strategy in result["strategies"] and _strategy_is_complete(result["strategies"][strategy]):
                                 continue
                             result["strategies"][strategy] = _error_record(error, "environment_preparation")
                             result["strategies"][strategy]["duration_seconds"] = round(time.perf_counter() - preparation_started, 3)
@@ -851,7 +1140,19 @@ def run(args: argparse.Namespace) -> int:
                             record["duration_seconds"] = round(time.perf_counter() - started, 3)
                             record["environment"] = environment
                             result["strategies"][strategy] = record
+                            provider_suspension = _provider_suspension(record)
+                            if provider_suspension:
+                                record["operational_status"] = "provider_suspended"
+                                record["blocker_category"] = "provider_quota_exhausted"
+                                provider_suspension.update({"benchmark": benchmark, "task_id": task_id, "strategy": strategy})
+                                manifest["status"] = "provider_suspended"
+                                manifest["provider_suspension"] = provider_suspension
+                                manifest["suspended_at"] = datetime.now(UTC).isoformat()
                             result_path.write_text(json.dumps(result, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+                            if provider_suspension:
+                                (run_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+                                print(f"swebench/{task_id} {strategy}: suspended (provider daily quota)", flush=True)
+                                break
                             print(f"swebench/{task_id} {strategy}: {record.get('status')}", flush=True)
                     finally:
                         # Remove the private evaluator worktrees even after a
@@ -863,57 +1164,91 @@ def run(args: argparse.Namespace) -> int:
     errors = [
         (task["benchmark"], task["task_id"], name)
         for task in overall["tasks"] for name, item in task.get("strategies", {}).items()
-        if item.get("status") in {"error", "interrupted", "ERROR", "TIMEOUT"}
+        if item.get("operational_status") != "provider_suspended"
+        and item.get("status") in {"error", "interrupted", "ERROR", "TIMEOUT", "provider_suspended"}
     ]
-    manifest["status"] = "partial_or_failed" if errors else "completed"
+    manifest["status"] = "provider_suspended" if provider_suspension else "partial_or_failed" if errors else "completed"
     manifest["errors"] = errors
     (run_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     _write_reports(run_dir, overall)
     print(json.dumps({"run_id": run_id, "run_dir": str(run_dir), "tasks": len(overall["tasks"]), "status": manifest["status"]}, indent=2))
-    return 1 if errors else 0
+    # A quota suspension is a checkpointed, resumable stop, not a failed run.
+    return 0 if provider_suspension else 1 if errors else 0
 
 
 def _write_reports(run_dir: Path, overall: dict[str, Any]) -> None:
     (run_dir / "benchmark_results.json").write_text(json.dumps(overall, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+
+    def numeric(value: Any) -> bool:
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+    def paired_values(tasks: list[dict[str, Any]], strategy: str, getter) -> list[float]:
+        peers = [name for name in STRATEGIES if any(
+            name in task.get("strategies", {}) and numeric(getter(task["strategies"][name])) for task in tasks
+        )]
+        comparable = [task for task in tasks if all(
+            name in task.get("strategies", {}) and numeric(getter(task["strategies"][name])) for name in peers
+        )]
+        return [float(getter(task["strategies"][strategy])) for task in comparable
+                if strategy in task.get("strategies", {}) and numeric(getter(task["strategies"][strategy]))]
+
     lines = [
         "# Comparative benchmark protocol: test generation", "",
-        "> These are adapted test-generation metrics, not official HumanEval pass@k, MBPP scores, or SWE-bench resolution scores. False diagnostics count claims deterministically refuted by source/JUnit/oracle evidence; unsupported claims are reported separately and are not automatically called false. Mutation results prefer the incremental score: mutants killed by generated tests when the reference suite alone survives. SWE-bench coverage deltas cross source revisions and are descriptive only.",
-        "> The partial-profile holdout is evaluator-only and exact prompt exposure is audited, but its checks come from the public official suite; it is not a private or statistically independent oracle and cannot rule out model-pretraining leakage.", "",
+        "> Metric version 2.0. Adapted test-generation protocol; not official HumanEval pass@k, MBPP score, or SWE-bench resolution. Coverage line = Coverage.py `percent_statements_covered`; branch = `percent_branches_covered`; `percent_covered` is retained separately as the combined statement+branch ratio. Mutation global and incremental rates use explicit, distinct denominators; a zero incremental denominator is n/a, never substituted with the global score.",
+        "> The partial holdout is a deterministic, agent-hidden partition of public official checks. It is not a private or statistically independent oracle and may be known through pretraining. Prompt overlap audit checks exact matches only.",
+        "> Each quality/coverage/mutation mean is paired on the same instances for the strategies with valid values for that metric. Failed or unavailable results remain visible per instance and are not imputed.", "",
         "## Aggregate by benchmark and strategy", "",
-        "| Benchmark | Strategy | Tasks | Pytest pass % | Holdout pass % | Common evaluator | Line % (mean Δ) | Branch % (mean Δ) | Incremental mutation % | Bug detection % | Relevance | Refuted / unsupported claims | Repairs/success | LLM calls | Tokens in/out | Duration s |",
-        "|---|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Benchmark | Strategy | Available / selected | Failed | Pytest generated pass % (paired n) | Holdout pass % (paired n) | Lines % (paired n) | Branches % (paired n) | Incremental mutation % (paired n) | Common semantic % (paired n) | Common verdict accepted % | LLM calls | Tokens in/out | Duration s |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for benchmark in sorted({task["benchmark"] for task in overall["tasks"]}):
         tasks = [task for task in overall["tasks"] if task["benchmark"] == benchmark]
         strategies = sorted({name for task in tasks for name in task.get("strategies", {})})
         for strategy in strategies:
             rows = [task["strategies"][strategy] for task in tasks if strategy in task.get("strategies", {})]
-            mutations = [row.get("mutation", {}).get("incremental_mutation_score", row.get("mutation", {}).get("mutation_score")) for row in rows if isinstance(row.get("mutation"), dict)]
-            regressions = [row.get("regression_evidence", {}).get("detection_success") for row in rows if row.get("regression_evidence")]
+            failed = sum(str(row.get("status", "")).lower() in {"error", "failed", "interrupted", "timeout"} for row in rows)
+            test_values = paired_values(tasks, strategy, lambda row: row.get("test_success_rate_percent"))
+            line_values = paired_values(tasks, strategy, lambda row: row.get("line_coverage"))
+            branch_values = paired_values(tasks, strategy, lambda row: row.get("branch_coverage"))
+            mutation_values = paired_values(tasks, strategy, lambda row: (row.get("mutation") or {}).get("incremental_mutation_score"))
+            semantic_values = paired_values(tasks, strategy, lambda row: (row.get("common_evaluation") or {}).get("semantic_score"))
+            holdout_values = paired_values(tasks, strategy, lambda row: (100 if (row.get("evaluator_holdout") or {}).get("passed") is True else 0 if (row.get("evaluator_holdout") or {}).get("passed") is False else None))
+            evaluated = [row for row in rows if (row.get("common_evaluation") or {}).get("assessment_status") == "evaluated"]
+            accepted_rate = round(100 * sum((row.get("common_evaluation") or {}).get("accepted") is True for row in evaluated) / len(evaluated), 2) if evaluated else "n/a"
             token_in = sum(int((row.get("tokens") or {}).get("prompt") or 0) for row in rows)
             token_out = sum(int((row.get("tokens") or {}).get("output") or 0) for row in rows)
-            repairs = sum(int(row.get("autonomous_repair_attempts") or 0) for row in rows)
-            repair_successes = sum(int(row.get("autonomous_repair_successes") or 0) for row in rows)
-            evaluated = [row for row in rows if row.get("quality_status") is not None]
-            accepted_rate = round(100 * sum(row.get("quality_status") == "accepted" for row in evaluated) / len(evaluated), 2) if evaluated else "n/a"
-            holdouts = [row["evaluator_holdout"]["passed"] for row in rows if isinstance(row.get("evaluator_holdout"), dict) and isinstance(row["evaluator_holdout"].get("passed"), bool)]
-            holdout_rate = round(100 * sum(holdouts) / len(holdouts), 2) if holdouts else "n/a"
-            lines.append(f"| {benchmark} | {strategy} | {len(rows)} | {_mean([row.get('test_success_rate_percent') for row in rows])} | {holdout_rate} | {accepted_rate} | {_mean([row.get('line_coverage') for row in rows])} ({_mean([row.get('line_coverage_delta') for row in rows])}) | {_mean([row.get('branch_coverage') for row in rows])} ({_mean([row.get('branch_coverage_delta') for row in rows])}) | {_mean(mutations)} | {round(100*sum(bool(x) for x in regressions)/len(regressions),2) if regressions else 'n/a'} | {_mean([row.get('relevance', (row.get('critic') or {}).get('semantic_score')) for row in rows])} | {sum(int(row.get('false_diagnostic_count') or 0) for row in rows)} / {sum(int(row.get('unsupported_diagnostic_count') or 0) for row in rows)} | {repairs}/{repair_successes} | {sum(int(row.get('llm_calls') or 0) for row in rows)} | {token_in}/{token_out} | {sum(float(row.get('duration_seconds') or 0) for row in rows):.2f} |")
-    lines.extend(["", "## Results by task", "", "| Benchmark/task | Strategy | Pipeline status | Common evaluator | Test pass % | Holdout | Line % (Δ) | Branch % (Δ) | Incremental mutation % | Bug detected | Relevance | Refuted / unsupported | Repairs/success | LLM calls | Tokens in/out | Duration s |", "|---|---|---|---|---:|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|"])
+            lines.append(f"| {benchmark} | {strategy} | {len(rows)} / {len(tasks)} | {failed} | {_mean(test_values)} (n={len(test_values)}) | {_mean([100 if x else 0 for x in holdout_values])} (n={len(holdout_values)}) | {_mean(line_values)} (n={len(line_values)}) | {_mean(branch_values)} (n={len(branch_values)}) | {_mean(mutation_values)} (n={len(mutation_values)}) | {_mean(semantic_values)} (n={len(semantic_values)}) | {accepted_rate} | {sum(int(row.get('llm_calls') or 0) for row in rows)} | {token_in}/{token_out} | {sum(float(row.get('duration_seconds') or 0) for row in rows):.2f} |")
+    lines.extend(["", "## Per-instance evidence", "", "| Instance | Strategy | Execution | Common verdict | Common technical / semantic / global | Internal critic (reported) | Generated pass / total · visible / holdout / generated / collected | Lines / branches / combined | Mutation global k/n · incremental k/n (score) | Holdout | Repairs tried / successful | LLM calls total (pipeline/common) · tokens in/out | Retries / wait s | LLM / Docker / mutation / total s | Error phase / reason |", "|---|---|---|---|---|---:|---|---|---|---|---|---|---|---|---|"])
     for task in overall["tasks"]:
         for strategy, value in task.get("strategies", {}).items():
             mutation = value.get("mutation") or {}
-            regression = value.get("regression_evidence") or {}
-            tokens = value.get("tokens") or {}
+            common = value.get("common_evaluation") or {}
+            common_global = common.get("global_score") if common.get("assessment_status") == "evaluated" else None
+            internal = value.get("critic") or {}
+            suite = value.get("suite_counts") or {}
+            execution = value.get("execution") or {}
+            total = execution.get("collected")
+            passed = value.get("tests_passed")
+            failed = value.get("tests_failed")
+            test_pair = f"{passed}/{passed + failed}" if isinstance(passed, int) and isinstance(failed, int) else "n/a"
+            suite_pair = f"{suite.get('visible_reference_checks', 'n/a')}/{suite.get('holdout_checks', 'n/a')}/{suite.get('generated_test_functions', 'n/a')}/{suite.get('collected_total', total if total is not None else 'n/a')}"
+            global_mutation = f"{mutation.get('killed', 0)}/{mutation.get('mutants_executed', 0)}"
+            incremental_mutation = "n/a" if not int(mutation.get("incremental_mutants_executed") or 0) else f"{mutation.get('incremental_killed', 0)}/{mutation.get('incremental_mutants_executed')} ({mutation.get('incremental_mutation_score')}%)"
             holdout = (value.get("evaluator_holdout") or {}).get("passed", "n/a")
-            lines.append(f"| {task['benchmark']}/{task['task_id']} | {strategy} | {value.get('status')} | {value.get('quality_status', 'n/a')} | {value.get('test_success_rate_percent')} | {holdout} | {value.get('line_coverage')} ({value.get('line_coverage_delta')}) | {value.get('branch_coverage')} ({value.get('branch_coverage_delta')}) | {mutation.get('incremental_mutation_score', mutation.get('mutation_score'))} | {regression.get('detection_success', 'n/a')} | {value.get('relevance', (value.get('critic') or {}).get('semantic_score', (value.get('critic') or {}).get('score')))} | {value.get('false_diagnostic_count', 0)} / {value.get('unsupported_diagnostic_count', 0)} | {value.get('autonomous_repair_attempts', 0)}/{value.get('autonomous_repair_successes', 0)} | {value.get('llm_calls')} | {tokens.get('prompt')}/{tokens.get('output')} | {value.get('duration_seconds')} |")
-    (run_dir / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-
+            repair_count = f"{value.get('autonomous_repair_attempts', 0)}/{value.get('autonomous_repair_successes', 0)}"
+            tokens = value.get("tokens") or {}
+            pipeline_calls = value.get("pipeline_llm_calls", value.get("generation_llm_calls", 0))
+            common_calls = value.get("common_evaluator_llm_calls", 0)
+            error_reason = " · ".join(str(value.get(key)) for key in ("error_phase", "error") if value.get(key)) or "—"
+            lines.append(f"| {task['benchmark']}/{task['task_id']} | {strategy} | {value.get('operational_status') or value.get('status')} | {common.get('status', 'n/a')} | {common.get('technical_score', 'n/a')} / {common.get('semantic_score', 'n/a')} / {common_global if common_global is not None else 'n/a'} | {internal.get('score', internal.get('critic_score', 'n/a'))} | {test_pair} · {suite_pair} | {value.get('line_coverage', 'n/a')} / {value.get('branch_coverage', 'n/a')} / {value.get('combined_coverage', 'n/a')} | {global_mutation} · {incremental_mutation} | {holdout} | {repair_count} | {value.get('llm_calls', 'n/a')} ({pipeline_calls}/{common_calls}) · {tokens.get('prompt', 'n/a')}/{tokens.get('output', 'n/a')} | {value.get('provider_retries', 'n/a')} / {value.get('provider_retry_wait_seconds', 'n/a')} | {value.get('llm_duration_seconds', 'n/a')} / {value.get('docker_duration_seconds', 'n/a')} / {mutation.get('duration_seconds', 'n/a')} / {value.get('duration_seconds', 'n/a')} | {error_reason} |")
+    lines.extend(["", "## Metric version", "", "The machine-readable result embeds `metric_version=2.0`; historical files are never rewritten. Recalculation is possible only where the original `coverage.json`, pytest XML/execution result, mutation result and generated test source were retained. If the raw generated response or token usage was never archived, those values remain unavailable and must not be inferred.", ""])
+    (run_dir / "report.md").write_text("\n".join(lines), encoding="utf-8")
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--benchmarks", choices=("humaneval", "mbpp", "swebench", "all"), default="all")
     parser.add_argument("--task-id", action="append", default=[], help="Exact official task/instance ID; repeat for multiple. IDs must belong to selected benchmark(s).")
+    parser.add_argument("--selection-file", help="JSON map benchmark -> exact official IDs; supports a fixed cross-benchmark pilot with --benchmarks all.")
     parser.add_argument("--limit", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--strategies", nargs="+", choices=STRATEGIES, default=list(STRATEGIES))
@@ -936,13 +1271,20 @@ def main() -> int:
     parser.add_argument("--output-dir", default=_default_output_dir())
     parser.add_argument("--run-id", help="Resume an existing manifest run. All protocol settings must match.")
     args = parser.parse_args()
+    args.selection = json.loads(Path(args.selection_file).read_text(encoding="utf-8")) if args.selection_file else None
+    if args.selection is not None and (not isinstance(args.selection, dict) or set(args.selection) - {"humaneval", "mbpp", "swebench"} or any(not isinstance(v, list) or not all(isinstance(i, (str, int)) for i in v) for v in args.selection.values())):
+        parser.error("--selection-file must be a JSON object mapping benchmark names to arrays of official IDs")
     if args.baseline_only:
         args.strategies = ["reference"]
     args.strategies = [strategy for strategy in STRATEGIES if strategy in args.strategies]
     if args.limit < 1 or args.iterations < 1 or args.llm_budget < 1 or args.timeout < 1 or args.generation_tokens < 64:
         parser.error("limit, iterations, llm-budget and timeout must be positive; generation-tokens must be at least 64")
+    if args.benchmarks == "all" and args.task_id and args.selection:
+        parser.error("Use either --task-id or --selection-file, not both")
     if args.benchmarks == "all" and args.task_id:
-        parser.error("--task-id can be used with one selected benchmark, not --benchmarks all")
+        parser.error("--task-id can be used with one selected benchmark; use --selection-file for multiple benchmarks")
+    if args.selection and args.benchmarks != "all" and set(args.selection) - {args.benchmarks}:
+        parser.error("Selection file contains IDs for benchmarks outside --benchmarks")
     return run(args)
 
 

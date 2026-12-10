@@ -7,6 +7,9 @@ import json
 import asyncio
 import email.utils
 import time
+import threading
+import uuid
+from collections import deque
 from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlsplit
@@ -14,7 +17,8 @@ from urllib.parse import urlsplit
 import httpx
 from langchain_ollama import ChatOllama
 
-from tools.llm_usage import (capture_finish_reason, capture_provider_retry,
+from tools.llm_usage import (capture_finish_reason, capture_provider_attempt,
+                             capture_provider_retry, capture_quota_wait,
                              capture_request_metadata, capture_response_usage)
 
 
@@ -32,9 +36,14 @@ class LLMProviderRequestError(RuntimeError):
 
     def __init__(self, status_code: int, error: dict[str, Any], *, headers: Any = None):
         self.status_code = status_code
-        self.category = "provider_rate_limit" if status_code == 429 else "provider_request"
+        self.quota_kind = self._quota_kind(error)
+        # A daily allowance cannot become available during a bounded per-request
+        # retry loop. Surface it as a suspension so orchestrators can checkpoint
+        # the experiment and resume it explicitly after reset.
+        self.category = ("provider_quota_exhausted" if status_code == 429 and self.quota_kind == "TPD"
+                         else "provider_rate_limit" if status_code == 429 else "provider_request")
         self.phase = "llm_request"
-        self.retryable = status_code == 429
+        self.retryable = status_code == 429 and self.quota_kind != "TPD"
         self.error_code = str(error.get("code") or "")[:120]
         self.error_type = str(error.get("type") or "")[:120]
         self.error_parameter = str(error.get("param") or "")[:120]
@@ -43,9 +52,21 @@ class LLMProviderRequestError(RuntimeError):
         self.retry_after = _retry_delay(headers or {}, self.error_message)
         self.error_body = {"message": self.error_message, "type": self.error_type,
                            "code": self.error_code, "param": self.error_parameter,
-                           "failed_generation": self.failed_generation, "retry_after_seconds": self.retry_after}
+                           "failed_generation": self.failed_generation, "retry_after_seconds": self.retry_after,
+                           "quota_kind": self.quota_kind}
         detail = json.dumps(self.error_body, ensure_ascii=False, separators=(",", ":"))
         super().__init__(f"LLM provider HTTP {status_code}: {detail}")
+
+    @staticmethod
+    def _quota_kind(error: dict[str, Any]) -> str | None:
+        message = " ".join(str(error.get(key) or "") for key in ("message", "type", "code")).lower()
+        if re.search(r"\b(tokens?\s*per\s*day|daily\s+tokens?|token\s+daily|tpd)\b", message):
+            return "TPD"
+        if re.search(r"\b(tokens?\s*per\s*minute|tpm)\b", message):
+            return "TPM"
+        if re.search(r"\b(requests?\s*per\s*minute|rpm)\b", message):
+            return "RPM"
+        return "unknown" if "rate_limit" in message or "quota" in message else None
 
 
 class LLMProviderNetworkError(RuntimeError):
@@ -65,11 +86,17 @@ def _retry_delay(headers: Any, message: str = "") -> float | None:
                 return max(0.0, email.utils.parsedate_to_datetime(str(value)).timestamp() - time.time())
             except (TypeError, ValueError, OverflowError):
                 pass
-    value = headers.get("x-ratelimit-reset-tokens") if hasattr(headers, "get") else None
-    if value:
-        match = re.fullmatch(r"\s*(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?\s*", str(value))
-        if match and (match.group(1) or match.group(2)):
-            return int(match.group(1) or 0) * 60 + float(match.group(2) or 0)
+    for reset_header in ("x-ratelimit-reset-tokens", "x-ratelimit-reset-requests"):
+        value = headers.get(reset_header) if hasattr(headers, "get") else None
+        if value:
+            match = re.fullmatch(r"\s*(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?\s*", str(value))
+            if match and (match.group(1) or match.group(2)):
+                return int(match.group(1) or 0) * 60 + float(match.group(2) or 0)
+    match = re.search(r"try again in\s+((?:\d+(?:\.\d+)?\s*[hms]\s*)+)", message, re.IGNORECASE)
+    if match:
+        units = {"h": 3600, "m": 60, "s": 1}
+        return sum(float(amount) * units[unit.lower()]
+                   for amount, unit in re.findall(r"(\d+(?:\.\d+)?)\s*([hms])", match.group(1), re.IGNORECASE))
     match = re.search(r"try again in\s+(\d+(?:\.\d+)?)\s*s", message, re.IGNORECASE)
     return float(match.group(1)) if match else None
 
@@ -83,6 +110,112 @@ async def _cancellable_wait(delay: float, cancel_event: Any = None) -> None:
         if remaining <= 0:
             return
         await asyncio.sleep(min(.1, remaining))
+
+
+class SharedQuotaController:
+    """Process-wide rolling RPM/TPM reservations shared by every call path."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._windows: dict[str, deque[dict[str, Any]]] = {}
+        self._limits: dict[str, dict[str, int | float | None]] = {}
+        self._blocked_until: dict[str, float] = {}
+
+    @staticmethod
+    def _key(endpoint: str, model: str) -> str:
+        parsed = urlsplit(endpoint)
+        return f"{(parsed.hostname or endpoint).lower()}::{model}"
+
+    @staticmethod
+    def _positive_limit(value: Any) -> int | None:
+        try:
+            parsed = int(value)
+            return parsed if parsed > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    def _prune(self, key: str, now: float) -> deque[dict[str, Any]]:
+        entries = self._windows.setdefault(key, deque())
+        while entries and now - entries[0]["at"] >= 60:
+            entries.popleft()
+        return entries
+
+    async def reserve(self, endpoint: str, model: str, estimated_tokens: int,
+                      cancel_event: Any = None, status_callback: Any = None) -> str:
+        key = self._key(endpoint, model)
+        env_tpm = self._positive_limit(os.getenv("SMARTTEST_LLM_TPM_LIMIT"))
+        env_rpm = self._positive_limit(os.getenv("SMARTTEST_LLM_RPM_LIMIT"))
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("LLM quota wait cancelled")
+            now = time.monotonic()
+            with self._lock:
+                entries = self._prune(key, now)
+                learned = self._limits.setdefault(key, {"tpm": None, "rpm": None, "blocked_until": 0.0})
+                tpm = env_tpm or learned.get("tpm")
+                rpm = env_rpm or learned.get("rpm")
+                used_tokens = sum(int(item.get("tokens", 0)) for item in entries)
+                wait_until = max(self._blocked_until.get(key, 0.0), float(learned.get("blocked_until") or 0.0))
+                reserved_tokens = min(estimated_tokens, int(tpm)) if tpm else estimated_tokens
+                if tpm and used_tokens + reserved_tokens > int(tpm) and entries:
+                    wait_until = max(wait_until, entries[0]["at"] + 60.0)
+                if rpm and len(entries) + 1 > int(rpm) and entries:
+                    wait_until = max(wait_until, entries[0]["at"] + 60.0)
+                if wait_until <= now or not entries and ((tpm and estimated_tokens > int(tpm)) or (rpm and int(rpm) < 1)):
+                    reservation = {"id": uuid.uuid4().hex, "at": now,
+                                   "tokens": min(estimated_tokens, int(tpm)) if tpm else estimated_tokens}
+                    entries.append(reservation)
+                    return f"{key}::{reservation['id']}"
+                delay = max(0.05, wait_until - now)
+            capture_quota_wait(delay_seconds=delay)
+            if status_callback:
+                status_callback({"status": "waiting_provider", "kind": "quota_preflight", "delay_seconds": delay,
+                                 "detail": f"Régulation proactive partagée {key}: attente estimée {delay:.1f} s avant requête."})
+            await _cancellable_wait(delay, cancel_event)
+
+    def finish(self, reservation_id: str, *, usage_tokens: int | None = None,
+               headers: Any = None, retry_after: float | None = None) -> None:
+        key, _, rid = reservation_id.rpartition("::")
+        now = time.monotonic()
+        with self._lock:
+            entries = self._prune(key, now)
+            entry = next((item for item in entries if item["id"] == rid), None)
+            if entry is not None and usage_tokens is not None:
+                entry["tokens"] = max(0, int(usage_tokens))
+            if headers is not None:
+                limits = self._limits.setdefault(key, {"tpm": None, "rpm": None, "blocked_until": 0.0})
+                for field, header in (("tpm", "x-ratelimit-limit-tokens"), ("rpm", "x-ratelimit-limit-requests")):
+                    limit = self._positive_limit(headers.get(header) if hasattr(headers, "get") else None)
+                    if limit:
+                        limits[field] = limit
+                remaining = self._positive_limit(headers.get("x-ratelimit-remaining-tokens") if hasattr(headers, "get") else None)
+                remaining_requests = self._positive_limit(headers.get("x-ratelimit-remaining-requests") if hasattr(headers, "get") else None)
+                reset = _retry_delay(headers or {}) if headers is not None else None
+                if reset and ((remaining is not None and remaining == 0) or (remaining_requests is not None and remaining_requests == 0)):
+                    limits["blocked_until"] = now + min(60.0, reset)
+            if retry_after is not None:
+                until = now + max(0.0, min(60.0, retry_after))
+                self._blocked_until[key] = max(self._blocked_until.get(key, 0.0), until)
+
+    def release(self, reservation_id: str) -> None:
+        """Drop a reservation when cancellation occurs before sending a request."""
+        key, _, rid = reservation_id.rpartition("::")
+        with self._lock:
+            entries = self._windows.get(key)
+            if entries is not None:
+                remaining = deque(item for item in entries if item["id"] != rid)
+                if remaining:
+                    self._windows[key] = remaining
+                else:
+                    self._windows.pop(key, None)
+
+    def reset(self) -> None:
+        """Clear in-memory windows; intended for isolated tests only."""
+        with self._lock:
+            self._windows.clear(); self._limits.clear(); self._blocked_until.clear()
+
+
+_quota_controller = SharedQuotaController()
 
 
 def resolve_config(*, provider: str | None = None, model_name: str | None = None,
@@ -198,13 +331,26 @@ async def ainvoke(prompt: str, *, json_schema: dict[str, Any] | None = None,
         body["response_format"] = {"type": "json_schema", "json_schema": {"name": "smarttest_response", "strict": True, "schema": json_schema}}
     headers = {"Authorization": f"Bearer {_api_key(config)}"}
     rate_attempt = network_attempt = 0
+    prompt_estimate = max(1, (len(prompt) + 3) // 4 + 24)
+    completion_estimate = min(effective_output_tokens, max(64, int(prompt_estimate * 0.35)))
+    estimated_total = prompt_estimate + completion_estimate
+    capture_request_metadata(estimated_prompt_tokens=prompt_estimate, estimated_total_tokens=estimated_total,
+                             tpm_limit=_quota_controller._positive_limit(os.getenv("SMARTTEST_LLM_TPM_LIMIT")),
+                             rpm_limit=_quota_controller._positive_limit(os.getenv("SMARTTEST_LLM_RPM_LIMIT")))
     async with httpx.AsyncClient(timeout=timeout) as client:
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 raise InterruptedError("LLM request cancelled")
+            reservation_id = await _quota_controller.reserve(config["base_url"], config["model"], estimated_total,
+                                                               cancel_event, status_callback)
+            if cancel_event is not None and cancel_event.is_set():
+                _quota_controller.release(reservation_id)
+                raise InterruptedError("LLM request cancelled before provider attempt")
+            capture_provider_attempt(estimated_prompt_tokens=prompt_estimate, estimated_total_tokens=estimated_total)
             try:
                 response = await client.post(f"{base}/chat/completions", headers=headers, json=body)
             except httpx.TransportError as error:
+                _quota_controller.finish(reservation_id)
                 if network_attempt >= network_retries:
                     raise LLMProviderNetworkError(
                         f"LLM provider network request failed after {network_attempt + 1} attempt(s): {type(error).__name__}: {error}"
@@ -224,8 +370,13 @@ async def ainvoke(prompt: str, *, json_schema: dict[str, Any] | None = None,
                 if not isinstance(error, dict):
                     error = {"message": str(error)}
                 request_error = LLMProviderRequestError(response.status_code, error, headers=getattr(response, "headers", {}))
-                if response.status_code == 429 and rate_attempt < rate_retries:
+                _quota_controller.finish(reservation_id, headers=getattr(response, "headers", {}),
+                                         retry_after=request_error.retry_after if response.status_code == 429 else None)
+                if response.status_code == 429 and request_error.quota_kind != "TPD" and rate_attempt < rate_retries:
                     advertised = request_error.retry_after
+                    if advertised is not None and advertised > max_wait:
+                        # Do not violate Retry-After to satisfy the local retry budget.
+                        raise request_error
                     delay = min(max_wait, advertised if advertised is not None else min(2.0, .5 * (2 ** rate_attempt)))
                     rate_attempt += 1
                     capture_provider_retry(kind="rate_limit", delay_seconds=delay, status_code=429)
@@ -235,6 +386,10 @@ async def ainvoke(prompt: str, *, json_schema: dict[str, Any] | None = None,
                     continue
                 raise request_error
             data = response.json()
+            usage = data.get("usage") or {}
+            used = usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0)
+            _quota_controller.finish(reservation_id, usage_tokens=used if used else None,
+                                     headers=getattr(response, "headers", {}))
             break
     try:
         content = data["choices"][0]["message"]["content"]

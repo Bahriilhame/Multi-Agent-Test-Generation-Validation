@@ -16,10 +16,12 @@ def critic_response_json_schema() -> dict[str, Any]:
         "type": "object", "additionalProperties": False,
         "required": ["test_name", "severity", "category", "evidence", "reason", "suggestion"],
         "properties": {
-            "test_name": {"type": "string"},
+            "test_name": {"type": "string", "maxLength": 120},
             "severity": {"type": "string", "enum": ["critical", "major", "minor"]},
             "category": {"type": "string", "enum": ["test_defect", "source_defect", "environment_defect", "contract_uncertainty"]},
-            "evidence": {"type": "string"}, "reason": {"type": "string"}, "suggestion": {"type": "string"},
+            "evidence": {"type": "string", "maxLength": 240},
+            "reason": {"type": "string", "maxLength": 300},
+            "suggestion": {"type": "string", "maxLength": 300},
         },
     }
     return {
@@ -31,17 +33,17 @@ def critic_response_json_schema() -> dict[str, Any]:
                                name: {"type": "integer", "minimum": 0, "maximum": 25} for name in DIMENSIONS}},
             "dimension_justifications": {"type": "object", "additionalProperties": False,
                                           "required": list(DIMENSIONS), "properties": {
-                                              name: {"type": "string", "maxLength": 500} for name in DIMENSIONS}},
-            "issues": {"type": "array", "maxItems": 3, "items": issue},
-            "summary": {"type": "string"},
-            "feedback_for_generator": {"type": "array", "maxItems": 3, "items": {"type": "string"}},
-            "feedback_for_analyst": {"type": "array", "maxItems": 3, "items": {"type": "string"}},
-            "next_iteration_strategy": {"type": "string"},
+                                              name: {"type": "string", "maxLength": 180} for name in DIMENSIONS}},
+            "issues": {"type": "array", "maxItems": 2, "items": issue},
+            "summary": {"type": "string", "maxLength": 360},
+            "feedback_for_generator": {"type": "array", "maxItems": 1, "items": {"type": "string", "maxLength": 300}},
+            "feedback_for_analyst": {"type": "array", "maxItems": 1, "items": {"type": "string", "maxLength": 300}},
+            "next_iteration_strategy": {"type": "string", "maxLength": 200},
         },
     }
 
 
-def validate_critic_response(raw: str, tests_source: str, execution: dict[str, Any] | None = None, *, source_context: str = "") -> dict[str, Any]:
+def validate_critic_response(raw: str, tests_source: str, execution: dict[str, Any] | None = None, *, source_context: str = "", contract_context: str = "") -> dict[str, Any]:
     text = raw.strip()
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE).strip()
@@ -74,15 +76,64 @@ def validate_critic_response(raw: str, tests_source: str, execution: dict[str, A
         raise ValueError("Critic dimension_justifications must be an object.")
     if justifications and any(not isinstance(justifications.get(key), str) or not justifications[key].strip() for key in DIMENSIONS):
         raise ValueError("Critic must justify each score dimension with concise text.")
+    score_rationale_conflicts = []
+    for key in DIMENSIONS:
+        rationale = str(justifications.get(key, ""))
+        value = float(dimensions[key])
+        if value <= 5 and re.search(r"\b(?:fully|substantially|adequate|sufficient|correct(?:ly)?|independent|no (?:gap|issue|defect|problem|incorrect assertions)|all .*covered|passes?|logic is sound|according to (?:the )?spec|function is pure)\b", rationale, re.I):
+            score_rationale_conflicts.append({"dimension": key, "score": value, "justification": rationale,
+                                              "reason": "Low dimension conflicts with positive wording in its justification."})
+        elif value >= 20 and re.search(r"\b(?:missing|lacks?|does not|doesn't|not covered|insufficient|uncertain|unknown|defect|failure|incorrect)\b", rationale, re.I):
+            score_rationale_conflicts.append({"dimension": key, "score": value, "justification": rationale,
+                                              "reason": "High dimension conflicts with a stated gap or defect in its justification."})
     tree = ast.parse(tests_source)
     test_nodes = {node.name: node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_")}
     names = set(test_nodes)
     execution_text = json.dumps(execution or {}, ensure_ascii=False)
     issues = report.get("issues")
+    # Strict provider schema emits at most two findings; accept three while
+    # replaying older archived responses written before the compact schema.
     if not isinstance(issues, list) or len(issues) > 3:
-        raise TypeError("Critic issues must be a JSON list.")
+        raise TypeError("Critic issues must be a JSON list with at most three findings.")
     grounded, unsupported, refuted, uncertain = [], [], [], []
     source = source_context or (execution or {}).get("source_context", "") or (execution or {}).get("source", "")
+    source_callable_names: set[str] = set()
+    source_snippets = re.findall(r"```(?:python|py)?\s*\n(.*?)```", source, re.S | re.I) or [source]
+    for snippet in source_snippets:
+        try:
+            source_tree = ast.parse(snippet)
+        except SyntaxError:
+            continue
+        source_callable_names.update(item.name for item in ast.walk(source_tree)
+                                     if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)))
+
+    def contains_evidence(context: str, evidence: str, *, normalize_whitespace: bool = False) -> bool:
+        if evidence in context:
+            return True
+        if not normalize_whitespace:
+            return False
+        if re.sub(r"\s+", "", evidence) in re.sub(r"\s+", "", context):
+            return True
+        # LLMs often wrap an exact JSON fact in explanatory prose. Accept only
+        # a recognizable key/value fragment from that field, never the prose
+        # surrounding it as evidence.
+        fact = re.search(r"\b([A-Za-z_][\w.-]*)\s*(?::|=)?\s*(\[\[.*?\]\]|\[[^\]]+\]|\{[^}]+\})", evidence)
+        if not fact:
+            return False
+        normalize_json_fact = lambda value: re.sub(r"[^\w\[\]-]", "", value).casefold()
+        fragment = normalize_json_fact(fact.group(1) + fact.group(2))
+        normalized_context = normalize_json_fact(context)
+        return len(fragment) >= 12 and fragment in normalized_context
+
+    def explicit_integer_contract() -> bool:
+        contract = "\n".join((source, contract_context, tests_source))
+        return bool(
+            re.search(r"->\s*int\b|\breturn(?:s)?\s+(?:an?\s+)?integer\b|\bmust\s+be\s+an?\s+int(?:eger)?\b|\bexpected\s+type\s*[:=]?\s*int\b|\bisinstance\([^\n,]+,\s*int\)", contract, re.I)
+        )
+
+    def inferred_output_type_claim(claim: str) -> bool:
+        type_claim = bool(re.search(r"\b(?:integer|int(?:eger)?\s+return|return(?:s)?\s+an?\s+int|must\s+be\s+an?\s+int)\b", claim, re.I))
+        return type_claim and not explicit_integer_contract()
 
     def proven_raise_for_test(node: ast.AST | None, expected_exception: str) -> str | None:
         """Prove simple direct-raise branches exercised inside pytest.raises.
@@ -263,14 +314,26 @@ def validate_critic_response(raw: str, tests_source: str, execution: dict[str, A
     for issue in issues:
         valid_shape = (
             isinstance(issue, dict)
-            and (issue.get("test_name") in names or issue.get("test_name") in {"test suite", "pytest collection", "environment"})
+            and (issue.get("test_name") in names
+                 or issue.get("category") == "source_defect" and issue.get("test_name") in source_callable_names
+                 or issue.get("test_name") in {"test suite", "pytest collection", "environment"})
             and issue.get("severity") in SEVERITIES
             # Keep legacy stored responses readable; the native Ollama schema
             # requires category for every new Critic response.
             and issue.get("category") in {None, "test_defect", "source_defect", "environment_defect", "contract_uncertainty"}
             and isinstance(issue.get("evidence"), str)
             and bool(issue["evidence"].strip())
-            and (issue["evidence"] in tests_source or issue["evidence"] in execution_text)
+            and (
+                (issue.get("category") == "source_defect" and contains_evidence(source, issue["evidence"]))
+                or (issue.get("category") == "test_defect" and (
+                    contains_evidence(tests_source, issue["evidence"])
+                    or contains_evidence(execution_text, issue["evidence"], normalize_whitespace=True)))
+                or (issue.get("category") == "environment_defect" and contains_evidence(execution_text, issue["evidence"], normalize_whitespace=True))
+                or (issue.get("category") == "contract_uncertainty" and any(contains_evidence(context, issue["evidence"], normalize_whitespace=True)
+                    for context in (tests_source, source, contract_context, execution_text)))
+                or (issue.get("category") is None and (contains_evidence(tests_source, issue["evidence"])
+                    or contains_evidence(execution_text, issue["evidence"], normalize_whitespace=True)))
+            )
             and isinstance(issue.get("reason"), str)
             and isinstance(issue.get("suggestion"), str)
         )
@@ -278,6 +341,10 @@ def validate_critic_response(raw: str, tests_source: str, execution: dict[str, A
             node = test_nodes.get(issue["test_name"])
             contradiction = oracle_contradiction(node, issue)
             claim_text = str(issue.get("reason", "")) + " " + str(issue.get("suggestion", ""))
+            if inferred_output_type_claim(claim_text):
+                valid_shape = False
+                uncertain.append({**issue, "category": "contract_uncertainty", "confidence": "low",
+                                  "validation": "No explicit integer-output contract was found in source, task context, or tests; output type cannot be inferred from implementation syntax."})
             if not contradiction and re.search(r"(?:does not|doesn't|fails? to) raise", claim_text, re.I):
                 exception_names = set(re.findall(r"\b([A-Z][A-Za-z0-9_]*(?:Error|Exception))\b", claim_text))
                 contradiction = next((proof for exception_name in exception_names
@@ -405,7 +472,8 @@ def validate_critic_response(raw: str, tests_source: str, execution: dict[str, A
                 normalized_issue["reason"] = "Optional strengthening: the exception type is asserted; checking its message is not required by the visible tests. " + str(normalized_issue.get("reason", ""))
             grounded.append(normalized_issue)
         else:
-            if not any(item.get("test_name") == issue.get("test_name") and item.get("evidence") == issue.get("evidence") for item in refuted):
+            already_uncertain = any(item.get("test_name") == issue.get("test_name") and item.get("evidence") == issue.get("evidence") for item in uncertain)
+            if not already_uncertain and not any(item.get("test_name") == issue.get("test_name") and item.get("evidence") == issue.get("evidence") for item in refuted):
                 unsupported.append(issue)
     return {
         # Dimension values are the auditable rubric. Keep them and normalize
@@ -414,13 +482,15 @@ def validate_critic_response(raw: str, tests_source: str, execution: dict[str, A
         "score": round(expected_score, 2),
         "reported_score": round(float(reported_score), 2) if reported_score is not None else None,
         "score_consistent": score_consistent,
+        "score_rationale_consistent": not bool(score_rationale_conflicts),
+        "score_rationale_conflicts": score_rationale_conflicts,
         "dimensions": {key: round(float(dimensions[key]), 2) for key in DIMENSIONS},
         "dimension_justifications": {key: str(justifications.get(key, ""))[:500] for key in DIMENSIONS},
         "issues": grounded,
         "unsupported_issues": unsupported,
         "refuted_issues": refuted,
         "uncertain_issues": uncertain,
-        "uncertainty_reasons": ["An expected-value claim could not be proven from the supplied source and test evidence." for _ in uncertain],
+        "uncertainty_reasons": [str(item.get("validation") or item.get("reason") or "The supplied evidence does not establish this claim.")[:400] for item in uncertain],
         "summary": str(report.get("summary", ""))[:2000],
         "feedback_for_generator": [str(item)[:1000] for item in report.get("feedback_for_generator", []) if isinstance(item, str)][:12],
         "feedback_for_analyst": [str(item)[:1000] for item in report.get("feedback_for_analyst", []) if isinstance(item, str)][:12],

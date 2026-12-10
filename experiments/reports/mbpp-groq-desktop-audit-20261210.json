@@ -1,0 +1,1096 @@
+{
+  "metric_version": "2.0-derived-audit",
+  "source_root": "E:\\SmartTest-AI\\benchmark-pipeline",
+  "runs": {
+    "16": {
+      "run_id": "20261210T023348Z_desktop_34b23246",
+      "task_artifacts": "E:\\SmartTest-AI\\benchmark-pipeline\\20261210T023348Z_desktop_34b23246\\mbpp\\16",
+      "protocol": {
+        "protocol_version": 4,
+        "model": "openai/gpt-oss-120b",
+        "suite_profile": "partial",
+        "seed": 42,
+        "iterations": 2,
+        "llm_budget": 6,
+        "generation_token_budget": 750,
+        "quality_threshold": 70.0,
+        "docker_image": "auto",
+        "agent_profiles": {
+          "analyst": {
+            "provider": "openai-compatible",
+            "model": "openai/gpt-oss-120b",
+            "base_url": "https://api.groq.com/openai/v1",
+            "api_key_env": "SMARTTEST_DESKTOP_API_KEY",
+            "api_key_ref": "desktop-default",
+            "temperature": 0,
+            "timeout_seconds": 180,
+            "max_output_tokens": 2048,
+            "reasoning_effort": "low"
+          },
+          "analyst_repair": {
+            "provider": "openai-compatible",
+            "model": "openai/gpt-oss-120b",
+            "base_url": "https://api.groq.com/openai/v1",
+            "api_key_env": "SMARTTEST_DESKTOP_API_KEY",
+            "api_key_ref": "desktop-default",
+            "temperature": 0,
+            "timeout_seconds": 180,
+            "max_output_tokens": 250
+          },
+          "generator": {
+            "provider": "openai-compatible",
+            "model": "openai/gpt-oss-120b",
+            "base_url": "https://api.groq.com/openai/v1",
+            "api_key_env": "SMARTTEST_DESKTOP_API_KEY",
+            "api_key_ref": "desktop-default",
+            "temperature": 0,
+            "timeout_seconds": 300,
+            "max_output_tokens": 2048,
+            "reasoning_effort": "low"
+          },
+          "generator_repair": {
+            "provider": "openai-compatible",
+            "model": "openai/gpt-oss-120b",
+            "base_url": "https://api.groq.com/openai/v1",
+            "api_key_env": "SMARTTEST_DESKTOP_API_KEY",
+            "api_key_ref": "desktop-default",
+            "temperature": 0,
+            "timeout_seconds": 240,
+            "max_output_tokens": 2048,
+            "reasoning_effort": "low"
+          },
+          "critic": {
+            "provider": "openai-compatible",
+            "model": "openai/gpt-oss-120b",
+            "base_url": "https://api.groq.com/openai/v1",
+            "api_key_env": "SMARTTEST_DESKTOP_API_KEY",
+            "api_key_ref": "desktop-default",
+            "temperature": 0,
+            "timeout_seconds": 240,
+            "max_output_tokens": 2048,
+            "reasoning_effort": "medium"
+          },
+          "critic_json_repair": {
+            "provider": "openai-compatible",
+            "model": "openai/gpt-oss-120b",
+            "base_url": "https://api.groq.com/openai/v1",
+            "api_key_env": "SMARTTEST_DESKTOP_API_KEY",
+            "api_key_ref": "desktop-default",
+            "temperature": 0,
+            "timeout_seconds": 180,
+            "max_output_tokens": 250
+          }
+        }
+      },
+      "suite_split": {
+        "profile": "partial",
+        "seed": 42,
+        "initial_checks": 2,
+        "holdout_checks": 1,
+        "independence_claim": "Agent-hidden partition of the public official checks; not a private or statistically independent oracle, and may be known from model pretraining.",
+        "agent_visible_reference_sha256": "9cfe0b8499cf4f6fc85c5f5eb6f8e8337b46e5b92d00445008ece92449b5851a",
+        "evaluator_holdout_sha256": "5779e6202b4c8e5bc9eaaa63a45dee1f49eb847725ceedb2528ecc92e8523adc"
+      },
+      "strategies": {
+        "reference": {
+          "status": "passed",
+          "quality_status": null,
+          "common_status": null,
+          "common_assessment_status": null,
+          "common_technical_score": null,
+          "common_semantic_score": null,
+          "common_global_score": null,
+          "common_error": null,
+          "internal_score": null,
+          "internal_semantic_score": null,
+          "execution": {
+            "exit_code": 0,
+            "collected": 1,
+            "passed": 1,
+            "failed": 0,
+            "duration_seconds": 4.073,
+            "coverage": {
+              "line": 83.33333333333333,
+              "branch": 50.0,
+              "combined": 75.0,
+              "covered_statements": 5,
+              "statement_denominator": 6,
+              "covered_branches": 1,
+              "branch_denominator": 2
+            }
+          },
+          "generated_test_functions": null,
+          "generated_tests": null,
+          "visible_checks": 2,
+          "holdout_checks": 1,
+          "holdout_passed": 1,
+          "holdout_result": "pass",
+          "mutation": {
+            "global_score": 50.0,
+            "global_killed": 1,
+            "global_denominator": 2,
+            "incremental_score": null,
+            "incremental_killed": null,
+            "incremental_denominator": null,
+            "baseline_already_killed": null
+          },
+          "llm_calls_reported": 0,
+          "llm_calls_inferred_minimum": null,
+          "tokens": {
+            "prompt": 0,
+            "output": 0
+          },
+          "common_call_usage_missing": 0,
+          "provider_retries": null,
+          "quota_wait_seconds": null,
+          "duration_seconds": 11.279,
+          "pipeline_llm_duration_seconds": null,
+          "iteration_history": [],
+          "repair_targets_per_iteration": [],
+          "generation_mode_per_iteration": [],
+          "holdout_visibility_audit": null,
+          "error_phase": null,
+          "error": null,
+          "artifact_directory": "E:\\SmartTest-AI\\benchmark-pipeline\\20261210T023348Z_desktop_34b23246\\mbpp\\16\\reference"
+        },
+        "direct": {
+          "status": "passed",
+          "quality_status": "accepted",
+          "common_status": "accepted",
+          "common_assessment_status": "evaluated",
+          "common_technical_score": 100.0,
+          "common_semantic_score": 92.0,
+          "common_global_score": 98.0,
+          "common_error": null,
+          "internal_score": null,
+          "internal_semantic_score": null,
+          "execution": {
+            "exit_code": 0,
+            "collected": 6,
+            "passed": 5,
+            "failed": 0,
+            "duration_seconds": 3.205,
+            "coverage": {
+              "line": 100.0,
+              "branch": 100.0,
+              "combined": 100.0,
+              "covered_statements": 6,
+              "statement_denominator": 6,
+              "covered_branches": 2,
+              "branch_denominator": 2
+            }
+          },
+          "generated_test_functions": 5,
+          "generated_tests": "from solution import text_lowercase_underscore\n\ndef test_valid_simple():\n    assert text_lowercase_underscore(\"abc_def\") is True\n\ndef test_missing_underscore():\n    assert text_lowercase_underscore(\"abcdef\") is False\n\ndef test_multiple_underscores():\n    assert text_lowercase_underscore(\"abc_def_ghi\") is False\n\ndef test_uppercase_in_second_part():\n    assert text_lowercase_underscore(\"abc_DEf\") is False\n\ndef test_empty_left_or_right_part():\n    assert text_lowercase_underscore(\"_abc\") is False\n    assert text_lowercase_underscore(\"abc_\") is False",
+          "visible_checks": 2,
+          "holdout_checks": 1,
+          "holdout_passed": 1,
+          "holdout_result": "pass",
+          "mutation": {
+            "global_score": 100.0,
+            "global_killed": 2,
+            "global_denominator": 2,
+            "incremental_score": 100.0,
+            "incremental_killed": 1,
+            "incremental_denominator": 1,
+            "baseline_already_killed": 1
+          },
+          "llm_calls_reported": 2,
+          "llm_calls_inferred_minimum": null,
+          "tokens": {
+            "prompt": 2931,
+            "output": 1934
+          },
+          "common_call_usage_missing": 0,
+          "provider_retries": 0,
+          "quota_wait_seconds": 0.0,
+          "duration_seconds": 53.06,
+          "pipeline_llm_duration_seconds": 1.68,
+          "iteration_history": [
+            {
+              "iteration": 1,
+              "repair_attempt": 0,
+              "candidate_evaluated": true,
+              "generation_mode": "unknown",
+              "test_count": 5,
+              "execution_status": "passed",
+              "collected_tests": 6,
+              "passed": 6,
+              "failed": 0,
+              "generated_passed": 5,
+              "generated_failed": 0,
+              "coverage_after": 100.0,
+              "branch_coverage_after": 100.0,
+              "critic_score": 98.0,
+              "semantic_score": 92.0,
+              "semantic_independence_validation": {
+                "reported": 25.0,
+                "deterministic": 25,
+                "adjusted_semantic_score": 92.0,
+                "method": "AST cross-test dependency/global-state scan and pytest fixture-scope inspection"
+              },
+              "repair_targets": [],
+              "feedback_for_generator": [
+                "Ignored free-form Analyst follow-up because no validated high-severity contract issue supported it."
+              ],
+              "next_iteration_strategy": "No targeted repair is supported by the current evidence.",
+              "accepted": true,
+              "candidate_fingerprint": "a9f6f63bac82419707df4e52137fca38f91ab4863b858d78e23ca30fd8c47915",
+              "test_file": null
+            }
+          ],
+          "repair_targets_per_iteration": [
+            []
+          ],
+          "generation_mode_per_iteration": [
+            "unknown"
+          ],
+          "holdout_visibility_audit": {
+            "checked": true,
+            "overlapping_assertions": [],
+            "prompt_files": 8,
+            "interpretation": "Exact-match prompt audit only; cannot rule out semantic leakage or pretraining knowledge."
+          },
+          "error_phase": null,
+          "error": null,
+          "artifact_directory": "E:\\SmartTest-AI\\benchmark-pipeline\\20261210T023348Z_desktop_34b23246\\mbpp\\16\\direct"
+        },
+        "multiagent": {
+          "status": "ACCEPTED",
+          "quality_status": "accepted",
+          "common_status": "accepted",
+          "common_assessment_status": "evaluated",
+          "common_technical_score": 100.0,
+          "common_semantic_score": 72.0,
+          "common_global_score": 93.0,
+          "common_error": null,
+          "internal_score": 93.0,
+          "internal_semantic_score": 72.0,
+          "execution": {
+            "exit_code": 0,
+            "collected": 3,
+            "passed": 2,
+            "failed": 0,
+            "duration_seconds": 3.39,
+            "coverage": {
+              "line": 100.0,
+              "branch": 100.0,
+              "combined": 100.0,
+              "covered_statements": 6,
+              "statement_denominator": 6,
+              "covered_branches": 2,
+              "branch_denominator": 2
+            }
+          },
+          "generated_test_functions": 2,
+          "generated_tests": "import pytest\nfrom solution import text_lowercase_underscore\n\n@pytest.mark.smarttest_unit\ndef test_text_lowercase_underscore_true_branch():\n    # Input that matches the pattern: lowercase letters, underscore, lowercase letters\n    assert text_lowercase_underscore(\"a_a\") is True\n\n@pytest.mark.smarttest_unit\ndef test_text_lowercase_underscore_true_branch_multiple_letters():\n    # More complex matching input to ensure the true branch is exercised beyond the minimal case\n    assert text_lowercase_underscore(\"hello_world\") is True\n",
+          "visible_checks": 2,
+          "holdout_checks": 1,
+          "holdout_passed": 1,
+          "holdout_result": "pass",
+          "mutation": {
+            "global_score": 100.0,
+            "global_killed": 2,
+            "global_denominator": 2,
+            "incremental_score": 100.0,
+            "incremental_killed": 1,
+            "incremental_denominator": 1,
+            "baseline_already_killed": 1
+          },
+          "llm_calls_reported": 3,
+          "llm_calls_inferred_minimum": null,
+          "tokens": {
+            "prompt": 7881,
+            "output": 2733
+          },
+          "common_call_usage_missing": 0,
+          "provider_retries": 1,
+          "quota_wait_seconds": 3.0,
+          "duration_seconds": 37.572,
+          "pipeline_llm_duration_seconds": null,
+          "iteration_history": [
+            {
+              "iteration": 1,
+              "repair_attempt": 0,
+              "candidate_evaluated": true,
+              "generation_mode": "INITIAL_GENERATION",
+              "test_count": 2,
+              "execution_status": "passed",
+              "collected_tests": 3,
+              "passed": 3,
+              "failed": 0,
+              "generated_passed": 2,
+              "generated_failed": 0,
+              "coverage_after": 100.0,
+              "branch_coverage_after": 100.0,
+              "critic_score": 93.0,
+              "semantic_score": 72.0,
+              "semantic_independence_validation": {
+                "reported": 25.0,
+                "deterministic": 25,
+                "adjusted_semantic_score": 72.0,
+                "method": "AST cross-test dependency/global-state scan and pytest fixture-scope inspection"
+              },
+              "repair_targets": [],
+              "feedback_for_generator": [
+                "Ignored free-form Analyst follow-up because no validated high-severity contract issue supported it.",
+                "minor issue in test suite (test_defect): Empty string input is not tested; should return False. Fix: Add a test asserting text_lowercase_underscore(\"\") is False. Evidence: assert text_lowercase_underscore(\"a_a\") is True",
+                "minor issue in test suite (test_defect): Input starting with an underscore (e.g., \"_a\") is not tested; should return False. Fix: Add a test asserting text_lowercase_underscore(\"_a\") is False. Evidence: assert text_lowercase_underscore(\"hello_world\") is True",
+                "minor issue in test suite (test_defect): Input containing multiple underscores (e.g., \"a_b_c\") is not tested; should return False. Fix: Add a test asserting text_lowercase_underscore(\"a_b_c\") is False. Evidence: assert text_lowercase_underscore(\"a_a\") is True"
+              ],
+              "next_iteration_strategy": "No targeted repair is supported by the current evidence.",
+              "accepted": true,
+              "candidate_fingerprint": "d03ee3ce9fc97aa06824b97bd1b4fa57d7a4b896debc151df0140a00fec617e7",
+              "test_file": null
+            }
+          ],
+          "repair_targets_per_iteration": [
+            []
+          ],
+          "generation_mode_per_iteration": [
+            "INITIAL_GENERATION"
+          ],
+          "holdout_visibility_audit": {
+            "checked": true,
+            "overlapping_assertions": [],
+            "prompt_files": 14,
+            "interpretation": "Exact-match prompt audit only; cannot rule out semantic leakage or pretraining knowledge."
+          },
+          "error_phase": null,
+          "error": null,
+          "artifact_directory": "E:\\SmartTest-AI\\benchmark-pipeline\\20261210T023348Z_desktop_34b23246\\mbpp\\16\\multiagent\\graph"
+        }
+      }
+    },
+    "453": {
+      "run_id": "20261210T024353Z_desktop_8cc8ff0c",
+      "task_artifacts": "E:\\SmartTest-AI\\benchmark-pipeline\\20261210T024353Z_desktop_8cc8ff0c\\mbpp\\453",
+      "protocol": {
+        "protocol_version": 4,
+        "model": "openai/gpt-oss-120b",
+        "suite_profile": "partial",
+        "seed": 42,
+        "iterations": 2,
+        "llm_budget": 6,
+        "generation_token_budget": 750,
+        "quality_threshold": 70.0,
+        "docker_image": "auto",
+        "agent_profiles": {
+          "analyst": {
+            "provider": "openai-compatible",
+            "model": "openai/gpt-oss-120b",
+            "base_url": "https://api.groq.com/openai/v1",
+            "api_key_env": "SMARTTEST_DESKTOP_API_KEY",
+            "api_key_ref": "desktop-default",
+            "temperature": 0,
+            "timeout_seconds": 180,
+            "max_output_tokens": 2048,
+            "reasoning_effort": "low"
+          },
+          "analyst_repair": {
+            "provider": "openai-compatible",
+            "model": "openai/gpt-oss-120b",
+            "base_url": "https://api.groq.com/openai/v1",
+            "api_key_env": "SMARTTEST_DESKTOP_API_KEY",
+            "api_key_ref": "desktop-default",
+            "temperature": 0,
+            "timeout_seconds": 180,
+            "max_output_tokens": 250
+          },
+          "generator": {
+            "provider": "openai-compatible",
+            "model": "openai/gpt-oss-120b",
+            "base_url": "https://api.groq.com/openai/v1",
+            "api_key_env": "SMARTTEST_DESKTOP_API_KEY",
+            "api_key_ref": "desktop-default",
+            "temperature": 0,
+            "timeout_seconds": 300,
+            "max_output_tokens": 2048,
+            "reasoning_effort": "low"
+          },
+          "generator_repair": {
+            "provider": "openai-compatible",
+            "model": "openai/gpt-oss-120b",
+            "base_url": "https://api.groq.com/openai/v1",
+            "api_key_env": "SMARTTEST_DESKTOP_API_KEY",
+            "api_key_ref": "desktop-default",
+            "temperature": 0,
+            "timeout_seconds": 240,
+            "max_output_tokens": 2048,
+            "reasoning_effort": "low"
+          },
+          "critic": {
+            "provider": "openai-compatible",
+            "model": "openai/gpt-oss-120b",
+            "base_url": "https://api.groq.com/openai/v1",
+            "api_key_env": "SMARTTEST_DESKTOP_API_KEY",
+            "api_key_ref": "desktop-default",
+            "temperature": 0,
+            "timeout_seconds": 240,
+            "max_output_tokens": 2048,
+            "reasoning_effort": "medium"
+          },
+          "critic_json_repair": {
+            "provider": "openai-compatible",
+            "model": "openai/gpt-oss-120b",
+            "base_url": "https://api.groq.com/openai/v1",
+            "api_key_env": "SMARTTEST_DESKTOP_API_KEY",
+            "api_key_ref": "desktop-default",
+            "temperature": 0,
+            "timeout_seconds": 180,
+            "max_output_tokens": 250
+          }
+        }
+      },
+      "suite_split": {
+        "profile": "partial",
+        "seed": 42,
+        "initial_checks": 2,
+        "holdout_checks": 1,
+        "independence_claim": "Agent-hidden partition of the public official checks; not a private or statistically independent oracle, and may be known from model pretraining.",
+        "agent_visible_reference_sha256": "d498d64de9a58dffd2612db35a7eb82b6205ef548c9d0071b020e6e029af4f7f",
+        "evaluator_holdout_sha256": "666f98ff57af755e8c841c944e836c80cc5e4fe7f3fc0393d65a82301b8463a0"
+      },
+      "strategies": {
+        "reference": {
+          "status": "passed",
+          "quality_status": null,
+          "common_status": null,
+          "common_assessment_status": null,
+          "common_technical_score": null,
+          "common_semantic_score": null,
+          "common_global_score": null,
+          "common_error": null,
+          "internal_score": null,
+          "internal_semantic_score": null,
+          "execution": {
+            "exit_code": 0,
+            "collected": 1,
+            "passed": 1,
+            "failed": 0,
+            "duration_seconds": 3.272,
+            "coverage": {
+              "line": 90.0,
+              "branch": 80.0,
+              "combined": 86.66666666666667,
+              "covered_statements": 18,
+              "statement_denominator": 20,
+              "covered_branches": 8,
+              "branch_denominator": 10
+            }
+          },
+          "generated_test_functions": null,
+          "generated_tests": null,
+          "visible_checks": 2,
+          "holdout_checks": 1,
+          "holdout_passed": 1,
+          "holdout_result": "pass",
+          "mutation": {
+            "global_score": 100.0,
+            "global_killed": 3,
+            "global_denominator": 3,
+            "incremental_score": null,
+            "incremental_killed": null,
+            "incremental_denominator": null,
+            "baseline_already_killed": null
+          },
+          "llm_calls_reported": 0,
+          "llm_calls_inferred_minimum": null,
+          "tokens": {
+            "prompt": 0,
+            "output": 0
+          },
+          "common_call_usage_missing": 0,
+          "provider_retries": null,
+          "quota_wait_seconds": null,
+          "duration_seconds": 13.95,
+          "pipeline_llm_duration_seconds": null,
+          "iteration_history": [],
+          "repair_targets_per_iteration": [],
+          "generation_mode_per_iteration": [],
+          "holdout_visibility_audit": null,
+          "error_phase": null,
+          "error": null,
+          "artifact_directory": "E:\\SmartTest-AI\\benchmark-pipeline\\20261210T024353Z_desktop_8cc8ff0c\\mbpp\\453\\reference"
+        },
+        "direct": {
+          "status": "error",
+          "quality_status": null,
+          "common_status": null,
+          "common_assessment_status": null,
+          "common_technical_score": null,
+          "common_semantic_score": null,
+          "common_global_score": null,
+          "common_error": null,
+          "internal_score": null,
+          "internal_semantic_score": null,
+          "execution": {
+            "exit_code": null,
+            "collected": null,
+            "passed": null,
+            "failed": null,
+            "duration_seconds": null,
+            "coverage": {
+              "line": null,
+              "branch": null,
+              "combined": null,
+              "covered_statements": null,
+              "statement_denominator": null,
+              "covered_branches": null,
+              "branch_denominator": null
+            }
+          },
+          "generated_test_functions": null,
+          "generated_tests": null,
+          "visible_checks": 2,
+          "holdout_checks": 0,
+          "holdout_passed": 0,
+          "holdout_result": "n/a",
+          "mutation": {
+            "global_score": null,
+            "global_killed": null,
+            "global_denominator": null,
+            "incremental_score": null,
+            "incremental_killed": null,
+            "incremental_denominator": null,
+            "baseline_already_killed": null
+          },
+          "llm_calls_reported": 0,
+          "llm_calls_inferred_minimum": 1,
+          "tokens": {
+            "prompt": null,
+            "output": null
+          },
+          "common_call_usage_missing": 0,
+          "provider_retries": null,
+          "quota_wait_seconds": null,
+          "duration_seconds": 5.316,
+          "pipeline_llm_duration_seconds": null,
+          "iteration_history": [],
+          "repair_targets_per_iteration": [],
+          "generation_mode_per_iteration": [],
+          "holdout_visibility_audit": {
+            "checked": true,
+            "overlapping_assertions": [],
+            "prompt_files": 1,
+            "interpretation": "Exact-match prompt audit only; cannot rule out semantic leakage or pretraining knowledge."
+          },
+          "error_phase": "strategy_execution",
+          "error": "Erreur syntaxique dans le code généré : expected '(' (<unknown>, line 9)",
+          "artifact_directory": "E:\\SmartTest-AI\\benchmark-pipeline\\20261210T024353Z_desktop_8cc8ff0c\\mbpp\\453\\direct"
+        },
+        "multiagent": {
+          "status": "UNCERTAIN",
+          "quality_status": "uncertain",
+          "common_status": "uncertain",
+          "common_assessment_status": "uncertain",
+          "common_technical_score": 100.0,
+          "common_semantic_score": null,
+          "common_global_score": null,
+          "common_error": "LLMProviderRequestError: LLM provider HTTP 400: {\"message\":\"Failed to validate JSON. Please adjust your prompt. See 'failed_generation' for more details.\",\"type\":\"invalid_request_error\",\"code\":\"json_validate_failed\",\"param\":\"\",\"failed_generation\":\"\",\"retry_after_seconds\":59.152}",
+          "internal_score": 92.25,
+          "internal_semantic_score": 69.0,
+          "execution": {
+            "exit_code": 0,
+            "collected": 3,
+            "passed": 2,
+            "failed": 0,
+            "duration_seconds": 3.369,
+            "coverage": {
+              "line": 100.0,
+              "branch": 100.0,
+              "combined": 100.0,
+              "covered_statements": 20,
+              "statement_denominator": 20,
+              "covered_branches": 10,
+              "branch_denominator": 10
+            }
+          },
+          "generated_test_functions": 2,
+          "generated_tests": "import pytest\nfrom solution import sumofFactors\n\n@pytest.mark.smarttest_unit\ndef test_sumofFactors_odd_returns_zero():\n    \"\"\"Branch‑1: exercise the true path of `if (n % 2 != 0)`.\"\"\"\n    assert sumofFactors(7) == 0  # 7 is odd, function should return 0 immediately\n\n\n@pytest.mark.smarttest_unit\ndef test_sumofFactors_even_minimum_triggers_n_ge_2_branch():\n    \"\"\"Branch‑2: ensure the true path of `if (n >= 2)` is taken after the loop.\"\"\"\n    # For n = 2 the loop body is skipped, then the `n >= 2` branch multiplies res by (1 + n)\n    assert sumofFactors(2) == 3\n",
+          "visible_checks": 2,
+          "holdout_checks": 1,
+          "holdout_passed": 1,
+          "holdout_result": "pass",
+          "mutation": {
+            "global_score": 100.0,
+            "global_killed": 3,
+            "global_denominator": 3,
+            "incremental_score": null,
+            "incremental_killed": 0,
+            "incremental_denominator": 0,
+            "baseline_already_killed": 3
+          },
+          "llm_calls_reported": 4,
+          "llm_calls_inferred_minimum": null,
+          "tokens": {
+            "prompt": 8694,
+            "output": 3816
+          },
+          "common_call_usage_missing": 1,
+          "provider_retries": 3,
+          "quota_wait_seconds": 38.0,
+          "duration_seconds": 87.955,
+          "pipeline_llm_duration_seconds": null,
+          "iteration_history": [
+            {
+              "iteration": 1,
+              "repair_attempt": 0,
+              "candidate_evaluated": true,
+              "generation_mode": "INITIAL_GENERATION",
+              "test_count": 2,
+              "execution_status": "passed",
+              "collected_tests": 3,
+              "passed": 3,
+              "failed": 0,
+              "generated_passed": 2,
+              "generated_failed": 0,
+              "coverage_after": 100.0,
+              "branch_coverage_after": 100.0,
+              "critic_score": 92.25,
+              "semantic_score": 69.0,
+              "semantic_independence_validation": {
+                "reported": 25.0,
+                "deterministic": 25,
+                "adjusted_semantic_score": 69.0,
+                "method": "AST cross-test dependency/global-state scan and pytest fixture-scope inspection"
+              },
+              "repair_targets": [],
+              "feedback_for_generator": [
+                "Ignored free-form Analyst follow-up because no validated high-severity contract issue supported it.",
+                "Semantic Critic score 69.0 is below the minimum 70.0; a high execution/heuristic score cannot override this quality gate.",
+                "Critic score conflicts with verified tests: one or more critical/major claims about passing tests were refuted, or the below-threshold score has no grounded issue explaining it. The candidate is not accepted or rejected automatically; human review is required.",
+                "The critic made an expected-value claim that cannot be verified from supplied evidence. No assertion repair was routed; review is required."
+              ],
+              "next_iteration_strategy": "No targeted repair is supported by the current evidence.",
+              "accepted": false,
+              "candidate_fingerprint": "ec65c2b4b19e8390144680408fda8948ec0af339ef0d1dbe5fd45a35771c45e0",
+              "test_file": null
+            }
+          ],
+          "repair_targets_per_iteration": [
+            []
+          ],
+          "generation_mode_per_iteration": [
+            "INITIAL_GENERATION"
+          ],
+          "holdout_visibility_audit": {
+            "checked": true,
+            "overlapping_assertions": [],
+            "prompt_files": 15,
+            "interpretation": "Exact-match prompt audit only; cannot rule out semantic leakage or pretraining knowledge."
+          },
+          "error_phase": null,
+          "error": null,
+          "artifact_directory": "E:\\SmartTest-AI\\benchmark-pipeline\\20261210T024353Z_desktop_8cc8ff0c\\mbpp\\453\\multiagent\\graph"
+        }
+      }
+    },
+    "117": {
+      "run_id": "20261210T024707Z_desktop_39ec18d2",
+      "task_artifacts": "E:\\SmartTest-AI\\benchmark-pipeline\\20261210T024707Z_desktop_39ec18d2\\mbpp\\117",
+      "protocol": {
+        "protocol_version": 4,
+        "model": "openai/gpt-oss-120b",
+        "suite_profile": "partial",
+        "seed": 42,
+        "iterations": 2,
+        "llm_budget": 6,
+        "generation_token_budget": 750,
+        "quality_threshold": 70.0,
+        "docker_image": "auto",
+        "agent_profiles": {
+          "analyst": {
+            "provider": "openai-compatible",
+            "model": "openai/gpt-oss-120b",
+            "base_url": "https://api.groq.com/openai/v1",
+            "api_key_env": "SMARTTEST_DESKTOP_API_KEY",
+            "api_key_ref": "desktop-default",
+            "temperature": 0,
+            "timeout_seconds": 180,
+            "max_output_tokens": 2048,
+            "reasoning_effort": "low"
+          },
+          "analyst_repair": {
+            "provider": "openai-compatible",
+            "model": "openai/gpt-oss-120b",
+            "base_url": "https://api.groq.com/openai/v1",
+            "api_key_env": "SMARTTEST_DESKTOP_API_KEY",
+            "api_key_ref": "desktop-default",
+            "temperature": 0,
+            "timeout_seconds": 180,
+            "max_output_tokens": 250
+          },
+          "generator": {
+            "provider": "openai-compatible",
+            "model": "openai/gpt-oss-120b",
+            "base_url": "https://api.groq.com/openai/v1",
+            "api_key_env": "SMARTTEST_DESKTOP_API_KEY",
+            "api_key_ref": "desktop-default",
+            "temperature": 0,
+            "timeout_seconds": 300,
+            "max_output_tokens": 2048,
+            "reasoning_effort": "low"
+          },
+          "generator_repair": {
+            "provider": "openai-compatible",
+            "model": "openai/gpt-oss-120b",
+            "base_url": "https://api.groq.com/openai/v1",
+            "api_key_env": "SMARTTEST_DESKTOP_API_KEY",
+            "api_key_ref": "desktop-default",
+            "temperature": 0,
+            "timeout_seconds": 240,
+            "max_output_tokens": 2048,
+            "reasoning_effort": "low"
+          },
+          "critic": {
+            "provider": "openai-compatible",
+            "model": "openai/gpt-oss-120b",
+            "base_url": "https://api.groq.com/openai/v1",
+            "api_key_env": "SMARTTEST_DESKTOP_API_KEY",
+            "api_key_ref": "desktop-default",
+            "temperature": 0,
+            "timeout_seconds": 240,
+            "max_output_tokens": 2048,
+            "reasoning_effort": "medium"
+          },
+          "critic_json_repair": {
+            "provider": "openai-compatible",
+            "model": "openai/gpt-oss-120b",
+            "base_url": "https://api.groq.com/openai/v1",
+            "api_key_env": "SMARTTEST_DESKTOP_API_KEY",
+            "api_key_ref": "desktop-default",
+            "temperature": 0,
+            "timeout_seconds": 180,
+            "max_output_tokens": 250
+          }
+        }
+      },
+      "suite_split": {
+        "profile": "partial",
+        "seed": 42,
+        "initial_checks": 2,
+        "holdout_checks": 1,
+        "independence_claim": "Agent-hidden partition of the public official checks; not a private or statistically independent oracle, and may be known from model pretraining.",
+        "agent_visible_reference_sha256": "f7a09cbbadd8070efb97edd86f9319f96095ef9807633ce9508c2ed0a9959530",
+        "evaluator_holdout_sha256": "a46c76c9e1f6c61d2a552791dee62d928a547c9a921ff02969be1d155a128cf7"
+      },
+      "strategies": {
+        "reference": {
+          "status": "passed",
+          "quality_status": null,
+          "common_status": null,
+          "common_assessment_status": null,
+          "common_technical_score": null,
+          "common_semantic_score": null,
+          "common_global_score": null,
+          "common_error": null,
+          "internal_score": null,
+          "internal_semantic_score": null,
+          "execution": {
+            "exit_code": 0,
+            "collected": 1,
+            "passed": 1,
+            "failed": 0,
+            "duration_seconds": 3.15,
+            "coverage": {
+              "line": 90.0,
+              "branch": 83.33333333333333,
+              "combined": 87.5,
+              "covered_statements": 9,
+              "statement_denominator": 10,
+              "covered_branches": 5,
+              "branch_denominator": 6
+            }
+          },
+          "generated_test_functions": null,
+          "generated_tests": null,
+          "visible_checks": 2,
+          "holdout_checks": 1,
+          "holdout_passed": 1,
+          "holdout_result": "pass",
+          "mutation": {
+            "global_score": 100.0,
+            "global_killed": 1,
+            "global_denominator": 1,
+            "incremental_score": null,
+            "incremental_killed": null,
+            "incremental_denominator": null,
+            "baseline_already_killed": null
+          },
+          "llm_calls_reported": 0,
+          "llm_calls_inferred_minimum": null,
+          "tokens": {
+            "prompt": 0,
+            "output": 0
+          },
+          "common_call_usage_missing": 0,
+          "provider_retries": null,
+          "quota_wait_seconds": null,
+          "duration_seconds": 6.655,
+          "pipeline_llm_duration_seconds": null,
+          "iteration_history": [],
+          "repair_targets_per_iteration": [],
+          "generation_mode_per_iteration": [],
+          "holdout_visibility_audit": null,
+          "error_phase": null,
+          "error": null,
+          "artifact_directory": "E:\\SmartTest-AI\\benchmark-pipeline\\20261210T024707Z_desktop_39ec18d2\\mbpp\\117\\reference"
+        },
+        "direct": {
+          "status": "failed",
+          "quality_status": "not_accepted",
+          "common_status": "not_accepted",
+          "common_assessment_status": "evaluated",
+          "common_technical_score": 49.0,
+          "common_semantic_score": 91.0,
+          "common_global_score": 59.5,
+          "common_error": null,
+          "internal_score": null,
+          "internal_semantic_score": null,
+          "execution": {
+            "exit_code": 1,
+            "collected": 7,
+            "passed": 5,
+            "failed": 1,
+            "duration_seconds": 3.174,
+            "coverage": {
+              "line": 100.0,
+              "branch": 100.0,
+              "combined": 100.0,
+              "covered_statements": 10,
+              "statement_denominator": 10,
+              "covered_branches": 6,
+              "branch_denominator": 6
+            }
+          },
+          "generated_test_functions": 6,
+          "generated_tests": "from solution import list_to_float\nimport math\nimport pytest\n\ndef test_alpha_strings():\n    # alphabetic strings stay unchanged, numeric strings become floats\n    assert list_to_float([(\"a\", \"3\"), (\"b\", \"c\")]) == [(\"a\", 3.0), (\"b\", \"c\")]\n\ndef test_negative_and_scientific():\n    # handle negative numbers and scientific notation\n    assert list_to_float([(\"-5\", \"1e3\"), (\"0\", \"-2.5\")]) == [(-5.0, 1000.0), (0.0, -2.5)]\n\ndef test_empty_input():\n    # empty list returns empty list\n    assert list_to_float([]) == []\n\ndef test_mixed_int_float():\n    # integer‑like and float‑like strings both become floats\n    assert list_to_float([(\"10\", \"10.0\")]) == [(10.0, 10.0)]\n\ndef test_special_float_strings():\n    # special float literals are converted correctly\n    result = list_to_float([(\"NaN\", \"inf\")])\n    assert math.isnan(result[0][0])\n    assert math.isinf(result[0][1]) and result[0][1] > 0\n\ndef test_two_alpha_one_numeric():\n    # mixture where only one element is numeric\n    assert list_to_float([(\"x\", \"7\")]) == [(\"x\", 7.0)]",
+          "visible_checks": 2,
+          "holdout_checks": 1,
+          "holdout_passed": 1,
+          "holdout_result": "pass",
+          "mutation": {
+            "global_score": null,
+            "global_killed": null,
+            "global_denominator": null,
+            "incremental_score": null,
+            "incremental_killed": null,
+            "incremental_denominator": null,
+            "baseline_already_killed": null
+          },
+          "llm_calls_reported": 2,
+          "llm_calls_inferred_minimum": null,
+          "tokens": {
+            "prompt": 3311,
+            "output": 2388
+          },
+          "common_call_usage_missing": 0,
+          "provider_retries": 0,
+          "quota_wait_seconds": 0.0,
+          "duration_seconds": 10.168,
+          "pipeline_llm_duration_seconds": 2.836,
+          "iteration_history": [
+            {
+              "iteration": 1,
+              "repair_attempt": 0,
+              "candidate_evaluated": true,
+              "generation_mode": "unknown",
+              "test_count": 6,
+              "execution_status": "completed_with_failures",
+              "collected_tests": 7,
+              "passed": 6,
+              "failed": 1,
+              "generated_passed": 5,
+              "generated_failed": 1,
+              "coverage_after": 100.0,
+              "branch_coverage_after": 100.0,
+              "critic_score": 59.5,
+              "semantic_score": 91.0,
+              "semantic_independence_validation": {
+                "reported": 25.0,
+                "deterministic": 25,
+                "adjusted_semantic_score": 91.0,
+                "method": "AST cross-test dependency/global-state scan and pytest fixture-scope inspection"
+              },
+              "repair_targets": [
+                "test_special_float_strings"
+              ],
+              "feedback_for_generator": [
+                "Test execution reported 1 failures/errors (1 generated, 0 existing or setup); inspect the classified evidence below.",
+                "pytest failure [call / test_or_project_behavior]: tests.smarttest_generated.test_smarttest_ai_da9bcabfe8::test_special_float_strings\nTypeError: must be real number, not str\ndef test_special_float_strings():\n        # special float literals are converted correctly\n        result = list_to_float([(\"NaN\", \"inf\")])\n>       assert math.isnan(result[0][0])\n               ^^^^^^^^^^^^^^^^^^^^^^^^\nE       TypeError: must be real number, not str\n\ntests/smarttest_generated/test_smarttest_ai_da9bcabfe8.py:24: TypeError",
+                "Concise pytest failure summary:\n- test_special_float_strings: TypeError: must be real number, not str",
+                "These generated tests failed and must be replaced or corrected. Do not copy them unchanged. Use the observed exception as evidence of actual behavior; avoid repeating a side effect unless the test explicitly expects that exception.\nFailing test test_special_float_strings:\ndef test_special_float_strings():\n    # special float literals are converted correctly\n    result = list_to_float([(\"NaN\", \"inf\")])\n    assert math.isnan(result[0][0])\n    assert math.isinf(result[0][1]) and result[0][1] > 0",
+                "Replace only these failed generated tests: test_special_float_strings",
+                "Keep these passing generated tests unchanged: test_alpha_strings, test_empty_input, test_mixed_int_float, test_negative_and_scientific, test_two_alpha_one_numeric",
+                "Ignored free-form Analyst follow-up because no validated high-severity contract issue supported it.",
+                "Combined quality score 59.5 is below the required 70.0."
+              ],
+              "next_iteration_strategy": "Repair the failed generated tests identified by pytest evidence.",
+              "accepted": false,
+              "candidate_fingerprint": "b6343a351cde132a23da03fe38b4987b106f49407f2f56bf0f5bc7d256de3c33",
+              "test_file": null
+            }
+          ],
+          "repair_targets_per_iteration": [
+            [
+              "test_special_float_strings"
+            ]
+          ],
+          "generation_mode_per_iteration": [
+            "unknown"
+          ],
+          "holdout_visibility_audit": {
+            "checked": true,
+            "overlapping_assertions": [],
+            "prompt_files": 4,
+            "interpretation": "Exact-match prompt audit only; cannot rule out semantic leakage or pretraining knowledge."
+          },
+          "error_phase": null,
+          "error": null,
+          "artifact_directory": "E:\\SmartTest-AI\\benchmark-pipeline\\20261210T024707Z_desktop_39ec18d2\\mbpp\\117\\direct"
+        },
+        "multiagent": {
+          "status": "ACCEPTED",
+          "quality_status": "uncertain",
+          "common_status": "uncertain",
+          "common_assessment_status": "uncertain",
+          "common_technical_score": 100.0,
+          "common_semantic_score": null,
+          "common_global_score": null,
+          "common_error": "LLMProviderRequestError: LLM provider HTTP 429: {\"message\":\"Rate limit reached for model `openai/gpt-oss-120b` in organization `org_01m9ebvnjpeymsrjvdg85t3y13` service tier `on_demand` on tokens per minute (TPM): Limit 8000, Used 3350, Requested 4676. Please try again in 194.999999ms. Need more tokens? Upgrade to Dev Tier today at https://console.groq.com/settings/billing\",\"type\":\"tokens\",\"code\":\"rate_limit_exceeded\",\"param\":\"\",\"failed_generation\":\"\",\"retry_after_seconds\":1.0}",
+          "internal_score": 95.25,
+          "internal_semantic_score": 81.0,
+          "execution": {
+            "exit_code": 0,
+            "collected": 5,
+            "passed": 4,
+            "failed": 0,
+            "duration_seconds": 3.073,
+            "coverage": {
+              "line": 100.0,
+              "branch": 100.0,
+              "combined": 100.0,
+              "covered_statements": 10,
+              "statement_denominator": 10,
+              "covered_branches": 6,
+              "branch_denominator": 6
+            }
+          },
+          "generated_test_functions": 4,
+          "generated_tests": "import pytest\nfrom solution import list_to_float\n\n@pytest.mark.smarttest_unit\ndef test_list_to_float_alpha_numeric_mixed():\n    \"\"\"\n    Verify that alphabetic strings are left unchanged while numeric strings are converted.\n    This exercises the `ele.isalpha()` true branch.\n    \"\"\"\n    input_data = [('a', '3.14')]\n    result = list_to_float(input_data)\n    assert result == [('a', 3.14)], 'Alphabetic element should remain a string, numeric element converted to float'\n\n@pytest.mark.smarttest_unit\ndef test_list_to_float_all_alpha():\n    \"\"\"\n    Verify that when both elements are alphabetic, both are preserved as strings.\n    This also covers the `ele.isalpha()` true branch for each element.\n    \"\"\"\n    input_data = [('hello', 'world')]\n    result = list_to_float(input_data)\n    assert result == [('hello', 'world')], 'Both alphabetic elements should remain strings'\n\n@pytest.mark.smarttest_unit\ndef test_list_to_float_alpha_true_branch_single_alpha():\n    input_data = [('hello', '42')]\n    expected = [('hello', 42.0)]\n    assert list_to_float(input_data) == expected\n\n@pytest.mark.smarttest_unit\ndef test_list_to_float_alpha_true_branch_both_alpha():\n    input_data = [('foo', 'bar')]\n    expected = [('foo', 'bar')]\n    assert list_to_float(input_data) == expected\n",
+          "visible_checks": 2,
+          "holdout_checks": 1,
+          "holdout_passed": 1,
+          "holdout_result": "pass",
+          "mutation": {
+            "global_score": 100.0,
+            "global_killed": 1,
+            "global_denominator": 1,
+            "incremental_score": null,
+            "incremental_killed": 0,
+            "incremental_denominator": 0,
+            "baseline_already_killed": 1
+          },
+          "llm_calls_reported": 7,
+          "llm_calls_inferred_minimum": null,
+          "tokens": {
+            "prompt": 16471,
+            "output": 7259
+          },
+          "common_call_usage_missing": 1,
+          "provider_retries": 7,
+          "quota_wait_seconds": 91.0,
+          "duration_seconds": 169.131,
+          "pipeline_llm_duration_seconds": null,
+          "iteration_history": [
+            {
+              "iteration": 1,
+              "repair_attempt": 0,
+              "candidate_evaluated": true,
+              "generation_mode": "INITIAL_GENERATION",
+              "test_count": 2,
+              "execution_status": "passed",
+              "collected_tests": 3,
+              "passed": 3,
+              "failed": 0,
+              "generated_passed": 2,
+              "generated_failed": 0,
+              "coverage_after": 100.0,
+              "branch_coverage_after": 100.0,
+              "critic_score": 93.75,
+              "semantic_score": 75.0,
+              "semantic_independence_validation": {
+                "reported": 24.0,
+                "deterministic": 25,
+                "adjusted_semantic_score": 75.0,
+                "method": "AST cross-test dependency/global-state scan and pytest fixture-scope inspection"
+              },
+              "repair_targets": [],
+              "feedback_for_generator": [
+                "Ignored free-form Analyst follow-up because no validated high-severity contract issue supported it.",
+                "minor issue in test suite (test_defect): Empty list case not exercised Fix: Add test asserting list_to_float([]) returns [] Evidence: list_to_float(",
+                "minor issue in test suite (contract_uncertainty): Behavior for non‑alpha non‑numeric strings is undefined Fix: Clarify contract or add test expecting ValueError for inputs like \"3a\" Evidence: float(ele)",
+                "major issue in test suite (source_defect): Calling isalpha on non‑string raises AttributeError Fix: Add type check or raise TypeError for non‑string inputs Evidence: if ele.isalpha():",
+                "The critic found grounded issues in named tests; repair those tests before acceptance."
+              ],
+              "next_iteration_strategy": "No targeted repair is supported by the current evidence.",
+              "accepted": false,
+              "candidate_fingerprint": "b578756bc5b01c2900a483b46cf1145799f08f2ec264c752b64d3dd48629baa2",
+              "test_file": null
+            },
+            {
+              "iteration": 2,
+              "repair_attempt": 0,
+              "candidate_evaluated": true,
+              "generation_mode": "COVERAGE_IMPROVEMENT",
+              "test_count": 4,
+              "execution_status": "passed",
+              "collected_tests": 5,
+              "passed": 5,
+              "failed": 0,
+              "generated_passed": 4,
+              "generated_failed": 0,
+              "coverage_after": 100.0,
+              "branch_coverage_after": 100.0,
+              "critic_score": 95.25,
+              "semantic_score": 81.0,
+              "semantic_independence_validation": {
+                "reported": 25.0,
+                "deterministic": 25,
+                "adjusted_semantic_score": 81.0,
+                "method": "AST cross-test dependency/global-state scan and pytest fixture-scope inspection"
+              },
+              "repair_targets": [],
+              "feedback_for_generator": [
+                "Ignored free-form Analyst follow-up because no validated high-severity contract issue supported it.",
+                "minor issue in test suite (contract_uncertainty): behavior undefined for empty or non‑numeric strings (ValueError) Fix: clarify contract or add handling for conversion errors Evidence: temp.append(float(ele))"
+              ],
+              "next_iteration_strategy": "No targeted repair is supported by the current evidence.",
+              "accepted": true,
+              "candidate_fingerprint": "2b05b9d3bb6ded51d6ffc44bb5bdeadc2f10f7cd6997b84df2eaefdd496e4848",
+              "test_file": null
+            }
+          ],
+          "repair_targets_per_iteration": [
+            [],
+            []
+          ],
+          "generation_mode_per_iteration": [
+            "INITIAL_GENERATION",
+            "COVERAGE_IMPROVEMENT"
+          ],
+          "holdout_visibility_audit": {
+            "checked": true,
+            "overlapping_assertions": [],
+            "prompt_files": 20,
+            "interpretation": "Exact-match prompt audit only; cannot rule out semantic leakage or pretraining knowledge."
+          },
+          "error_phase": null,
+          "error": null,
+          "artifact_directory": "E:\\SmartTest-AI\\benchmark-pipeline\\20261210T024707Z_desktop_39ec18d2\\mbpp\\117\\multiagent\\graph"
+        }
+      }
+    }
+  }
+}

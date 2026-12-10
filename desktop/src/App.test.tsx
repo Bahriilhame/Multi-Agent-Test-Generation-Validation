@@ -42,8 +42,8 @@ describe('SmartTest-AI Desktop shell', () => {
       const url = String(input);
       if (url.endsWith('/health')) return Response.json({ status: 'ok', repo_root: 'C:\\repo' });
       if (url.endsWith('/runs') && init?.method !== 'POST') return Response.json([
-        { id: 'r1', project: 'C:\\repo\\alpha', status: 'completed', created_at: '2026-12-01T00:00:00Z', summary: { coverage_before: 50, coverage_after: 80, generated_tests: 3, generated_passed: 3, generated_failed: 0, duration_seconds: 45 } },
-        { id: 'r2', project: 'C:\\repo\\beta', status: 'completed', created_at: '2026-12-02T00:00:00Z', summary: { coverage_before: 55, coverage_after: 60, generated_tests: 2, generated_passed: 1, generated_failed: 1, duration_seconds: 90 } },
+        { id: 'r1', project: 'C:\\repo\\alpha', status: 'completed', created_at: '2026-12-01T00:00:00Z', summary: { coverage_before: 50, coverage_after: 80, coverage_metric_version: '2.0', generated_tests: 3, generated_passed: 3, generated_failed: 0, duration_seconds: 45 } },
+        { id: 'r2', project: 'C:\\repo\\beta', status: 'completed', created_at: '2026-12-02T00:00:00Z', summary: { coverage_before: 55, coverage_after: 60, coverage_metric_version: '2.0', generated_tests: 2, generated_passed: 1, generated_failed: 1, duration_seconds: 90 } },
       ]);
       return Response.json({ status: 'ok' });
     }));
@@ -59,8 +59,8 @@ describe('SmartTest-AI Desktop shell', () => {
     expect(document.querySelector('.app-shell')).toHaveClass('theme-light');
     expect(window.localStorage.getItem('smarttest-theme')).toBe('light');
     fireEvent.click(screen.getByTitle('Historique des runs'));
-    expect(await screen.findByText('COUVERTURE AVANT → APRÈS')).toBeInTheDocument();
-    expect(screen.getByText('50.0% → 80.0%')).toBeInTheDocument();
+    expect(await screen.findByText('LIGNES AVANT → APRÈS')).toBeInTheDocument();
+    expect(screen.getByText('50.0% → 80.0% lignes')).toBeInTheDocument();
     expect(screen.getByText('45.0 s')).toBeInTheDocument();
   });
 
@@ -73,6 +73,76 @@ describe('SmartTest-AI Desktop shell', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Coverage Analytics' }));
     expect(await screen.findByRole('heading', { name: /Coverage analytics/i })).toBeInTheDocument();
     expect(screen.getByText('Aucune mesure de couverture')).toBeInTheDocument();
+  });
+
+  it('opens the benchmark laboratory without starting a benchmark or provider call', async () => {
+    const profile = { provider: 'openai-compatible', model: 'openai/gpt-oss-120b', base_url: 'https://api.groq.com/openai/v1', api_key_env: 'SMARTTEST_DESKTOP_API_KEY', api_key_ref: 'desktop-default', temperature: 0, timeout_seconds: 120, max_output_tokens: 300 };
+    const benchmarkConfig = { benchmark: 'pilot7', selection: { humaneval: ['HumanEval/127','HumanEval/124','HumanEval/130'], mbpp: ['16','453','117'], swebench: ['django__django-13551'] }, limit: 20, seed: 42, strategies: ['reference','direct','multiagent'], suite_profile: 'partial', provider: 'openai-compatible', model: 'openai/gpt-oss-120b', base_url: 'https://api.groq.com/openai/v1', agent_profiles: { analyst: profile, generator: { ...profile, max_output_tokens: 750 } }, iterations: 2, llm_budget: 6, generation_tokens: 750, timeout: 180, min_quality: 70, docker_image: 'auto', swe_environment: 'official', swe_split: 'test', tool_first: true };
+    const catalog = { benchmarks: [
+      { id: 'humaneval', name: 'HumanEval', dataset: 'official', version: 'official', readiness: 'missing_local_dataset', known_pilot_instances: ['HumanEval/127','HumanEval/124','HumanEval/130'], available_instances: [] },
+      { id: 'mbpp', name: 'MBPP', dataset: 'official', version: 'official', readiness: 'missing_local_dataset', known_pilot_instances: ['16','453','117'], available_instances: [] },
+      { id: 'swebench', name: 'SWE-bench Lite', dataset: 'official', version: 'test', readiness: 'not_checked_no_download', known_pilot_instances: ['django__django-13551'], available_instances: [] },
+    ], pilot: { id: 'frozen-7' }, output_root: 'experiments/benchmark-pipeline', history: [] };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/health')) return Response.json({ status: 'ok', repo_root: 'C:\\repo' });
+      if (url.endsWith('/runs') && init?.method !== 'POST') return Response.json([]);
+      if (url.endsWith('/settings/llm')) return Response.json({ provider: 'ollama', model: 'qwen2.5-coder:7b', base_url: 'http://localhost:11434', credential_configured: true });
+      if (url.endsWith('/benchmarks')) return Response.json(catalog);
+      if (url.endsWith('/benchmarks/config')) return Response.json(benchmarkConfig);
+      if (url.endsWith('/benchmarks/prepare') && init?.method === 'POST') return Response.json({ valid: true, config: JSON.parse(String(init.body)), note: 'dry', readiness: {} });
+      return Response.json({ status: 'ok' });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<App/>);
+    await screen.findByText('Configurer le workflow');
+    fireEvent.click(screen.getByRole('button', { name: 'Benchmarks' }));
+    expect(await screen.findByRole('heading', { name: 'Benchmark Laboratory' })).toBeInTheDocument();
+    expect(screen.getByText(/Pilote reproductible · 7 instances/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Configurer ce pilote' }));
+    expect(await screen.findByText('Profils par agent · JSON')).toBeInTheDocument();
+    expect(screen.getByDisplayValue('openai/gpt-oss-120b')).toBeInTheDocument();
+    expect(fetchMock.mock.calls.some(([url, init]) => String(url).endsWith('/benchmarks/experiments') && init?.method === 'POST')).toBe(false);
+  });
+
+  it('isolates the benchmark workflow rail and lower panel from Project HITL state', async () => {
+    render(<App/>);
+    await screen.findByText('Configurer le workflow');
+    fireEvent.click(screen.getByRole('button', { name: 'Benchmarks' }));
+    expect(await screen.findByRole('heading', { name: 'Benchmark Laboratory' })).toBeInTheDocument();
+    expect(document.querySelector('.workflow-rail')).toHaveTextContent('BENCHMARK');
+    expect(document.querySelector('.workflow-rail')).not.toHaveTextContent('CANDIDAT ACTUEL');
+    fireEvent.click(screen.getByRole('button', { name: 'Afficher le panneau' }));
+    expect(await screen.findByText(/Aucun suivi actif/)).toBeInTheDocument();
+    expect(document.querySelector('.benchmark-bottom-panel')).toBeInTheDocument();
+    expect(screen.queryByText(/Human-in-the-Loop · activité ultérieure/)).not.toBeInTheDocument();
+  });
+
+  it('verifies a single official MBPP/16 instance using the canonical selection map', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/health')) return Response.json({ status: 'ok', repo_root: 'C:\\repo' });
+      if (url.endsWith('/runs')) return Response.json([]);
+      if (url.endsWith('/settings/llm')) return Response.json({ provider: 'openai-compatible', model: 'openai/gpt-oss-120b', base_url: 'https://api.groq.com/openai/v1', credential_configured: true });
+      if (url.endsWith('/benchmarks')) return Response.json({ benchmarks: [{ id: 'mbpp', name: 'MBPP', dataset: 'official', version: 'official', readiness: 'ready', known_pilot_instances: ['16'], available_instances: ['16'] }], pilot: {}, history: [] });
+      if (url.endsWith('/benchmarks/config')) return Response.json({ benchmark: 'pilot7', selection: {}, limit: 20, seed: 42, strategies: ['reference','direct','multiagent'], suite_profile: 'partial', provider: 'openai-compatible', model: 'openai/gpt-oss-120b', base_url: 'https://api.groq.com/openai/v1', agent_profiles: {}, iterations: 2, llm_budget: 6, generation_tokens: 750, timeout: 180, min_quality: 70, docker_image: 'auto', swe_environment: 'official', swe_split: 'test', tool_first: true });
+      if (url.endsWith('/benchmarks/prepare') && init?.method === 'POST') return Response.json({ valid: true, config: JSON.parse(String(init.body)), readiness: {}, note: 'dry' });
+      return Response.json({ status: 'ok' });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<App/>);
+    await screen.findByText('Configurer le workflow');
+    fireEvent.click(screen.getByRole('button', { name: 'Benchmarks' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Configurer ce pilote' }));
+    fireEvent.change(screen.getByLabelText('Corpus'), { target: { value: 'mbpp' } });
+    await waitFor(() => expect(screen.getByLabelText('Rechercher une instance')).toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: 'Sélectionner MBPP/16' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Vérifier configuration' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining('/benchmarks/prepare'), expect.objectContaining({ method: 'POST' })));
+    const sent = JSON.parse(String(fetchMock.mock.calls.find(([url]) => String(url).endsWith('/benchmarks/prepare'))?.[1]?.body));
+    expect(sent.benchmark).toBe('mbpp');
+    expect(sent.selection).toEqual({ mbpp: ['16'] });
+    expect(screen.getByText(/Configuration valide · sélection/)).toBeInTheDocument();
   });
 
   it('restores the latest persisted active run after the desktop view reloads', async () => {

@@ -54,6 +54,28 @@ def capture_provider_retry(*, kind: str, delay_seconds: float, status_code: int 
         metrics["provider_retry_last_status"] = status_code
 
 
+def capture_quota_wait(*, delay_seconds: float, reason: str = "proactive") -> None:
+    """Record a shared quota reservation wait separately from provider retries."""
+    metrics = _CURRENT.get()
+    if metrics is None:
+        return
+    metrics["provider_quota_waits"] = int(metrics.get("provider_quota_waits", 0)) + 1
+    metrics["provider_quota_wait_seconds"] = round(
+        float(metrics.get("provider_quota_wait_seconds", 0.0)) + max(0.0, delay_seconds), 3
+    )
+    kinds = metrics.setdefault("provider_quota_wait_reasons", {})
+    kinds[reason] = int(kinds.get(reason, 0)) + 1
+
+
+def capture_provider_attempt(*, estimated_prompt_tokens: int, estimated_total_tokens: int) -> None:
+    metrics = _CURRENT.get()
+    if metrics is None:
+        return
+    metrics["provider_attempts"] = int(metrics.get("provider_attempts", 0)) + 1
+    metrics["estimated_prompt_tokens"] = max(int(metrics.get("estimated_prompt_tokens", 0)), estimated_prompt_tokens)
+    metrics["estimated_total_tokens"] = max(int(metrics.get("estimated_total_tokens", 0)), estimated_total_tokens)
+
+
 def capture_finish_reason(reason: str | None) -> None:
     metrics = _CURRENT.get()
     if metrics is not None and reason:

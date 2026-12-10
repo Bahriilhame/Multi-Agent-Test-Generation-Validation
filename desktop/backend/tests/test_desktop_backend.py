@@ -302,6 +302,9 @@ def test_history_includes_only_persisted_report_metrics(tmp_path):
         "generated_passed": 2,
         "generated_failed": 0,
         "duration_seconds": 12.5,
+        "combined_coverage_before": None,
+        "combined_coverage_after": None,
+        "coverage_metric_version": None,
     }
     assert history[0]["human_review"]["candidate_validations"] == 1
     assert history[0]["human_review"]["executions"] == 2
@@ -805,13 +808,13 @@ def test_execution_results_include_real_pipeline_execution_and_coverage(tmp_path
     service, _, run_dir = make_service(tmp_path)
     report_path = run_dir / "report.json"
     report = json.loads(report_path.read_text(encoding="utf-8"))
-    report.update({"coverage_after": 83.3, "execution": {"passed": 2, "failed": 1, "skipped": 1, "duration_seconds": 2.1,
+    report.update({"coverage_after": 83.3, "coverage_after_report": {"totals": {"percent_statements_covered": 83.3, "percent_branches_covered": 50.0, "percent_covered": 75.0}}, "execution": {"passed": 2, "failed": 1, "skipped": 1, "duration_seconds": 2.1,
                    "test_cases": [{"name": "test_added", "status": "failed", "duration_seconds": .2, "message": "bad"}],
                    "generated_failed_tests": ["test_added"]}})
     report_path.write_text(json.dumps(report), encoding="utf-8")
     result = service.execution_results("run-1")[0]
     assert result["source"] == "workflow"
-    assert result["result"]["coverage"] == 83.3
+    assert result["result"]["coverage"]["totals"]["percent_statements_covered"] == 83.3
     assert result["proposal_ids"] == ["test_added"]
 
 

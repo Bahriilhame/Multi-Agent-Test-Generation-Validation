@@ -1,3 +1,4 @@
+import argparse
 import ast
 import json
 import subprocess
@@ -22,9 +23,81 @@ def test_humaneval_and_mbpp_task_selection_is_seeded_and_id_based():
     assert benchmark_pipeline._select("humaneval", tasks, ["3", "1"], 9, 1) == [tasks[3], tasks[1]]
 
 
+def test_cross_benchmark_selection_file_resolves_ids_per_adapter():
+    from argparse import Namespace
+    args = Namespace(selection={"humaneval": ["HumanEval/127"], "mbpp": [16], "swebench": ["django__django-13551"]}, task_id=[])
+    assert benchmark_pipeline._selected_ids(args, "humaneval") == ["HumanEval/127"]
+    assert benchmark_pipeline._selected_ids(args, "mbpp") == ["16"]
+    assert benchmark_pipeline._selected_ids(args, "swebench") == ["django__django-13551"]
+
+
+def test_usage_aggregates_provider_retries_separately_from_llm_calls(tmp_path):
+    path = tmp_path / "llm_calls.json"
+    path.write_text(json.dumps({"calls": [{"prompt_tokens": 10, "output_tokens": 4, "provider_retries": 2, "provider_retry_wait_seconds": 3.5}]}))
+    usage = benchmark_pipeline._usage(path)
+    assert usage["calls"] == 1 and usage["prompt"] == 10 and usage["output"] == 4
+    assert usage["provider_retries"] == 2 and usage["provider_retry_wait_seconds"] == 3.5
+    assert usage["provider_attempts"] == 3  # first send plus two retries in the archived call row
+
+
 def test_coverage_delta_includes_branch_metric_when_both_measurements_exist():
     assert benchmark_pipeline._coverage_delta(50, 100) == 50
     assert benchmark_pipeline._coverage_delta(None, 100) is None
+
+
+def test_coverage_metrics_do_not_mislabel_coveragepy_combined_ratio_as_lines():
+    execution = {"coverage": {"totals": {
+        "covered_lines": 5, "num_statements": 6,
+        "percent_statements_covered": 83.3333, "percent_branches_covered": 50,
+        "percent_covered": 75,
+    }}}
+    assert benchmark_pipeline._coverage(execution) == (83.3333, 50)
+    assert benchmark_pipeline._coverage_details(execution) == {"line": 83.3333, "branch": 50, "combined": 75}
+
+
+def test_mutation_metrics_expose_denominators_and_no_incremental_rate_when_empty():
+    result = benchmark_pipeline._mutation_metrics({
+        "mutation_score": 100, "killed": 3, "mutants_executed": 3,
+        "incremental_mutation_score": None, "incremental_killed": 0,
+        "incremental_mutants_executed": 0, "baseline_already_killed": 3,
+    })
+    assert result["global_score"] == 100 and result["global_killed"] == 3 and result["global_denominator"] == 3
+    assert result["incremental_score"] is None and result["incremental_comparable"] is False
+    assert result["baseline_already_killed"] == 3
+
+
+def test_direct_syntax_error_keeps_generation_call_and_raw_response(tmp_path, monkeypatch):
+    from tools import agent_runtime
+    monkeypatch.setattr(agent_runtime, "agent_profile", lambda *_: {
+        "max_output_tokens": 750, "model": "model-test", "timeout_seconds": 5,
+        "num_ctx": 2048, "num_thread": 1, "keep_alive": "1m", "provider": "openai-compatible",
+        "base_url": "https://llm.invalid/v1", "api_key_env": "TEST_KEY", "api_key_ref": None,
+        "temperature": 0, "top_p": None,
+    })
+    monkeypatch.setattr(agent_runtime, "configure_prompt", lambda prompt, *_: (prompt, {"prompt_truncated": False}))
+    monkeypatch.setattr(benchmark_pipeline, "ask_llm", lambda *_args, **_kwargs: "def test_broken(:\n    assert True")
+    docker_calls = []
+    monkeypatch.setattr(benchmark_pipeline, "run_in_docker", lambda *_args, **_kwargs: docker_calls.append("unexpected"))
+    task = {"task_id": 16, "prompt": "test", "code": "def f(): return 1", "test_imports": [], "test_list": ["assert f() == 1"]}
+    result = benchmark_pipeline._direct("mbpp", task, tmp_path / "project", tmp_path / "direct", "unused", 10, 750, 70,
+                                        baseline_execution={"exit_code": 0, "execution_status": "passed", "coverage": {"totals": {}}})
+    assert result["status"] == "error" and result["error_phase"] == "generation_syntax"
+    assert result["llm_calls"] == 1 and result["generation_llm_calls"] == 1
+    assert "def test_broken" in (tmp_path / "direct" / "generation_response_attempt-01.txt").read_text()
+    call = json.loads((tmp_path / "direct" / "llm_calls.json").read_text())["calls"][0]
+    assert call["agent"] == "generator" and call["outcome"] == "completed" and call["effective_output_tokens"] == 750
+    assert call["error_type"] is None
+    assert docker_calls == []
+
+
+def test_common_critic_uncertain_has_no_comparable_global_score(tmp_path, monkeypatch):
+    response = {"score": 100, "heuristic_score": 100, "semantic_score": None, "accepted": False,
+                "assessment_status": "uncertain", "critic_schema_error": "provider error"}
+    monkeypatch.setattr("agents.generic_pipeline.critic_node", lambda _state: {"critic_result": response})
+    result = benchmark_pipeline._common_critic("mbpp", {"task_id": 453}, "def test_x(): pass", {}, {}, {}, "", "", tmp_path / "eval", 70)
+    assert result["technical_score"] == 100
+    assert result["semantic_score"] is None and result["global_score"] is None and result["score"] is None
+    assert result["critic"]["reported_score"] == 100 and result["critic"]["score"] is None
 
 
 def test_partial_mbpp_suite_is_deterministic_and_hides_holdout():
@@ -266,7 +339,9 @@ def test_same_post_hoc_critic_is_used_as_shared_candidate_evaluator(tmp_path, mo
     )
     assert outcome["status"] == "accepted"
     assert outcome["evaluator"].startswith("same post-hoc Critique-Pertinence")
-    assert outcome["critic"] is expected
+    assert outcome["critic"]["score"] == expected["score"]
+    assert outcome["critic"]["global_score"] == expected["score"]
+    assert outcome["critic"]["reported_score"] == expected["score"]
     assert captured_state["min_semantic_score"] == 70
 
 
@@ -298,6 +373,40 @@ def test_multiagent_uses_same_semantic_gate_as_shared_evaluator(tmp_path, monkey
     )
     assert captured["min_quality_score"] == 70
     assert captured["min_semantic_score"] == 70
+
+
+def test_multiagent_daily_quota_does_not_call_shared_evaluator(tmp_path, monkeypatch):
+    class FakeGraph:
+        def invoke(self, state):
+            state["final_report"] = {
+                "status": "PROVIDER_SUSPENDED", "provider_suspension": {
+                    "kind": "TPD", "retry_after_seconds": 7200, "reason": "daily token limit"
+                },
+                "critic": {"assessment_status": "uncertain", "semantic_score": None},
+                "execution": {"execution_status": "passed", "exit_code": 0,
+                              "generated_passed": 1, "generated_failed": 0},
+                "llm_calls": 1, "llm_usage": {"calls": []},
+                "best_generated_tests_file": str(tmp_path / "candidate.py"),
+            }
+            return state
+
+    candidate = tmp_path / "candidate.py"
+    candidate.write_text("def test_value(): assert 1 == 1\n", encoding="utf-8")
+    monkeypatch.setattr("graph.generic_workflow.build_generic_workflow", lambda: FakeGraph())
+    monkeypatch.setattr(benchmark_pipeline, "_common_critic", lambda *_args, **_kwargs: pytest.fail(
+        "The common evaluator must not issue another request after TPD suspension"
+    ))
+    result = benchmark_pipeline._multiagent(
+        "mbpp", {"task_id": 16, "code": "def f(): return 1", "test_imports": [],
+                 "test_list": ["assert f() == 1"]}, tmp_path, tmp_path / "graph", "image",
+        iterations=2, llm_budget=4, timeout=120, quality=70, generation_tokens=350,
+    )
+
+    assert result["operational_status"] == "provider_suspended"
+    assert result["provider_suspension"]["kind"] == "TPD"
+    assert result["common_verdict"] == "not_evaluated_provider_suspended"
+    assert result["common_evaluator_llm_calls"] == 0
+    assert result["best_candidate_preserved"] is True
 
 
 def test_langgraph_state_declares_experiment_policy_fields():
@@ -401,3 +510,49 @@ def test_resume_retries_failed_strategies_but_skips_successful_ones():
     result["strategies"]["reference"]["status"] = "passed"
     result["strategies"]["multiagent"] = {"status": "UNCERTAIN"}
     assert not benchmark_pipeline._needs_execution(result, ["reference", "direct", "multiagent"])
+
+
+def test_daily_quota_is_detected_when_common_critic_captures_provider_error():
+    block = benchmark_pipeline._provider_suspension({"common_evaluation": {"critic": {
+        "assessment_status": "uncertain",
+        "critic_retry_error": 'LLM provider HTTP 429: {"message":"tokens per day (TPD) limit 200000; try again in 12h", "retry_after_seconds":43200}',
+    }}})
+    assert block == {"kind": "TPD", "retry_after_seconds": 43200.0,
+                     "reason": 'LLM provider HTTP 429: {"message":"tokens per day (TPD) limit 200000; try again in 12h", "retry_after_seconds":43200}'}
+    assert benchmark_pipeline._provider_suspension({"error": "tokens per minute quota"}) is None
+
+
+def test_daily_quota_suspends_corpus_and_keeps_successful_strategy_for_resume(tmp_path, monkeypatch):
+    args = argparse.Namespace(
+        output_dir=str(tmp_path), run_id=None, benchmarks="humaneval", seed=42,
+        model="openai/gpt-oss-120b", docker_image="auto", strategies=["reference", "direct", "multiagent"],
+        swe_environment="official", iterations=1, llm_budget=1, generation_tokens=64, timeout=30,
+        min_quality=70, swe_split="test", suite_profile="official", agent_config=None,
+        tool_first=True, selection={"humaneval": ["HumanEval/127"]}, task_id=[], limit=1,
+    )
+    monkeypatch.setattr(benchmark_pipeline, "_load", lambda *_: ([{"task_id": "HumanEval/127", "prompt": "def f(x): ..."}], "dataset-fp"))
+    monkeypatch.setattr(benchmark_pipeline, "_solution", lambda *_: "def f(x): return x")
+    monkeypatch.setattr(benchmark_pipeline, "_reference_tests", lambda *_: "def test_ref(): assert f(1) == 1")
+    execution = {"exit_code": 0, "passed": 1, "failed": 0, "errors": 0, "collected": 1,
+                 "coverage": {"totals": {"percent_statements_covered": 100, "percent_branches_covered": 100,
+                                              "percent_covered": 100, "num_statements": 1, "covered_lines": 1,
+                                              "num_branches": 0, "covered_branches": 0}}}
+    monkeypatch.setattr(benchmark_pipeline, "run_in_docker", lambda *_args, **_kwargs: execution)
+    monkeypatch.setattr(benchmark_pipeline, "run_mutation_testing", lambda *_args, **_kwargs: {"status": "not_run", "duration_seconds": 0})
+    monkeypatch.setattr(benchmark_pipeline, "_direct", lambda *_args, **_kwargs: {
+        "status": "error", "error_phase": "generation", "error": "Daily token limit",
+        "provider_quota_kind": "TPD", "provider_retry_after_seconds": 3600,
+        "llm_calls": 1, "tokens": {"prompt": 10, "output": 0},
+    })
+    monkeypatch.setattr(benchmark_pipeline, "_multiagent", lambda *_args, **_kwargs: pytest.fail("Later strategy must not run after daily quota exhaustion"))
+    assert benchmark_pipeline.run(args) == 0
+    manifest_path = next(tmp_path.glob("*/manifest.json"))
+    manifest = json.loads(manifest_path.read_text())
+    assert manifest["status"] == "provider_suspended"
+    assert manifest["provider_suspension"]["kind"] == "TPD"
+    assert manifest["provider_suspension"]["retry_after_seconds"] == 3600
+    task = json.loads(manifest_path.parent.joinpath("humaneval/HumanEval_127/task_results.json").read_text())
+    assert task["strategies"]["reference"]["status"] == "passed"
+    assert task["strategies"]["direct"]["operational_status"] == "provider_suspended"
+    assert benchmark_pipeline._strategy_is_complete(task["strategies"]["reference"])
+    assert not benchmark_pipeline._strategy_is_complete(task["strategies"]["direct"])

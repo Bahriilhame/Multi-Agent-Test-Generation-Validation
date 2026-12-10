@@ -1,3 +1,5 @@
+import pytest
+
 from adapters import detect_project
 from tools.project_intelligence import build_project_intelligence, compact_project_intelligence
 
@@ -56,6 +58,49 @@ def test_methods_keep_qualified_targets_for_same_named_operations(tmp_path):
     assert method["qualified_name"] == "Service.parse"
     assert model["branches"][0]["target"] == "service.py::Service.parse"
     assert model["branches"][0]["condition_samples"]["true"] == {"value": -1}
+
+
+def test_nested_helper_branches_target_importable_outer_callable(tmp_path):
+    source = tmp_path / "solution.py"
+    source.write_text(
+        "def intersection(left, right):\n"
+        "    def is_prime(value):\n"
+        "        if value < 2:\n            return False\n"
+        "        for divisor in range(2, value):\n"
+        "            if value % divisor == 0:\n                return False\n"
+        "        return True\n"
+        "    return is_prime(len(set(left) & set(right)))\n",
+        encoding="utf-8",
+    )
+    model = build_project_intelligence(
+        tmp_path, {"name": "solution", "source_files": ["solution.py"], "config_files": []}, [],
+        [{"file": "solution.py", "missing_lines": [4]}],
+    )
+    nested = next(item for item in model["architecture"]["modules"][0]["declarations"]
+                  if item.get("name") == "is_prime")
+    nested_branch = next(item for item in model["branches"] if item.get("branch_callable") == "is_prime")
+    assert nested["qualified_name"] == "intersection.is_prime"
+    assert nested["callable_visibility"] == "nested_helper"
+    assert nested["enclosing_public_callable"] == "intersection"
+    assert nested_branch["target"] == "solution.py::intersection"
+    assert nested_branch["nested_helper"] is True
+    assert nested_branch["branch_callable"] == "is_prime"
+    from agents.generic_pipeline import _fallback_analysis_plan
+    plan = _fallback_analysis_plan({"project_path": str(tmp_path), "project_info": {"source_files": ["solution.py"]},
+                                    "project_intelligence": model,
+                                    "uncovered_details": [{"file": "solution.py", "missing_lines": [4]}]})
+    scenario = plan["test_plan"][0]
+    assert scenario["target"] == "solution.py::intersection"
+    assert "internes" in scenario["inputs"]
+    assert "assert the outer contract" in scenario["expected_behavior"]
+    assert scenario["oracle_confidence"] == "uncertain"
+    from agents.generic_pipeline import _require_actionable_analyst_plan
+    _require_actionable_analyst_plan(plan, plan, model, source.read_text(encoding="utf-8"))
+    with pytest.raises(ValueError, match="not present in the deterministic AST inventory"):
+        _require_actionable_analyst_plan(
+            {"test_plan": [{"target": "solution.py::is_prime", "evidence": "value < 2"}]},
+            {"test_plan": []}, model, source.read_text(encoding="utf-8"),
+        )
 
 
 def test_name_to_name_comparison_fallback_uses_a_real_branch_sample(tmp_path):

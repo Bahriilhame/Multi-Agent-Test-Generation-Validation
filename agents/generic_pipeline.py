@@ -74,8 +74,8 @@ def _provider_status_callback(state: dict[str, Any], role: str):
     def record(payload: dict[str, Any]) -> None:
         delay = float(payload.get("delay_seconds", 0))
         detail = str(payload.get("detail") or payload.get("kind") or "provider retry")
-        _record_phase(state, role, "waiting_provider", detail)
-        _record_phase(state, role, "retry_wait", f"Reprise réseau/quota · tentative {payload.get('retry', '?')} · attente {delay:.1f} s")
+        status = "waiting_provider" if payload.get("kind") == "quota_preflight" else "retry_wait"
+        _record_phase(state, role, status, detail)
     return record
 
 
@@ -383,11 +383,25 @@ def _calls_unimplemented(test_node: ast.AST, unimplemented: list[dict[str, Any]]
     return sorted(hits)
 
 
+def _line_coverage(totals: dict[str, Any]) -> float | None:
+    """Return statement/line coverage; Coverage.py percent_covered is combined with branches."""
+    value = totals.get("percent_statements_covered")
+    if isinstance(value, (int, float)):
+        return float(value)
+    covered, count = totals.get("covered_lines"), totals.get("num_statements")
+    if isinstance(covered, (int, float)) and isinstance(count, (int, float)) and count:
+        return round(100 * covered / count, 2)
+    # Legacy summaries may contain only the combined ratio; retain it as a
+    # conservative fallback while preserving the distinction when raw data exists.
+    value = totals.get("percent_covered")
+    return float(value) if isinstance(value, (int, float)) else None
+
+
 def _coverage_is_saturated(coverage: dict[str, Any], baseline_exit_code: int) -> bool:
     totals = coverage.get("totals", {})
     if baseline_exit_code != 0 or not totals or totals.get("num_statements", 0) == 0:
         return False
-    line_complete = float(totals.get("percent_covered", 0)) >= 99.999
+    line_complete = float(_line_coverage(totals) or 0) >= 99.999
     branch_total = int(totals.get("num_branches", 0))
     branch_complete = branch_total == 0 or float(totals.get("percent_branches_covered", 0)) >= 99.999
     return line_complete and branch_complete
@@ -528,7 +542,8 @@ def analyze_node(state: dict[str, Any]) -> dict[str, Any]:
     project_intelligence_path.write_text(json.dumps(project_intelligence, ensure_ascii=False, indent=2), encoding="utf-8")
     accessible_fixtures = [item["name"] for item in project_intelligence["fixtures"]["accessible_to_generated_suite"]]
     return {
-        "project_info": info.to_dict(), "adapter": adapter.adapter_id, "coverage_before": coverage.get("totals", {}).get("percent_covered", 0) if coverage_is_measurable else None,
+        "project_info": info.to_dict(), "adapter": adapter.adapter_id, "coverage_before": _line_coverage(coverage.get("totals", {})) if coverage_is_measurable else None,
+        "combined_coverage_before": coverage.get("totals", {}).get("percent_covered") if coverage_is_measurable else None,
         "workflow_started_at": workflow_started_at,
         "branch_coverage_before": coverage.get("totals", {}).get("percent_branches_covered", 0) if coverage_is_measurable else None,
         "coverage_available": coverage_is_measurable,
@@ -563,15 +578,57 @@ def _fallback_analysis_plan(state: dict[str, Any]) -> dict[str, Any]:
     root = Path(state["project_path"])
     modules, functions, scenarios = [], [], []
     intelligence = state.get("project_intelligence", {})
+    candidate = state.get("best_candidate") or {}
+    current_execution = candidate.get("execution") or state.get("execution_result") or {}
+    current_files = (current_execution.get("coverage") or {}).get("files") or {}
+
+    def file_coverage(relative: str) -> dict[str, Any]:
+        for name, value in current_files.items():
+            if str(name).replace("\\", "/").endswith(str(relative).replace("\\", "/")):
+                return value
+        return {}
+
     for branch in intelligence.get("branches", []):
-        uncovered = branch.get("uncovered_true_lines", []) or branch.get("uncovered_false_lines", []) or branch.get("uncovered_lines", [])
+        coverage = file_coverage(str(branch.get("file", "")))
+        executed = set(coverage.get("executed_lines", []))
+        arcs = {tuple(arc) for arc in coverage.get("executed_branches", []) if isinstance(arc, (list, tuple)) and len(arc) == 2}
+        true_lines = list(branch.get("uncovered_true_lines", []))
+        false_lines = list(branch.get("uncovered_false_lines", []))
+        # Use the latest successfully executed candidate's coverage when planning
+        # subsequent iterations. Baseline-only gaps must not be proposed again
+        # after a generated test has already reached their branch body.
+        then_lines = list(branch.get("then_lines", []))
+        else_lines = list(branch.get("else_lines", []))
+        branch_line = branch.get("line")
+        if branch_line is not None and then_lines and (branch_line, then_lines[0]) in arcs:
+            true_lines = []
+        elif then_lines and all(line in executed for line in then_lines):
+            true_lines = []
+        if branch_line is not None and else_lines and (branch_line, else_lines[0]) in arcs:
+            false_lines = []
+        elif else_lines and all(line in executed for line in else_lines):
+            false_lines = []
+        uncovered = true_lines or false_lines
+        if not branch.get("uncovered_true_lines") and not branch.get("uncovered_false_lines"):
+            uncovered = branch.get("uncovered_lines", [])
         if not uncovered or len(scenarios) >= 4 or not branch.get("target") or "::" not in branch.get("target", ""):
             continue
-        side = "false" if branch.get("uncovered_false_lines") and not branch.get("uncovered_true_lines") else "true"
+        side = "false" if false_lines and not true_lines else "true"
         samples = branch.get("condition_samples", {})
-        inputs = samples.get(side, {})
+        branch_inputs = samples.get(side, {})
+        nested_helper = bool(branch.get("nested_helper"))
+        # Samples inferred for a nested helper's parameters are not arguments
+        # to its importable outer function. Preserve them as reasoning clues,
+        # but never serialize them as a callable input or a proven oracle.
+        inputs = {} if nested_helper else branch_inputs
         outcome = branch.get("else_outcome", {}) if side == "false" else branch.get("then_outcome", {})
-        if outcome.get("kind") == "return" and outcome.get("value_for_sample") is not None:
+        if nested_helper:
+            expected = (
+                f"Reach the nested helper condition `{branch.get('condition')}` ({side}) through the public callable "
+                f"`{branch.get('target')}`. Its local sample {json.dumps(branch_inputs, ensure_ascii=False)} is not an argument to that callable; "
+                "derive public inputs from the visible source and assert the outer contract, not the helper's local return alone."
+            )
+        elif outcome.get("kind") == "return" and outcome.get("value_for_sample") is not None:
             expected = f"Avec {json.dumps(inputs, ensure_ascii=False)}, le code retourne {outcome['value_for_sample']!r}."
         elif outcome.get("kind") == "raise":
             expected = (f"Avec {json.dumps(inputs, ensure_ascii=False)}, le code exécute `{outcome.get('evidence')}`."
@@ -583,9 +640,12 @@ def _fallback_analysis_plan(state: dict[str, Any]) -> dict[str, Any]:
             )
         scenarios.append({
             "scenario_id": f"branch-{len(scenarios) + 1}",
-            "description": f"Couvrir la branche {side} de la condition `{branch.get('condition')}`.",
+            "description": (f"Couvrir via la fonction publique `{branch['target']}` la branche {side} du helper imbriqué "
+                            f"`{branch.get('branch_callable')}` de la condition `{branch.get('condition')}`."
+                            if nested_helper else f"Couvrir la branche {side} de la condition `{branch.get('condition')}`."),
             "target": branch["target"],
-            "inputs": json.dumps(inputs, ensure_ascii=False) if inputs else f"Aucune entrée sûre déduite; condition observée: {branch.get('condition')}",
+            "inputs": (f"À dériver dans l'API publique depuis le code source; échantillon de paramètres internes: {json.dumps(branch_inputs, ensure_ascii=False)}"
+                       if nested_helper else json.dumps(inputs, ensure_ascii=False) if inputs else f"Aucune entrée sûre déduite; condition observée: {branch.get('condition')}"),
             "expected_behavior": expected,
             "priority": "high",
             "evidence": branch.get("condition", ""),
@@ -593,9 +653,10 @@ def _fallback_analysis_plan(state: dict[str, Any]) -> dict[str, Any]:
             "test_type": "unit",
             "component": branch["target"],
             "dependencies": [],
-            "mocking_strategy": "Aucun mock; exercer directement la fonction ciblée.",
+            "mocking_strategy": ("Aucun mock; le helper est imbriqué et doit être atteint via la fonction publique ciblée."
+                                 if nested_helper else "Aucun mock; exercer directement la fonction ciblée."),
             "coverage_evidence": {"file": branch.get("file"), "line": branch.get("line"), "uncovered_lines": uncovered},
-            "oracle_confidence": "source_evaluated" if outcome.get("value_for_sample") is not None or outcome.get("kind") == "raise" else "uncertain",
+            "oracle_confidence": "uncertain" if nested_helper else "source_evaluated" if outcome.get("value_for_sample") is not None or outcome.get("kind") == "raise" else "uncertain",
         })
     for relative in (state.get("project_info") or {}).get("source_files", [])[:80]:
         path = root / relative
@@ -618,7 +679,15 @@ def _fallback_analysis_plan(state: dict[str, Any]) -> dict[str, Any]:
                 continue
             # A symbol-only scenario is useful as an inventory fallback, but
             # it must explicitly mark its oracle uncertainty and stay bounded.
-            if len(scenarios) < 4 and not scenarios:
+            current_totals = (current_execution.get("coverage") or {}).get("totals") or {}
+            candidate_coverage_complete = (
+                isinstance(current_totals.get("percent_statements_covered"), (int, float))
+                and current_totals.get("percent_statements_covered") >= 99.99
+                and isinstance(current_totals.get("percent_branches_covered"), (int, float))
+                and current_totals.get("percent_branches_covered") >= 99.99
+            )
+            baseline_coverage_complete = bool(state.get("coverage_saturated"))
+            if len(scenarios) < 4 and not scenarios and not (candidate_coverage_complete or baseline_coverage_complete):
                 target = f"{relative}::{node.name}"
                 scenarios.append({
                     "scenario_id": f"ast-{len(scenarios) + 1}",
@@ -673,12 +742,14 @@ def _require_actionable_analyst_plan(
     if not project_intelligence:
         return
     source_files = {item.get("file") for item in project_intelligence.get("architecture", {}).get("modules", [])}
-    symbols = {(module.get("file"), declaration.get("name"))
-               for module in project_intelligence.get("architecture", {}).get("modules", [])
-               for declaration in module.get("declarations", [])}
-    symbols.update((module.get("file"), declaration.get("qualified_name"))
-                   for module in project_intelligence.get("architecture", {}).get("modules", [])
-                   for declaration in module.get("declarations", []))
+    symbols = set()
+    for module in project_intelligence.get("architecture", {}).get("modules", []):
+        for declaration in module.get("declarations", []):
+            # Nested helpers cannot be imported by a generated test module.
+            # Branches inside them are reached through their outer callable.
+            if declaration.get("callable_visibility") != "nested_helper":
+                symbols.add((module.get("file"), declaration.get("name")))
+                symbols.add((module.get("file"), declaration.get("qualified_name")))
     branch_quotes = {item.get("condition", "") for item in project_intelligence.get("branches", [])}
     seen: set[tuple[str, str, str]] = set()
     for index, scenario in enumerate(scenarios):
@@ -708,17 +779,32 @@ def plan_node(state: dict[str, Any]) -> dict[str, Any]:
     )
     deterministic_plan = _fallback_analysis_plan({**state, "source_context": source_context})
     open_tasks = [task for task in state.get("problem_ledger", []) if task.get("status") not in {"VERIFIED", "FIXED"}]
+    actionable_analyst_feedback = [
+        str(item) for item in state.get("analyst_feedback", [])
+        if str(item).startswith("Review unresolved contract in ")
+    ]
     deterministic_branch_plan = bool(deterministic_plan.get("test_plan")) and all(
         scenario.get("category") == "branch"
         and scenario.get("coverage_evidence", {}).get("uncovered_lines")
-        and scenario.get("oracle_confidence") == "source_evaluated"
         for scenario in deterministic_plan.get("test_plan", [])
     )
     tool_first_reason = None
-    if state.get("coverage_saturated") and not open_tasks and not state.get("analyst_feedback"):
-        tool_first_reason = "Baseline line/branch coverage is complete and the problem ledger has no unresolved evidence; skip a redundant Analyst LLM pass."
+    current_execution = (state.get("best_candidate") or {}).get("execution") or state.get("execution_result") or {}
+    current_totals = (current_execution.get("coverage") or {}).get("totals") or {}
+    candidate_coverage_saturated = (
+        isinstance(current_totals.get("percent_statements_covered"), (int, float))
+        and current_totals.get("percent_statements_covered") >= 99.99
+        and isinstance(current_totals.get("percent_branches_covered"), (int, float))
+        and current_totals.get("percent_branches_covered") >= 99.99
+    )
+    if (int(state.get("iteration", 0)) > 0 and state.get("best_candidate")
+            and (state.get("coverage_saturated") or candidate_coverage_saturated)
+            and not open_tasks and not deterministic_plan.get("test_plan")
+            and not state.get("critic_repair_targets") and not state.get("mutation_repair_targets")
+            and not state.get("actionable_generator_targets") and not actionable_analyst_feedback):
+        tool_first_reason = "The latest executed candidate already covers all measured lines/branches and has no open evidence-backed objective; skip redundant Analyst planning."
     elif deterministic_branch_plan and not open_tasks:
-        tool_first_reason = "AST branch samples and coverage gaps produce a complete source-grounded plan; retain the deterministic plan without an LLM rewrite."
+        tool_first_reason = "AST branch evidence and current Coverage.py gaps produce an actionable plan; retain the deterministic plan without an Analyst LLM call."
     tool_first_enabled = bool(state.get("tool_first_enabled", os.getenv("SMARTTEST_TOOL_FIRST", "1").strip().lower() not in {"0", "false", "no"}))
     if not tool_first_enabled and tool_first_reason:
         tool_first_reason = None
@@ -731,7 +817,7 @@ def plan_node(state: dict[str, Any]) -> dict[str, Any]:
         previous_plan=previous,
         iteration=iteration,
         previous_execution=state.get("execution_result", {}),
-        critic_feedback=state.get("analyst_feedback", []),
+        critic_feedback=actionable_analyst_feedback,
         project_intelligence=state.get("project_intelligence_context", ""),
     )
     if state.get("unimplemented_functions"):
@@ -836,6 +922,12 @@ def plan_node(state: dict[str, Any]) -> dict[str, Any]:
     plan_path = run_dir / f"analysis_plan_iteration-{iteration}.json"
     plan_path.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
     scenarios = plan.get("test_plan", [])
+    no_actionable_work = bool(
+        int(state.get("iteration", 0)) > 0 and state.get("best_candidate")
+        and tool_first_reason and not scenarios and not open_tasks
+        and not state.get("critic_repair_targets") and not state.get("mutation_repair_targets")
+        and not state.get("actionable_generator_targets") and not actionable_analyst_feedback
+    )
     trace = AgentTrace(
         agent="analyst", role="Analyze project contracts and prioritize test scenarios",
         iteration=iteration, status="completed", inputs={
@@ -855,6 +947,7 @@ def plan_node(state: dict[str, Any]) -> dict[str, Any]:
         "project_context": source_context,
         "test_plan": scenarios,
         "analysis_plan_path": str(plan_path),
+        "analyst_no_actionable_work": no_actionable_work,
         "project_intelligence": state.get("project_intelligence", {}),
         "project_intelligence_context": state.get("project_intelligence_context", ""),
         "llm_calls": max(int(state.get("llm_calls", 0)) + llm_calls, int(locals().get("persisted_calls", 0))),
@@ -2135,7 +2228,8 @@ def execute_node(state: dict[str, Any]) -> dict[str, Any]:
         actions=["Collected and executed existing plus generated tests", "Classified collection/environment/test failures", "Measured coverage and compared with the previous iteration"],
         output_summary={"execution_status": result["execution_status"], "collected": result.get("collected_tests", 0),
                         "passed": result.get("passed_tests", 0), "failed": result.get("failed_tests", 0),
-                        "collection_errors": len(collection_errors), "line_coverage": (coverage.get("totals") or {}).get("percent_covered"),
+                        "collection_errors": len(collection_errors), "line_coverage": _line_coverage(coverage.get("totals") or {}),
+                        "combined_coverage": (coverage.get("totals") or {}).get("percent_covered"),
                         "branch_coverage": (coverage.get("totals") or {}).get("percent_branches_covered")},
         messages=[{"to": "critic", "type": "execution_diagnostics", "failure_count": len(detailed_failures), "status": result["execution_status"]}],
     )
@@ -2146,12 +2240,14 @@ def execute_node(state: dict[str, Any]) -> dict[str, Any]:
         "regression_detection_missing": bool(fixed_project and not (regression_evidence or {}).get("detection_success")),
         "execution_results": result,
         "detailed_failures": detailed_failures,
-        "coverage_after": coverage.get("totals", {}).get("percent_covered"),
+        "coverage_after": _line_coverage(coverage.get("totals", {})),
+        "combined_coverage_after": coverage.get("totals", {}).get("percent_covered"),
         "branch_coverage_after": coverage.get("totals", {}).get("percent_branches_covered"),
         "coverage_available": bool(state.get("coverage_available", False)),
         "coverage_after_available": bool(coverage.get("totals")) and int(result.get("collected_tests", 0)) > 0,
         "uncovered_details": updated_uncovered,
-        "coverage_metrics": {"baseline_lines": state.get("coverage_before"), "current_lines": coverage.get("totals", {}).get("percent_covered"), "baseline_branches": state.get("branch_coverage_before"), "current_branches": coverage.get("totals", {}).get("percent_branches_covered"), "uncovered_details": updated_uncovered},
+        "coverage_metrics": {"baseline_lines": state.get("coverage_before"), "current_lines": _line_coverage(coverage.get("totals") or {}), "baseline_branches": state.get("branch_coverage_before"), "current_branches": coverage.get("totals", {}).get("percent_branches_covered"), "baseline_combined": state.get("combined_coverage_before"), "current_combined": coverage.get("totals", {}).get("percent_covered"), "uncovered_details": updated_uncovered},
+        "coverage_after_report": {"totals": coverage.get("totals", {}), "files": coverage.get("files", {})},
         "agent_trace": trace.model_dump() if hasattr(trace, "model_dump") else trace.dict(),
         "agent_traces": [*state.get("agent_traces", []), trace.model_dump() if hasattr(trace, "model_dump") else trace.dict()],
         "stage": "executed",
@@ -2281,22 +2377,43 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
     validated_analyst_feedback: list[str] = []
     critic_schema_error = None
     critic_retry_error = None
+    provider_suspension = None
     critic_llm_attempted = False
     critic_llm_call_count = 0
     generator_findings: list[dict[str, Any]] = []
     persisted_calls = int(state.get("llm_calls", 0))
     critic_started = time.perf_counter()
+    coverage = execution.get("coverage") or {}
+    coverage_totals = coverage.get("totals") or {}
+    coverage_files = coverage.get("files") or {}
     execution_evidence = {
         key: execution.get(key) for key in (
             "execution_status", "exit_code", "timed_out", "collected_tests", "passed_tests", "failed_tests",
-            "skipped_tests", "passed", "failed", "errors", "generated_passed", "generated_failed",
-            "generated_passed_tests", "generated_failed_tests", "collection_errors", "environment_errors",
-            "test_failures", "test_cases", "detailed_failure_reports", "repair_recommendations", "failure_details", "runner_diagnostic", "coverage", "generation_errors",
+            "skipped_tests", "generated_passed", "generated_failed", "generated_passed_tests",
+            "generated_failed_tests", "runner_diagnostic", "generation_errors",
         ) if key in execution
+    }
+    execution_evidence["failure_details"] = str(execution.get("failure_details", ""))[:700]
+    execution_evidence["test_failures"] = (execution.get("test_failures") or [])[:4]
+    execution_evidence["test_cases"] = [
+        {key: case.get(key) for key in ("name", "status", "phase", "failure_category", "message", "generated") if key in case}
+        for case in (execution.get("test_cases") or [])[:12] if isinstance(case, dict)
+    ]
+    execution_evidence["coverage"] = {
+        "totals": {key: coverage_totals.get(key) for key in ("percent_statements_covered", "percent_branches_covered", "percent_covered", "num_statements", "missing_lines", "num_branches", "missing_branches") if key in coverage_totals},
+        "files": {name: {key: value.get(key) for key in ("missing_lines", "missing_branches", "executed_branches") if key in value}
+                  for name, value in list(coverage_files.items())[:8]},
     }
     execution_evidence["baseline_failures"] = (state.get("baseline_results") or {}).get("test_failures", [])[:8]
     execution_evidence["generated_tests_reproducing_baseline_failures"] = known_baseline_reproductions
-    execution_evidence["mutation_results"] = state.get("mutation_results", {"status": "not_run"})
+    mutation = state.get("mutation_results") or {"status": "not_run"}
+    execution_evidence["mutation_results"] = {
+        "status": mutation.get("status"), "killed": mutation.get("killed"),
+        "survived": mutation.get("survived"), "mutants_executed": mutation.get("mutants_executed"),
+        "incremental_mutation_score": mutation.get("incremental_mutation_score"),
+        "survivors": [{key: item.get(key) for key in ("id", "file", "mutation", "incremental_status", "failure_details") if key in item}
+                      for item in (mutation.get("mutants") or []) if item.get("status") == "survived"][:5],
+    }
     critic_profile = agent_profile("critic", state)
     critic_prompt = build_generic_critic_prompt(
         source=state.get("source_context", ""), task_context=(state.get("task_context", "") + "\nEXISTING PROJECT TESTS AND FIXTURE DEFINITIONS (use these to assess independence and already-covered scenarios):\n" + str(state.get("existing_tests_context", ""))[:3500]),
@@ -2304,9 +2421,14 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
         iteration=int(state.get("iteration", 0)), history=state.get("iteration_history", []),
         project_intelligence=state.get("project_intelligence_context", ""),
         require_test_markers=bool(state.get("require_test_type_markers", False)),
-        context_limits={key: int(critic_profile[f"{key}_chars"]) for key in ("source", "task", "tests", "execution", "intelligence", "history")},
+        context_limits={key: min(int(critic_profile[f"{key}_chars"]), cap) for key, cap in {
+            "source": 1_400, "task": 900, "tests": 1_800, "execution": 1_400,
+            "intelligence": 650, "history": 350,
+        }.items()},
     )
-    critic_prompt, critic_prompt_meta = configure_prompt(critic_prompt, "critic", critic_profile)
+    critic_prompt, critic_prompt_meta = configure_prompt(
+        critic_prompt, "critic", critic_profile | {"max_prompt_chars": min(int(critic_profile["max_prompt_chars"]), 9_000)}
+    )
     mutation_result = state.get("mutation_results") or {}
     mutation_repair_targets = [
         f"{item.get('file')} mutation {item.get('mutation')}"
@@ -2362,7 +2484,8 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
         if run_dir:
             (Path(run_dir) / f"critic_response_iteration-{state.get('iteration', 0)}.txt").write_text(raw, encoding="utf-8")
         try:
-            parsed_critic = validate_critic_response(raw, code, execution_evidence, source_context=state.get("source_context", ""))
+            parsed_critic = validate_critic_response(raw, code, execution_evidence,
+                source_context=state.get("source_context", ""), contract_context=state.get("task_context", ""))
         except (ValueError, json.JSONDecodeError) as first_validation_error:
             critic_retry_error = f"{type(first_validation_error).__name__}: {first_validation_error}"
             if persisted_calls < max_calls and os.getenv("SMARTTEST_CRITIC_JSON_REPAIR", "0").lower() in {"1", "true", "yes"}:
@@ -2386,13 +2509,14 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
                     "Distinguish failures in generated tests from pre-existing project test/source/environment failures. "
                     "Existing and reference tests are context only; never score their absence from GENERATED TESTS as a defect. "
                     "Never direct the generator to change existing tests or production code.\n"
-                    "SOURCE CONTRACT:\n" + str(state.get("source_context", ""))[:2500] + "\n\n"
-                    "TASK / SPECIFICATION:\n" + str(state.get("task_context", ""))[:1800] + "\n\n"
-                    "EXISTING REFERENCE TESTS (do not ask to copy these):\n" + str(state.get("existing_tests_context", ""))[:1800] + "\n\n"
-                    "ANALYST PLAN:\n" + json.dumps(state.get("analysis_plan", {}), ensure_ascii=False)[:1800] + "\n\n"
-                    "GENERATED TESTS:\n" + code[:2_500] + "\n\n"
-                    "EXECUTION AND BASELINE EVIDENCE:\n"
-                    + json.dumps(execution_evidence, ensure_ascii=False)[:5_000]
+                    "Compact evidence (only these facts may ground a finding):\n"
+                    "SOURCE CONTRACT:\n" + str(state.get("source_context", ""))[:1400] + "\n"
+                    "TASK:\n" + str(state.get("task_context", ""))[:650] + "\n"
+                    "REFERENCE TEST CONTEXT (never score missing copies):\n" + str(state.get("existing_tests_context", ""))[:450] + "\n"
+                    "PLAN:\n" + json.dumps(state.get("analysis_plan", {}), ensure_ascii=False)[:700] + "\n"
+                    "GENERATED TESTS:\n" + code[:1600] + "\n"
+                    "PYTEST / COVERAGE / MUTATION EVIDENCE:\n"
+                    + json.dumps(execution_evidence, ensure_ascii=False)[:1300]
                 )
                 critic_repair_profile = agent_profile("critic_json_repair", state)
                 repair_prompt, _ = configure_prompt(repair_prompt, "critic_json_repair", critic_repair_profile)
@@ -2414,7 +2538,8 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
                 )
                 if run_dir:
                     (Path(run_dir) / f"critic_response_iteration-{state.get('iteration', 0)}_repair.json").write_text(raw, encoding="utf-8")
-                parsed_critic = validate_critic_response(raw, code, execution_evidence, source_context=state.get("source_context", ""))
+                parsed_critic = validate_critic_response(raw, code, execution_evidence,
+                    source_context=state.get("source_context", ""), contract_context=state.get("task_context", ""))
             else:
                 raise first_validation_error
         measured_independence = deterministic_independence_score(code, state.get("existing_tests_context", ""))
@@ -2498,6 +2623,13 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
             feedback.append("Ignored free-form Analyst follow-up because no validated high-severity contract issue supported it.")
     except Exception as error:  # noqa: BLE001 - deterministic evidence still reaches the generator.
         critic_schema_error = f"{type(error).__name__}: {error}"
+        if getattr(error, "category", None) == "provider_quota_exhausted" and getattr(error, "quota_kind", None) == "TPD":
+            provider_suspension = {
+                "kind": "TPD",
+                "retry_after_seconds": getattr(error, "retry_after", None),
+                "reason": str(error)[:1200],
+                "phase": "critic",
+            }
         semantic_method = (
             f"Deterministic pytest/AST critique; semantic LLM skipped: {error}"
             if not critic_llm_attempted else
@@ -2601,11 +2733,13 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
         issue for issue in parsed_critic.get("uncertain_issues", [])
         if issue.get("test_name") not in confirmed_regression_tests
     ]
-    score_contract_invalid = not parsed_critic.get("score_consistent", True)
+    score_contract_invalid = (not parsed_critic.get("score_consistent", True)
+                              or not parsed_critic.get("score_rationale_consistent", True))
     if score_contract_invalid:
-        feedback.append(
-            "Critic score contradicts the sum of its rubric dimensions; the semantic result is retained for audit but cannot support automatic acceptance."
-        )
+        if not parsed_critic.get("score_consistent", True):
+            feedback.append("Critic score contradicts the sum of its rubric dimensions; the dimension total is retained for audit but cannot support automatic acceptance.")
+        if not parsed_critic.get("score_rationale_consistent", True):
+            feedback.append("Critic dimension justifications contradict their rubric values; the scores are retained for audit but cannot support automatic acceptance.")
     regression_score_uncertain = bool(
         regression_evidence and regression_evidence.get("detection_success")
         and semantic_score is not None and semantic_score < semantic_threshold
@@ -2616,8 +2750,11 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
             "Critic score conflicts with verified tests: one or more critical/major claims about passing tests were refuted, or the below-threshold score has no grounded issue explaining it. "
             "The candidate is not accepted or rejected automatically; human review is required."
         )
-    if critic_uncertain:
-        feedback.append("The critic made an expected-value claim that cannot be verified from supplied evidence. No assertion repair was routed; review is required.")
+    if unresolved_uncertainties:
+        reasons = [str(item.get("validation") or item.get("reason") or "contract evidence is incomplete") for item in unresolved_uncertainties[:2]]
+        feedback.append("Critic contract claim remains unverified: " + "; ".join(reasons) + ". No test repair was routed from this uncertainty.")
+    if regression_score_uncertain:
+        feedback.append("A confirmed regression detection conflicts with the semantic score; retain the score and request review instead of changing thresholds.")
     execution_status = execution.get("execution_status")
     candidate_evaluated = bool(tests) and execution_status not in {
         "generation_error", "collection_error", "environment_error", "timeout", "runner_error",
@@ -2726,13 +2863,14 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
         effective_next_strategy = "No repair routed: the Critic recommendations were contradicted by source or test evidence."
     else:
         effective_next_strategy = "No targeted repair is supported by the current evidence."
-    result = validate_critic_assessment({"score": score, "assessment_status": "uncertain" if critic_uncertain else "evaluated" if candidate_evaluated else "not_evaluated_no_valid_suite", "heuristic_score": heuristic_score, "raw_heuristic_score": raw_heuristic_score, "semantic_score": semantic_score, "semantic_minimum_score": semantic_threshold, "critic_reported_score": parsed_critic.get("reported_score"), "semantic_score_consistent": parsed_critic.get("score_consistent"), "semantic_dimensions": semantic_dimensions, "semantic_dimension_justifications": semantic_dimension_justifications, "semantic_independence_validation": parsed_critic.get("independence_validation"), "semantic_unsupported_issues": semantic_unsupported, "semantic_refuted_issues": parsed_critic.get("refuted_issues", []), "regression_confirmed_critic_conflicts": regression_critic_conflicts, "semantic_uncertain_issues": parsed_critic.get("uncertain_issues", []), "critic_evidence_conflict": {"requires_human_review": critic_score_conflict, "unresolved_claims": unresolved_critical_claims}, "critic_schema_error": critic_schema_error, "critic_retry_error": critic_retry_error, "accepted": accepted, "test_functions": len(tests), "assertions": assertions, **assertion_metrics, "generated_tests_passed": generated_passed, "generated_tests_failed": generated_failed, "generated_passed_tests": execution.get("generated_passed_tests", []), "generated_failed_tests": execution.get("generated_failed_tests", []), "execution_pass_rate": round(100 * executed_ratio, 2), "generated_execution_pass_rate": generated_execution_rate, "line_coverage": ((execution.get("coverage") or {}).get("totals") or {}).get("percent_covered"), "branch_coverage": ((execution.get("coverage") or {}).get("totals") or {}).get("percent_branches_covered"), "mutation_status": (state.get("mutation_results") or {}).get("status", "not_run"), "mutation_score": (state.get("mutation_results") or {}).get("mutation_score"), "mutation_killed": (state.get("mutation_results") or {}).get("killed"), "mutation_survived": (state.get("mutation_results") or {}).get("survived"), "coverage_status": coverage_status, "coverage_goal_met": coverage_goal_met, "coverage_improved": coverage_improved, "coverage_comparison_interpretable": not bool(regression_evidence), "regression_target_met": regression_target_met, "feedback": feedback, "feedback_for_generator": effective_generator_feedback, "feedback_for_analyst": effective_analyst_feedback, "next_iteration_strategy": effective_next_strategy, "issues": parsed_critic.get("issues", []), "method": semantic_method, "duration_seconds": critic_duration})
+    result = validate_critic_assessment({"score": score, "assessment_status": "uncertain" if critic_uncertain else "evaluated" if candidate_evaluated else "not_evaluated_no_valid_suite", "heuristic_score": heuristic_score, "raw_heuristic_score": raw_heuristic_score, "semantic_score": semantic_score, "semantic_minimum_score": semantic_threshold, "critic_reported_score": parsed_critic.get("reported_score"), "semantic_score_consistent": parsed_critic.get("score_consistent"), "semantic_score_rationale_consistent": parsed_critic.get("score_rationale_consistent"), "semantic_score_rationale_conflicts": parsed_critic.get("score_rationale_conflicts", []), "semantic_dimensions": semantic_dimensions, "semantic_dimension_justifications": semantic_dimension_justifications, "semantic_independence_validation": parsed_critic.get("independence_validation"), "semantic_unsupported_issues": semantic_unsupported, "semantic_refuted_issues": parsed_critic.get("refuted_issues", []), "regression_confirmed_critic_conflicts": regression_critic_conflicts, "semantic_uncertain_issues": parsed_critic.get("uncertain_issues", []), "critic_evidence_conflict": {"requires_human_review": critic_score_conflict or score_contract_invalid, "unresolved_claims": unresolved_critical_claims, "score_rationale_conflicts": parsed_critic.get("score_rationale_conflicts", [])}, "critic_schema_error": critic_schema_error, "critic_retry_error": critic_retry_error, "accepted": accepted, "test_functions": len(tests), "assertions": assertions, **assertion_metrics, "generated_tests_passed": generated_passed, "generated_tests_failed": generated_failed, "generated_passed_tests": execution.get("generated_passed_tests", []), "generated_failed_tests": execution.get("generated_failed_tests", []), "execution_pass_rate": round(100 * executed_ratio, 2), "generated_execution_pass_rate": generated_execution_rate, "line_coverage": _line_coverage(((execution.get("coverage") or {}).get("totals") or {})), "combined_coverage": ((execution.get("coverage") or {}).get("totals") or {}).get("percent_covered"), "branch_coverage": ((execution.get("coverage") or {}).get("totals") or {}).get("percent_branches_covered"), "mutation_status": (state.get("mutation_results") or {}).get("status", "not_run"), "mutation_score": (state.get("mutation_results") or {}).get("mutation_score"), "mutation_killed": (state.get("mutation_results") or {}).get("killed"), "mutation_survived": (state.get("mutation_results") or {}).get("survived"), "coverage_status": coverage_status, "coverage_goal_met": coverage_goal_met, "coverage_improved": coverage_improved, "coverage_comparison_interpretable": not bool(regression_evidence), "regression_target_met": regression_target_met, "feedback": feedback, "feedback_for_generator": effective_generator_feedback, "feedback_for_analyst": effective_analyst_feedback, "next_iteration_strategy": effective_next_strategy, "issues": parsed_critic.get("issues", []), "method": semantic_method, "duration_seconds": critic_duration})
     candidate = {
         "iteration": int(state.get("iteration", 0)) + 1,
         "generated_tests": code,
         "execution": execution,
         "critic": result,
         "coverage_after": after,
+        "combined_coverage_after": state.get("combined_coverage_after"),
         "branch_coverage_after": branch_after,
     }
     previous_best = state.get("best_candidate")
@@ -2797,7 +2935,7 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
     run_dir = state.get("run_dir")
     if run_dir:
         (Path(run_dir) / "iteration_history.json").write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
-    return {"critic_result": result, "critic_feedback": "\n".join([*handoff_feedback, *[message for message in feedback if message.startswith("Mutation-testing gap:")]]), "critic_feedback_structured": parsed_critic, "critic_repair_targets": critic_repair_targets, "mutation_repair_targets": mutation_repair_targets, "actionable_generator_targets": sorted(actionable_generated_names | set(critic_repair_targets) | ({"mutation_survivor"} if mutation_repair_targets else set())), "critic_uncertain": critic_uncertain, "generator_feedback": handoff_feedback, "analyst_feedback": effective_analyst_feedback, "unresolved_issues": semantic_issues + [failure.get("recommendation", "") for failure in execution.get("detailed_failure_reports", [])], "problem_ledger": problem_ledger, "accepted": accepted, "best_candidate": best_candidate, "candidate_fingerprints": fingerprints, "stagnated": candidate_stagnated, "iteration_history": history, "current_iteration": int(state.get("iteration", 0)), "llm_calls": max(persisted_calls, int(state.get("llm_calls", 0)) + critic_llm_call_count), "agent_trace": trace.model_dump() if hasattr(trace, "model_dump") else trace.dict(), "agent_traces": [*state.get("agent_traces", []), trace.model_dump() if hasattr(trace, "model_dump") else trace.dict()], "stage": "criticized"}
+    return {"critic_result": result, "critic_feedback": "\n".join([*handoff_feedback, *[message for message in feedback if message.startswith("Mutation-testing gap:")]]), "critic_feedback_structured": parsed_critic, "critic_repair_targets": critic_repair_targets, "mutation_repair_targets": mutation_repair_targets, "actionable_generator_targets": sorted(actionable_generated_names | set(critic_repair_targets) | ({"mutation_survivor"} if mutation_repair_targets else set())), "critic_uncertain": critic_uncertain, "provider_suspension": provider_suspension, "generator_feedback": handoff_feedback, "analyst_feedback": effective_analyst_feedback, "unresolved_issues": semantic_issues + [failure.get("recommendation", "") for failure in execution.get("detailed_failure_reports", [])], "problem_ledger": problem_ledger, "accepted": accepted, "best_candidate": best_candidate, "candidate_fingerprints": fingerprints, "stagnated": candidate_stagnated, "iteration_history": history, "current_iteration": int(state.get("iteration", 0)), "llm_calls": max(persisted_calls, int(state.get("llm_calls", 0)) + critic_llm_call_count), "agent_trace": trace.model_dump() if hasattr(trace, "model_dump") else trace.dict(), "agent_traces": [*state.get("agent_traces", []), trace.model_dump() if hasattr(trace, "model_dump") else trace.dict()], "stage": "criticized"}
 
 
 def finalize_node(state: dict[str, Any]) -> dict[str, Any]:
@@ -2806,6 +2944,7 @@ def finalize_node(state: dict[str, Any]) -> dict[str, Any]:
     best = state.get("best_candidate")
     if best:
         coverage_after = best.get("coverage_after")
+        combined_coverage_after = best.get("combined_coverage_after")
         branch_after = best.get("branch_coverage_after")
         critic = best.get("critic")
         execution = best.get("execution")
@@ -2818,6 +2957,7 @@ def finalize_node(state: dict[str, Any]) -> dict[str, Any]:
         final_test_suite_path.write_text(best.get("generated_tests", "") + "\n", encoding="utf-8")
     else:
         coverage_after = state.get("coverage_after", state.get("coverage_before"))
+        combined_coverage_after = state.get("combined_coverage_after", state.get("combined_coverage_before"))
         branch_after = state.get("branch_coverage_after", state.get("branch_coverage_before"))
         critic = state.get("critic_result")
         execution = state.get("execution_result")
@@ -2835,7 +2975,9 @@ def finalize_node(state: dict[str, Any]) -> dict[str, Any]:
     execution_timed_out = bool((execution or {}).get("timed_out"))
     usage_path = run_dir / "llm_calls.json"
     llm_usage = json.loads(usage_path.read_text(encoding="utf-8")) if usage_path.is_file() else {"total": 0}
-    if global_timeout_hit or execution_timed_out:
+    if state.get("provider_suspension"):
+        status = "PROVIDER_SUSPENDED"
+    elif global_timeout_hit or execution_timed_out:
         status = "TIMEOUT"
     elif state.get("run_error"):
         status = "ERROR"
@@ -2862,7 +3004,9 @@ def finalize_node(state: dict[str, Any]) -> dict[str, Any]:
     unresolved_tasks = [task for task in problem_ledger if task.get("status") not in {"VERIFIED", "FIXED"}]
     used_llm_calls = max(int(state.get("llm_calls", 0)), int(llm_usage.get("total", 0)))
     llm_budget = int(state.get("max_llm_calls", max(8, int(state.get("max_iterations", 2) or 2) * 8)))
-    if global_timeout_hit or execution_timed_out or (not accepted and used_llm_calls >= llm_budget):
+    if state.get("provider_suspension"):
+        run_outcome = "provider_quota_suspended"
+    elif global_timeout_hit or execution_timed_out or (not accepted and used_llm_calls >= llm_budget):
         run_outcome = "resource_limit"
     elif state.get("run_error"):
         run_outcome = "technical_block"
@@ -2893,13 +3037,17 @@ def finalize_node(state: dict[str, Any]) -> dict[str, Any]:
         "status": status, "outcome": run_outcome,
         "candidate_evaluated": bool(critic and critic.get("assessment_status") in {"evaluated", "uncertain"}),
         "error": state.get("run_error"), "coverage_before": state.get("coverage_before"),
+        "provider_suspension": state.get("provider_suspension"),
+        "combined_coverage_before": state.get("combined_coverage_before"),
+        "coverage_metric_version": "2.0",
         "error_attribution": state.get("run_blocker") or (
             {"category": "workflow_error", "phase": state.get("stage"), "message": state.get("run_error")}
             if state.get("run_error") else
             {"category": "generation_validation", "phase": "generator_output_validation", "message": (execution or {}).get("failure_details") or "; ".join((execution or {}).get("generation_errors", []))}
             if (execution or {}).get("execution_status") == "generation_error" else {}
         ),
-        "coverage_after": coverage_after, "branch_coverage_before": state.get("branch_coverage_before"),
+        "coverage_after": coverage_after, "combined_coverage_after": combined_coverage_after,
+        "branch_coverage_before": state.get("branch_coverage_before"),
         "branch_coverage_after": branch_after,
         "coverage_delta_percentage_points": round(float(coverage_after) - float(state["coverage_before"]), 2) if coverage_after is not None and state.get("coverage_before") is not None else None,
         "coverage_goal": {
@@ -2951,6 +3099,7 @@ def finalize_node(state: dict[str, Any]) -> dict[str, Any]:
         "max_llm_calls": state.get("max_llm_calls", max(8, int(state.get("max_iterations", 2) or 2) * 8)),
         "workflow_timeout_seconds": state.get("workflow_timeout_seconds"),
         "stop_reason": (
+            "provider_quota_suspended" if state.get("provider_suspension") else
             "global_workflow_timeout" if global_timeout_hit else
             state.get("run_error") if state.get("run_error") else
             "quality_accepted" if accepted else

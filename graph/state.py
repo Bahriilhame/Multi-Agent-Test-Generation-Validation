@@ -61,6 +61,8 @@ class TestingState(TypedDict, total=False):
     min_quality_score: float
     min_semantic_score: float
     run_error: str
+    run_blocker: dict[str, Any]
+    provider_suspension: dict[str, Any]
     errors: list[str]
     stage: str
     task_context: str

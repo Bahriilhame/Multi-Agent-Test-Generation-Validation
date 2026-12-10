@@ -9,6 +9,7 @@ from adapters.base import ProjectInfo
 from adapters.input_sources import materialize_source
 from agents.generic_pipeline import (
     _coverage_is_saturated,
+    _line_coverage,
     _all_pytest_failure_context,
     _candidate_fingerprint,
     _build_existing_test_context,
@@ -320,6 +321,8 @@ def test_generation_prompt_stays_within_small_model_context_budget():
     assert "module_0.py" in prompt
     assert "test_existing" in prompt
     assert "NameError: TestConfig is not defined" in prompt
+    assert "FlaskClient" not in prompt
+    assert "CSRF/session helpers" not in prompt
 
 
 def test_deterministic_analyst_inventory_handles_missing_docstrings():
@@ -364,6 +367,26 @@ def test_critic_skips_semantic_call_when_every_generated_test_failed(tmp_path, m
     assert "every generated test failed" in result["critic_result"]["method"]
     assert result["critic_result"]["accepted"] is False
     assert result["critic_result"]["generated_failed_tests"] == ["test_bad"]
+
+
+def test_critic_daily_quota_suspends_workflow_instead_of_routing_repair(tmp_path, monkeypatch):
+    from tools.llm_provider import LLMProviderRequestError
+
+    def daily_quota(*_args, **_kwargs):
+        raise LLMProviderRequestError(429, {"message": "Token per day limit reached"})
+
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", daily_quota)
+    result = critic_node({
+        "run_dir": str(tmp_path), "generated_tests": "def test_value():\n    assert 2 + 2 == 4\n",
+        "execution_result": {"execution_status": "passed", "exit_code": 0, "passed": 1, "failed": 0,
+                             "generated_passed": 1, "generated_failed": 0,
+                             "generated_passed_tests": ["test_value"], "generated_failed_tests": []},
+        "coverage_available": False, "llm_calls": 0, "max_llm_calls": 8,
+    })
+
+    assert result["provider_suspension"]["kind"] == "TPD"
+    assert result["critic_result"]["assessment_status"] == "uncertain"
+    assert generic_workflow._retry_or_finish({**result, "repair_attempt": 0, "iteration": 0}) == "finalize"
 
 
 def test_critic_uses_deterministic_evidence_without_costly_json_repair_by_default(tmp_path, monkeypatch):
@@ -439,6 +462,24 @@ def test_fallback_plan_skips_unimplemented_source_functions(tmp_path):
     plan = _fallback_analysis_plan({"project_path": str(tmp_path), "project_info": {"name": "calc", "source_files": ["calculator.py"]}})
     targets = [item["target"] for item in plan["test_plan"]]
     assert targets == ["calculator.py::add"]
+
+
+def test_analyst_skips_llm_when_best_candidate_has_no_measurable_gap(tmp_path, monkeypatch):
+    from agents.generic_pipeline import plan_node
+    source = tmp_path / "app.py"
+    source.write_text("def value():\n    return 7\n", encoding="utf-8")
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", lambda *_a, **_k: pytest.fail("No objective; Analyst LLM must not be called"))
+    result = plan_node({
+        "project_path": str(tmp_path), "project_name": "small", "run_dir": str(tmp_path / "run"),
+        "project_info": {"name": "small", "source_files": ["app.py"]}, "source_context": source.read_text(),
+        "project_intelligence": {"architecture": {"modules": []}, "branches": []},
+        "best_candidate": {"execution": {"coverage": {"totals": {"percent_statements_covered": 100, "percent_branches_covered": 100}}}},
+        "coverage_saturated": True, "iteration": 1, "llm_calls": 2,
+        "problem_ledger": [], "analyst_feedback": ["Unstructured recommendation with no grounded repair target."],
+    })
+    assert result["test_plan"] == []
+    assert result["analyst_no_actionable_work"] is True
+    assert any("skip redundant Analyst planning" in action for action in result["agent_trace"]["actions"])
 
 
 def test_llm_call_artifact_records_per_call_duration_and_outcome(tmp_path):
@@ -689,6 +730,34 @@ def test_repeated_candidate_stops_after_no_objective_improvement(monkeypatch):
     assert generic_workflow._retry_or_finish({"llm_calls": 8, "max_llm_calls": 8, "iteration": 1, "max_iterations": 5}) == "finalize"
 
 
+def test_uncertain_critic_does_not_block_a_grounded_test_repair():
+    assert generic_workflow._retry_or_finish({
+        "critic_uncertain": True, "critic_repair_targets": ["test_boundary"],
+        "actionable_generator_targets": ["test_boundary"], "repair_attempt": 0,
+        "max_repair_attempts": 2, "llm_calls": 1, "max_llm_calls": 8,
+        "iteration": 0, "max_iterations": 3,
+        "execution_result": {"execution_status": "passed", "generated_failed_tests": []},
+    }) == "repair"
+
+
+def test_uncertainty_without_a_grounded_objective_stops_without_regeneration():
+    assert generic_workflow._retry_or_finish({
+        "critic_uncertain": True, "best_candidate": {"fingerprint": "candidate"},
+        "llm_calls": 1, "max_llm_calls": 8, "iteration": 0, "max_iterations": 3,
+        "execution_result": {"execution_status": "passed"},
+    }) == "finalize"
+
+
+def test_failed_generated_test_remains_repairable_when_semantic_critic_is_uncertain():
+    assert generic_workflow._retry_or_finish({
+        "critic_uncertain": True, "actionable_generator_targets": ["test_generated"],
+        "repair_attempt": 0, "max_repair_attempts": 2, "llm_calls": 1,
+        "max_llm_calls": 8, "iteration": 0, "max_iterations": 3,
+        "execution_result": {"execution_status": "completed_with_failures",
+                             "generated_failed_tests": ["test_generated"]},
+    }) == "repair"
+
+
 def test_generator_duplicate_guard_reuses_prior_result_before_docker(tmp_path):
     run_dir = tmp_path / "run"
     run_dir.mkdir()
@@ -849,7 +918,7 @@ def test_analyst_skips_llm_when_regex_branch_oracle_is_source_evaluated(tmp_path
     })
     assert result["llm_calls"] == 0
     assert result["analysis_plan"]["test_plan"][0]["inputs"] == '{"text": "a"}'
-    assert any("source-grounded plan" in action for action in result["agent_trace"]["actions"])
+    assert any("AST branch evidence" in action for action in result["agent_trace"]["actions"])
 
 
 def test_tool_first_can_be_disabled_for_a_controlled_analyst_ablation(tmp_path, monkeypatch):
@@ -1168,6 +1237,16 @@ def test_coverage_saturation_requires_line_and_branch_completion():
     coverage["totals"]["percent_branches_covered"] = 75
     assert not _coverage_is_saturated(coverage, 0)
     assert not _coverage_is_saturated(coverage, 1)
+
+
+def test_coverage_reports_statement_lines_separately_from_combined_ratio():
+    totals = {"percent_statements_covered": 80.0, "percent_branches_covered": 100.0,
+              "percent_covered": 90.0, "num_statements": 10, "covered_lines": 8}
+    assert _line_coverage(totals) == 80.0
+    assert _line_coverage({"num_statements": 10, "covered_lines": 8, "percent_covered": 90.0}) == 80.0
+    assert not _coverage_is_saturated({"totals": totals}, 0)
+    totals["percent_statements_covered"] = 100.0
+    assert _coverage_is_saturated({"totals": totals}, 0)
 
 
 def test_analysis_stops_early_when_runner_image_lacks_project_dependencies(tmp_path, monkeypatch):
@@ -1640,6 +1719,145 @@ def test_critic_rejects_self_contradictory_repair_that_repeats_existing_assertio
     assert len(parsed["refuted_issues"]) == 1
 
 
+def test_critic_accepts_source_grounded_defect_evidence():
+    tests = "def test_month_boundary():\n    assert valid_date('01-30-2022')\n"
+    source = "def valid_date(value):\n    if month == 2 and day < 1 or day > 29:\n        return False\n"
+    response = {
+        "dimensions": {"contract": 8, "assertions": 20, "edge_cases": 8, "independence": 25},
+        "dimension_justifications": {key: "Evidence reviewed." for key in ("contract", "assertions", "edge_cases", "independence")},
+        "issues": [{"test_name": "test_month_boundary", "severity": "major", "category": "source_defect",
+                    "evidence": "if month == 2 and day < 1 or day > 29:",
+                    "reason": "The visible date contract accepts January 30, but this guard rejects every day above 29.",
+                    "suggestion": "Report this source behavior as a defect; do not rewrite the generated oracle."}],
+    }
+    parsed = validate_critic_response(json.dumps(response), tests, source_context=source,
+                                      contract_context="Dates use mm-dd-yyyy and valid calendar dates are accepted.")
+    assert len(parsed["issues"]) == 1
+    assert parsed["issues"][0]["category"] == "source_defect"
+    assert parsed["unsupported_issues"] == []
+
+
+def test_critic_normalizes_whitespace_for_coverage_execution_evidence():
+    tests = "def test_prime_case():\n    assert is_prime(5)\n"
+    evidence = json.dumps({"coverage": {"missing_branches": [[27, 30]]}}, separators=(",", ":"))
+    response = {"dimensions": {"contract": 20, "assertions": 20, "edge_cases": 10, "independence": 25},
+                "dimension_justifications": {key: "Evidence reviewed." for key in ("contract", "assertions", "edge_cases", "independence")},
+                "issues": [{"test_name": "test_prime_case", "severity": "minor", "category": "test_defect",
+                            "evidence": 'missing_branches [[27, 30]] indicates the branch returning "YES" is never exercised',
+                            "reason": "The execution record leaves a branch unvisited.",
+                            "suggestion": "If the branch has a specified behavior, add a distinct case."}]}
+    parsed = validate_critic_response(json.dumps(response), tests, json.loads(evidence))
+    assert len(parsed["issues"]) == 1
+    assert parsed["unsupported_issues"] == []
+
+
+def test_critic_treats_uncontracted_integer_output_claim_as_uncertainty():
+    tests = "def test_tri():\n    assert tri(2) == 2.0\n"
+    source = "def tri(n):\n    return n / 2 + 1\n"
+    response = {"dimensions": {"contract": 5, "assertions": 20, "edge_cases": 15, "independence": 25},
+                "dimension_justifications": {key: "Evidence reviewed." for key in ("contract", "assertions", "edge_cases", "independence")},
+                "issues": [{"test_name": "test_tri", "severity": "major", "category": "source_defect",
+                            "evidence": "return n / 2 + 1", "reason": "The function should return an integer.",
+                            "suggestion": "Change division to integer division."}]}
+    parsed = validate_critic_response(json.dumps(response), tests, source_context=source,
+                                      contract_context="Return 1+n/2.")
+    assert parsed["issues"] == []
+    assert parsed["unsupported_issues"] == []
+    assert parsed["uncertain_issues"][0]["category"] == "contract_uncertainty"
+    assert "explicit integer-output contract" in parsed["uncertain_issues"][0]["validation"]
+
+
+def test_critic_flags_dimension_rationale_conflicts_without_rewriting_scores():
+    response = {"dimensions": {"contract": 0, "assertions": 20, "edge_cases": 20, "independence": 25},
+                "dimension_justifications": {"contract": "The visible contract is fully satisfied.",
+                                             "assertions": "Assertions are meaningful.",
+                                             "edge_cases": "Coverage is substantially supported.",
+                                             "independence": "Tests are independent."}, "issues": []}
+    parsed = validate_critic_response(json.dumps(response), "def test_value():\n    assert 2 == 2\n")
+    assert parsed["score_rationale_consistent"] is False
+    assert parsed["score_rationale_conflicts"][0]["dimension"] == "contract"
+    assert parsed["dimensions"]["contract"] == 0
+
+
+def test_historical_humaneval_critic_findings_are_grounded_or_marked_uncertain():
+    prime_test = "def test_intersection_composite_length_triggers_divisor_branch():\n    assert intersection((0, 10), (1, 10)) == 'NO'\n"
+    prime_raw = {
+        "dimensions": {"contract": 0, "assertions": 0, "edge_cases": 0, "independence": 0},
+        "dimension_justifications": {"contract": "Implementation follows the documented definition and returns according to spec",
+                                     "assertions": "No incorrect assertions; logic is sound",
+                                     "edge_cases": "Source correctly handles non-overlap and zero-length intersections",
+                                     "independence": "Function is pure with no shared state"},
+        "issues": [{"test_name": "test_intersection_composite_length_triggers_divisor_branch", "severity": "major",
+                    "category": "test_defect",
+                    "evidence": 'missing_branches [[27, 30]] indicates the branch returning "YES" is never exercised',
+                    "reason": "No generated test exercises a prime-length intersection.",
+                    "suggestion": "Add a distinct prime-length intersection case."}],
+    }
+    parsed_prime = validate_critic_response(json.dumps(prime_raw), prime_test,
+        {"coverage": {"missing_branches": [[27, 30]]}, "generated_passed_tests": ["test_intersection_composite_length_triggers_divisor_branch"]})
+    assert len(parsed_prime["issues"]) == 1
+    assert parsed_prime["issues"][0]["category"] == "test_defect"
+    assert parsed_prime["score_rationale_consistent"] is False
+
+    tri_source = "def tri(n):\n    return [i / 2 + 1 for i in range(n + 1)]\n"
+    tri_tests = "def test_tri_base_case():\n    assert tri(0) == 1\n"
+    tri_raw = {"dimensions": {"contract": 5, "assertions": 3, "edge_cases": 2, "independence": 0},
+               "dimension_justifications": {"contract": "source returns floats for even n violating integer contract",
+                                            "assertions": "generated tests miss broader assertions",
+                                            "edge_cases": "only the base case is covered",
+                                            "independence": "tests do not share state or depend on order"},
+               "issues": [{"test_name": "tri", "severity": "major", "category": "source_defect",
+                           "evidence": "i / 2 + 1", "reason": "division yields float instead of expected int",
+                           "suggestion": "use integer division"}]}
+    parsed_tri = validate_critic_response(json.dumps(tri_raw), tri_tests, source_context=tri_source,
+                                          contract_context="Return 1+n/2.")
+    assert parsed_tri["issues"] == []
+    assert parsed_tri["unsupported_issues"] == []
+    assert parsed_tri["uncertain_issues"][0]["category"] == "contract_uncertainty"
+
+
+def test_historical_humaneval_127_gap_routes_to_a_repair_despite_score_uncertainty(tmp_path, monkeypatch):
+    tests = (
+        "import pytest\nfrom solution import intersection\n\n"
+        "@pytest.mark.smarttest_unit\n"
+        "def test_intersection_composite_length_triggers_divisor_branch():\n"
+        "    assert intersection((0, 10), (1, 10)) == 'NO'\n"
+    )
+    response = {
+        "dimensions": {"contract": 0, "assertions": 0, "edge_cases": 0, "independence": 0},
+        "dimension_justifications": {"contract": "Implementation follows the documented definition and returns according to spec",
+                                     "assertions": "No incorrect assertions; logic is sound",
+                                     "edge_cases": "Source correctly handles non-overlap and zero-length intersections",
+                                     "independence": "Function is pure with no shared state"},
+        "issues": [{"test_name": "test_intersection_composite_length_triggers_divisor_branch", "severity": "major",
+                    "category": "test_defect",
+                    "evidence": 'missing_branches [[27, 30]] indicates the branch returning "YES" is never exercised',
+                    "reason": "No generated test exercises a prime-length intersection.",
+                    "suggestion": "Add a distinct prime-length intersection case."}],
+    }
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", lambda *_args, **_kwargs: json.dumps(response))
+    review = critic_node({
+        "run_dir": str(tmp_path), "iteration": 0, "generated_tests": tests,
+        "source_context": "def intersection(left, right):\n    ...\n",
+        "execution_result": {"execution_status": "passed", "exit_code": 0,
+                             "generated_passed": 1, "generated_failed": 0,
+                             "generated_passed_tests": ["test_intersection_composite_length_triggers_divisor_branch"],
+                             "generated_failed_tests": [],
+                             "coverage": {"totals": {"percent_statements_covered": 93.75,
+                                                       "percent_branches_covered": 90.0},
+                                          "files": {"solution.py": {"missing_branches": [[27, 30]]}}}},
+        "coverage_available": True, "coverage_before": 75.0, "llm_calls": 0, "max_llm_calls": 8,
+        "max_iterations": 2,
+    })
+    assert review["accepted"] is False
+    assert review["critic_uncertain"] is True
+    assert review["critic_repair_targets"] == ["test_intersection_composite_length_triggers_divisor_branch"]
+    assert generic_workflow._retry_or_finish({**review, "repair_attempt": 0, "iteration": 0,
+                                              "llm_calls": 1, "max_llm_calls": 8,
+                                              "max_repair_attempts": 2, "max_iterations": 2,
+                                              "execution_result": {"execution_status": "passed"}}) == "repair"
+
+
 @pytest.mark.parametrize(("numerator", "denominator", "expected", "false_expected"), [
     (-10, -2, 5, -5), (-10, 2, -5, 5), (10, -2, -5, 5),
 ])
@@ -1876,7 +2094,7 @@ def test_ollama_critic_uses_constrained_schema_and_strict_single_json_response(m
     schema = critic_response_json_schema()
     ollama_json.get_json_llm(json_schema=schema)
     assert calls["format"] == schema
-    assert calls["format"]["properties"]["issues"]["maxItems"] == 3
+    assert calls["format"]["properties"]["issues"]["maxItems"] == 2
     with pytest.raises(ValueError, match="outside"):
         validate_critic_response(
             'Here is the result: {"score":100,"dimensions":{"contract":25,"assertions":25,"edge_cases":25,"independence":25},"issues":[],"summary":"ok"} trailing',

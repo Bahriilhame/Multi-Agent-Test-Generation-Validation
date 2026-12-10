@@ -7,6 +7,13 @@ import pytest
 from tools import llm_provider
 
 
+@pytest.fixture(autouse=True)
+def reset_shared_quota_controller():
+    llm_provider._quota_controller.reset()
+    yield
+    llm_provider._quota_controller.reset()
+
+
 class _FakeResponse:
     status_code = 200
     is_error = False
@@ -100,8 +107,11 @@ def test_groq_rate_limit_retries_after_header_and_records_provider_retry(monkeyp
             self.calls.append({"url": url, "headers": headers, "body": json})
             return responses.pop(0)
     delays = []
+    now = [100.0]
+    monkeypatch.setattr(llm_provider.time, "monotonic", lambda: now[0])
     async def no_wait(delay, cancel_event=None):
         delays.append(delay)
+        now[0] += delay
     monkeypatch.setattr(llm_provider.httpx, "AsyncClient", SequenceClient)
     monkeypatch.setattr(llm_provider, "_cancellable_wait", no_wait)
     monkeypatch.setenv("TEST_LLM_KEY", "test")
@@ -134,6 +144,84 @@ def test_groq_rate_limit_wait_is_cancellable(monkeypatch):
     monkeypatch.setattr(asyncio, "sleep", cancelling_sleep)
     with pytest.raises(InterruptedError, match="retry cancelled"):
         asyncio.run(llm_provider._cancellable_wait(5, event))
+
+
+def test_shared_provider_quota_wait_is_proactive_and_separate_from_retries(monkeypatch):
+    import asyncio
+    from tools.llm_usage import begin_capture, end_capture
+
+    now = [100.0]
+    controller = llm_provider.SharedQuotaController()
+    monkeypatch.setenv("SMARTTEST_LLM_TPM_LIMIT", "100")
+    monkeypatch.delenv("SMARTTEST_LLM_RPM_LIMIT", raising=False)
+    monkeypatch.setattr(llm_provider.time, "monotonic", lambda: now[0])
+    first = asyncio.run(controller.reserve("https://api.groq.com/openai/v1", "model", 60))
+    controller.finish(first, usage_tokens=70)
+    waits = []
+
+    async def advance(delay, _cancel=None):
+        waits.append(delay)
+        now[0] += delay
+
+    monkeypatch.setattr(llm_provider, "_cancellable_wait", advance)
+    metrics, token = begin_capture()
+    try:
+        second = asyncio.run(controller.reserve("https://api.groq.com/openai/v1", "model", 40))
+    finally:
+        end_capture(token)
+    assert second
+    assert waits == [60.0]
+    assert metrics["provider_quota_waits"] == 1
+    assert metrics["provider_quota_wait_seconds"] == 60.0
+    assert metrics.get("provider_retries", 0) == 0
+
+
+def test_shared_quota_wait_observes_cancellation(monkeypatch):
+    import asyncio
+    import threading
+
+    controller = llm_provider.SharedQuotaController()
+    monkeypatch.setenv("SMARTTEST_LLM_RPM_LIMIT", "1")
+    monkeypatch.delenv("SMARTTEST_LLM_TPM_LIMIT", raising=False)
+    first = asyncio.run(controller.reserve("https://api.groq.com/openai/v1", "model", 10))
+    controller.finish(first, usage_tokens=10)
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(InterruptedError, match="quota wait cancelled"):
+        asyncio.run(controller.reserve("https://api.groq.com/openai/v1", "model", 10, cancel))
+
+
+def test_cancelled_reservation_is_removed_before_any_provider_attempt(monkeypatch):
+    import asyncio
+    import threading
+    controller = llm_provider.SharedQuotaController()
+    event = threading.Event()
+    event.set()
+    with pytest.raises(InterruptedError, match="quota wait cancelled"):
+        asyncio.run(controller.reserve("https://api.groq.com/openai/v1", "model", 25, event))
+    assert not controller._windows
+
+
+def test_cancellation_after_proactive_reservation_releases_slot(monkeypatch):
+    import asyncio
+    import threading
+    event = threading.Event()
+    controller = llm_provider._quota_controller
+    original_reserve = controller.reserve
+    async def reserve_then_cancel(*args, **kwargs):
+        reservation = await original_reserve("https://api.groq.com/openai/v1", "model", 25)
+        event.set()
+        return reservation
+    monkeypatch.setattr(llm_provider._quota_controller, "reserve", reserve_then_cancel)
+    monkeypatch.setenv("TEST_LLM_KEY", "test")
+    class NoNetwork(_FakeAsyncClient):
+        async def post(self, *_args, **_kwargs):
+            pytest.fail("Cancelled request must not reach the provider")
+    monkeypatch.setattr(llm_provider.httpx, "AsyncClient", NoNetwork)
+    with pytest.raises(InterruptedError, match="before provider attempt"):
+        asyncio.run(llm_provider.ainvoke("cancel before send", provider="openai-compatible", model_name="model",
+                                        base_url="https://api.groq.com/openai/v1", api_key_env="TEST_LLM_KEY", cancel_event=event))
+    assert not controller._windows
 
 
 def test_groq_rate_limit_retries_are_bounded_and_keep_retry_after_in_final_error(monkeypatch):
@@ -171,6 +259,35 @@ def test_groq_rate_limit_retries_are_bounded_and_keep_retry_after_in_final_error
     assert error.value.phase == "llm_request"
     assert '"retry_after_seconds":5.0' in str(error.value)
     assert metrics["provider_retries"] == 1
+
+
+def test_groq_daily_token_quota_is_surfaced_without_transient_retries(monkeypatch):
+    class DailyLimit(_FakeResponse):
+        status_code = 429
+        is_error = True
+        headers = {"retry-after": "86400"}
+        def json(self):
+            return {"error": {"message": "Rate limit reached on tokens per day (TPD): Limit 200000, Used 199000, Requested 2000. Please try again in 86400s.",
+                              "type": "tokens", "code": "rate_limit_exceeded"}}
+    class DailyLimitClient(_FakeAsyncClient):
+        requests = 0
+        async def post(self, *_args, **_kwargs):
+            type(self).requests += 1
+            return DailyLimit()
+    monkeypatch.setattr(llm_provider.httpx, "AsyncClient", DailyLimitClient)
+    monkeypatch.setenv("TEST_LLM_KEY", "test")
+    monkeypatch.setenv("SMARTTEST_LLM_RATE_LIMIT_RETRIES", "4")
+    with pytest.raises(llm_provider.LLMProviderRequestError) as error:
+        __import__("asyncio").run(llm_provider.ainvoke(
+            "review", provider="openai-compatible", model_name="openai/gpt-oss-120b",
+            base_url="https://api.groq.com/openai/v1", api_key_env="TEST_LLM_KEY",
+        ))
+    assert DailyLimitClient.requests == 1
+    assert error.value.category == "provider_quota_exhausted"
+    assert error.value.quota_kind == "TPD"
+    assert error.value.retryable is False
+    assert error.value.retry_after == 86400
+    assert llm_provider._retry_delay({}, "Please try again in 2h 30m") == 9000
 
 
 def test_provider_http_errors_retain_sanitized_groq_error_body(monkeypatch):

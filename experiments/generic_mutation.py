@@ -7,6 +7,7 @@ import json
 import hashlib
 import shutil
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -107,12 +108,13 @@ def run_mutation_testing(
     seed: int = 0,
 ) -> dict[str, Any]:
     """Mutate source copies and execute the same suite in the constrained Docker runner."""
+    started = time.perf_counter()
     root = Path(project_root).resolve()
     output = Path(run_dir).resolve()
     if max_mutants < 1 or max_mutants > 100:
         raise ValueError("max_mutants must be between 1 and 100")
     if not baseline_clean:
-        result = {"status": "skipped", "reason": "baseline suite has failures; mutation score would be misleading", "mutants": []}
+        result = {"status": "skipped", "reason": "baseline suite has failures; mutation score would be misleading", "mutants": [], "duration_seconds": round(time.perf_counter() - started, 3)}
         _save_report(output, result)
         return result
     candidates = []
@@ -132,7 +134,7 @@ def run_mutation_testing(
             candidates.append({"file": str(path.relative_to(root)), "target": target, "source": ast.unparse(mutant_tree) + "\n"})
     candidates = _diverse_mutant_sample(candidates, max_mutants, seed)
     if not candidates:
-        result = {"status": "no_mutants", "reason": "no supported source operators or literals found", "mutants": [], "mutation_score": None}
+        result = {"status": "no_mutants", "reason": "no supported source operators or literals found", "mutants": [], "mutation_score": None, "duration_seconds": round(time.perf_counter() - started, 3)}
         _save_report(output, result)
         return result
 
@@ -219,6 +221,7 @@ def run_mutation_testing(
             "baseline_already_killed": sum(item.get("incremental_status") == "baseline_already_killed" for item in results),
             "incremental_mutation_score": round(100 * incremental_killed / len(incremental), 2) if incremental else None,
         })
+    result["duration_seconds"] = round(time.perf_counter() - started, 3)
     _save_report(output, result)
     return result
 
