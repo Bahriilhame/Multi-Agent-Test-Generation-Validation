@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import ast
+import copy
 import json
+import fnmatch
 import os
 import re
 import shlex
 import shutil
 import subprocess
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 import uuid
@@ -69,6 +73,7 @@ def run_in_docker(
     *,
     timeout_seconds: int = 120,
     image: str = "smarttest-runner:latest",
+    deduplicate_against_project_tests: bool = True,
 ) -> dict[str, Any]:
     """Run existing and generated tests in a constrained, offline container.
 
@@ -94,10 +99,50 @@ def run_in_docker(
     # Scratch targets used by conventional Flask instance_path layouts.
     (app / "instance").mkdir(exist_ok=True)
     (app / "src" / "instance").mkdir(parents=True, exist_ok=True)
+
+    pytest_config_source = next(
+        (app / name for name in ("pytest.toml", "pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg") if (app / name).is_file()),
+        None,
+    )
+    pytest_config_name = pytest_config_source.name if pytest_config_source else None
+    pytest_config_contents = pytest_config_source.read_bytes() if pytest_config_source else b""
+    pytest_config_text = pytest_config_contents.decode("utf-8", errors="replace")
+
+    # Inventory the project snapshot before adding this run's candidate.
+    # Directory/name conventions do not prove that a user accepted or applied
+    # a proposal, so report only the preexisting generated-directory location.
+    existing_test_files = _project_test_files(app, pytest_config_text)
+    preexisting_generated_files = [
+        path for path in existing_test_files
+        if "smarttest_generated" in {part.lower() for part in path.relative_to(app).parts}
+        and _file_contains_test_functions(path)
+    ]
+    project_test_files = [
+        path for path in existing_test_files
+        if "smarttest_generated" not in {part.lower() for part in path.relative_to(app).parts}
+    ]
+    empty_generated_files = [
+        path for path in existing_test_files
+        if "smarttest_generated" in {part.lower() for part in path.relative_to(app).parts}
+        and not _file_contains_test_functions(path)
+    ]
+    project_test_files_detected = len(existing_test_files)
+
     generated_dir = app / "tests" / "smarttest_generated"
-    generated_dir.mkdir(parents=True)
+    generated_dir.mkdir(parents=True, exist_ok=True)
     generated_file_name = f"test_smarttest_ai_{uuid.uuid4().hex[:10]}.py"
     generated_file = generated_dir / generated_file_name
+    duplicate_sources = [
+        path.read_text(encoding="utf-8", errors="replace") for path in preexisting_generated_files
+    ]
+    if deduplicate_against_project_tests:
+        duplicate_sources = [
+            path.read_text(encoding="utf-8", errors="replace") for path in existing_test_files
+        ]
+    generated_tests, duplicate_generated_tests = _remove_existing_test_duplicates(
+        generated_tests,
+        duplicate_sources,
+    )
     generated_file.write_text(generated_tests.rstrip() + "\n", encoding="utf-8")
     generated_types = extract_test_types(generated_tests)
     results.mkdir(parents=True)
@@ -108,6 +153,16 @@ def run_in_docker(
     )
     junit_report = results / "pytest.xml"
 
+    # Keep pytest's active configuration off the project bind mount. Windows
+    # Docker Desktop can report EIO while pytest stats a valid config file
+    # through a nested bind mount. Copying the exact config into the container
+    # tmpfs preserves its contents while making discovery independent of that
+    # mount. --rootdir keeps all relative pytest paths anchored at /app.
+    pytest_config_path = (
+        f"/tmp/test-results/pytest-config/{pytest_config_name}"
+        if pytest_config_name else "/dev/null"
+    )
+
     if image == "smarttest-runner:latest":
         ensure_runner_image(image)
     else:
@@ -117,7 +172,24 @@ def run_in_docker(
             raise RuntimeError("Docker daemon did not answer the selected runner-image check within 10 seconds.") from error
         if available.returncode:
             raise RuntimeError(f"Docker image {image!r} is not built. Build it first with dependencies, pytest and pytest-cov.")
-    if "," in str(app) or "," in str(results):
+
+    # Keep the durable artifact copy under the run directory, but bind-mount a
+    # disposable copy from a short host path. Docker Desktop's Windows file
+    # sharing can fail on otherwise valid nested paths; the short copy avoids
+    # that known failure mode without treating path length as the only cause.
+    configured_staging_root = os.environ.get("SMARTTEST_DOCKER_STAGING_DIR")
+    staging_base = Path(configured_staging_root).expanduser() if configured_staging_root else Path(tempfile.gettempdir()) / "smarttest-docker"
+    try:
+        staging_base.mkdir(parents=True, exist_ok=True)
+        staging_root = Path(tempfile.mkdtemp(prefix="st_", dir=staging_base))
+        mount_app = staging_root / "app"
+        shutil.copytree(app, mount_app, symlinks=False)
+    except OSError as error:
+        if "staging_root" in locals():
+            shutil.rmtree(staging_root, ignore_errors=True)
+        raise RuntimeError(f"Unable to prepare the isolated Docker staging copy under {staging_base}: {error}") from error
+    if "," in str(mount_app) or "," in str(results):
+        shutil.rmtree(staging_root, ignore_errors=True)
         raise ValueError("Docker bind mount paths cannot contain commas.")
 
     pytest_args = [
@@ -127,22 +199,21 @@ def run_in_docker(
         "--cov=/app", "--cov-config=/app/.smarttest-coverage.ini", "--cov-branch", "--cov-report=json:/tmp/test-results/coverage.json",
         "--cov-report=term-missing",
     ]
-    # Pin pytest config discovery. Probing all known config filenames through
-    # Windows bind mounts can produce EIO for a missing pytest.toml.
-    pytest_config = next(
-        (f"/app/{name}" for name in ("pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg") if (app / name).is_file()),
-        "/dev/null",
-    )
-    pytest_args[4:4] = ["-c", pytest_config]
+    pytest_args[4:4] = ["-c", pytest_config_path, "--rootdir=/app"]
     test_script = "ulimit -f 16384; exec " + shlex.join(pytest_args) + " > /tmp/test-results/runner.log 2>&1"
-    supervisor_script = "mkdir -m 700 /tmp/.smarttest-control; su tester -s /bin/sh -c " + shlex.quote(test_script) + "; status=$?; printf '%s' \"$status\" > /tmp/.smarttest-control/status; sleep 3600"
+    supervisor_script = (
+        "mkdir -m 700 /tmp/.smarttest-control; "
+        "while [ ! -f /tmp/.smarttest-control/start ]; do sleep 0.1; done; "
+        "su tester -s /bin/sh -c " + shlex.quote(test_script)
+        + "; status=$?; printf '%s' \"$status\" > /tmp/.smarttest-control/status; sleep 3600"
+    )
     command = [
         "docker", "run", "-d", "--name", "smarttest-" + uuid.uuid4().hex[:12], "--network", "none", "--read-only",
         "--cap-drop", "ALL", "--cap-add", "SETUID", "--cap-add", "SETGID", "--security-opt", "no-new-privileges",
         "--user", "0:0", "--pids-limit", "64", "--memory", "1g", "--cpus", "1",
         "--tmpfs", "/tmp:rw,noexec,nosuid,size=256m,mode=1777",
         "--tmpfs", "/tmp/test-results:rw,noexec,nosuid,size=256m,mode=1777",
-        "--mount", f"type=bind,source={app},target=/app,readonly",
+        "--mount", f"type=bind,source={mount_app},target=/app,readonly",
         # Common flat and src-layout Flask instance paths are isolated scratch filesystems.
         "--tmpfs", "/app/instance:rw,noexec,nosuid,size=128m,mode=1777",
         "--tmpfs", "/app/src/instance:rw,noexec,nosuid,size=128m,mode=1777",
@@ -163,6 +234,7 @@ def run_in_docker(
 
     container_started = False
     timed_out = False
+    startup_failed = False
     output = ""
     exit_code = 125
     try:
@@ -172,8 +244,52 @@ def run_in_docker(
             output = (launched.stdout + "\n" + launched.stderr)[-20000:]
             exit_code = launched.returncode or 125
         else:
-            deadline = time.monotonic() + timeout_seconds
-            completed = False
+            if pytest_config_source is not None:
+                # docker cp to a nested tmpfs path is not reliable with Docker
+                # Desktop: the daemon may resolve the container's writable
+                # layer before seeing the mounted tmpfs. Create and stream the
+                # file from inside the already-started container instead.
+                config_parent = "/tmp/test-results/pytest-config"
+                write_config = subprocess.run(
+                    ["docker", "exec", "-i", container_name, "sh", "-c",
+                     f"mkdir -p {shlex.quote(config_parent)} && cat > {shlex.quote(pytest_config_path)}"],
+                    input=pytest_config_contents, check=False, capture_output=True, timeout=20,
+                )
+                readable = subprocess.run(
+                    ["docker", "exec", container_name, "chmod", "a+r", pytest_config_path],
+                    check=False, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+                ) if write_config.returncode == 0 else write_config
+                if write_config.returncode != 0 or readable.returncode != 0:
+                    output = (
+                        "Unable to stage the project's pytest configuration into the isolated runner tmpfs: "
+                        + _docker_error_text(write_config, readable)[-4000:]
+                    )
+                    exit_code = 125
+                    startup_failed = True
+                else:
+                    started_gate = subprocess.run(
+                        ["docker", "exec", container_name, "touch", "/tmp/.smarttest-control/start"],
+                        check=False, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+                    )
+                    if started_gate.returncode != 0:
+                        output = "Unable to start pytest after staging its configuration: " + (started_gate.stderr or started_gate.stdout or "unknown docker exec error")[-4000:]
+                        exit_code = 125
+                        startup_failed = True
+            else:
+                started_gate = subprocess.run(
+                    ["docker", "exec", container_name, "touch", "/tmp/.smarttest-control/start"],
+                    check=False, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+                )
+                if started_gate.returncode != 0:
+                    output = "Unable to start pytest in the isolated runner: " + (started_gate.stderr or started_gate.stdout or "unknown docker exec error")[-4000:]
+                    exit_code = 125
+                    startup_failed = True
+            if startup_failed:
+                deadline = time.monotonic()
+                completed = True
+            else:
+                deadline = time.monotonic() + timeout_seconds
+                completed = False
             while time.monotonic() < deadline:
                 check = subprocess.run(["docker", "exec", container_name, "test", "-f", "/tmp/.smarttest-control/status"], check=False, capture_output=True, timeout=10)
                 if check.returncode == 0:
@@ -190,15 +306,19 @@ def run_in_docker(
         exit_code = 124 if isinstance(error, subprocess.TimeoutExpired) else 125
         timed_out = isinstance(error, subprocess.TimeoutExpired)
     finally:
-        if container_started:
-            _export_container_results(container_name, results, docker_command)
-        if container_started and not output:
-            runner_log = results / "runner.log"
-            output = runner_log.read_text(encoding="utf-8", errors="replace")[-20000:] if runner_log.is_file() else "Docker runner completed without a readable pytest log."
         try:
-            subprocess.run(["docker", "rm", "-f", container_name], check=False, capture_output=True, timeout=30)
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+            if container_started:
+                _export_container_results(container_name, results, docker_command)
+            if container_started and not output:
+                runner_log = results / "runner.log"
+                output = runner_log.read_text(encoding="utf-8", errors="replace")[-20000:] if runner_log.is_file() else "Docker runner completed without a readable pytest log."
+        finally:
+            try:
+                subprocess.run(["docker", "rm", "-f", container_name], check=False, capture_output=True, timeout=30)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            finally:
+                shutil.rmtree(staging_root, ignore_errors=True)
     duration = round(time.perf_counter() - started, 3)
     (run / "logs").mkdir(exist_ok=True)
     (run / "logs" / "pytest-docker.txt").write_text(output, encoding="utf-8")
@@ -230,6 +350,17 @@ def run_in_docker(
         "test_cases": _pytest_test_cases(junit_report, generated_file_name=generated_file_name, generated_test_types=generated_types),
         "generated_test_types": generated_types,
         "generated_test_file_name": generated_file_name,
+        "generated_test_files": [generated_file_name],
+        "duplicate_generated_tests_skipped": duplicate_generated_tests,
+        "duplicate_check_scope": "project_and_preexisting_generated" if deduplicate_against_project_tests else "preexisting_generated_only",
+        "existing_project_test_files": [path.relative_to(app).as_posix() for path in project_test_files],
+        "preexisting_generated_test_files": [path.relative_to(app).as_posix() for path in preexisting_generated_files],
+        "empty_generated_test_files": [path.relative_to(app).as_posix() for path in empty_generated_files],
+        "pytest_config_source": pytest_config_name,
+        "pytest_config_container_path": pytest_config_path,
+        "docker_staging": "short_temporary_copy",
+        "docker_staging_root": str(staging_base),
+        "project_test_files_detected": project_test_files_detected,
         "missing_dependencies": sorted(set(re.findall(r"No module named ['\"]([^'\"]+)['\"]", output))),
         "duration_seconds": duration,
         "output": output,
@@ -240,16 +371,117 @@ def run_in_docker(
             "project_mount": "read-only except isolated tmpfs at /app/instance and /app/src/instance", "results_mount": "256 MiB noexec tmpfs exported with docker cp",
         },
     }
+    config_mount_io_error = bool(re.search(
+        r"OSError:\s*\[Errno\s+5\].*Input/output error.*(?:pytest\.toml|pytest\.ini|pyproject\.toml|tox\.ini|setup\.cfg)",
+        output, re.IGNORECASE | re.DOTALL,
+    ))
+    if config_mount_io_error:
+        result["runner_failure_phase"] = "pytest_configuration_mount"
+        result["runner_failure_category"] = "docker_bind_mount_io"
     result["execution_status"] = (
         "timeout" if timed_out else
+        "runner_error" if config_mount_io_error or exit_code == 125 else
         "environment_error" if result["missing_dependencies"] else
-        "runner_error" if exit_code == 125 else
-        "collection_error" if collected_count == 0 and (result["errors"] or exit_code != 0) else
+        "collection_error" if collected_count == 0 and result["project_test_files_detected"] > 0 and (result["errors"] or exit_code != 0) else
+        "no_tests_collected" if collected_count == 0 and exit_code == 5 else
         "passed" if exit_code == 0 and result["failed"] == 0 and result["errors"] == 0 else
         "completed_with_failures"
     )
     (run / "logs" / "execution-result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     return result
+
+
+def _project_test_files(project_root: Path, config_text: str = "") -> list[Path]:
+    """List existing pytest modules, including tests applied by prior SmartTest runs."""
+    patterns = ["test_*.py", "*_test.py"]
+    configured = re.search(r"(?m)^\s*python_files\s*=\s*(.+)$", config_text)
+    if configured:
+        value = configured.group(1).strip()
+        custom = re.findall(r"[\"']([^\"']+)[\"']", value) if "[" in value else value.split()
+        if custom:
+            patterns = custom
+    found: list[Path] = []
+    for current, dirs, files in os.walk(project_root, followlinks=False):
+        dirs[:] = [name for name in dirs if name not in IGNORED_DIRS]
+        in_test_directory = any(part.lower() in {"test", "tests"} for part in Path(current).relative_to(project_root).parts)
+        found.extend(
+            Path(current) / name for name in files
+            if name.endswith(".py") and name != "conftest.py"
+            and (in_test_directory or any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns))
+        )
+    return sorted(found)
+
+
+def _project_test_file_count(project_root: Path, config_text: str = "") -> int:
+    """Count project and previously applied tests, excluding this run's candidate."""
+    return len(_project_test_files(project_root, config_text))
+
+
+def _file_contains_test_functions(path: Path) -> bool:
+    try:
+        return any(_test_functions(ast.parse(path.read_text(encoding="utf-8", errors="replace"))))
+    except (OSError, SyntaxError):
+        return False
+
+
+def _docker_error_text(*results: Any) -> str:
+    for result in results:
+        for value in (getattr(result, "stderr", ""), getattr(result, "stdout", "")):
+            if isinstance(value, bytes):
+                value = value.decode("utf-8", errors="replace")
+            if value:
+                return str(value).strip()
+    return "unknown Docker staging error"
+
+
+def _test_function_fingerprint(node: ast.FunctionDef | ast.AsyncFunctionDef, scope: str) -> str:
+    normalized = copy.deepcopy(node)
+    normalized.name = "__smarttest_test__"
+    normalized.decorator_list = [
+        decorator for decorator in normalized.decorator_list
+        if not ("pytest.mark.smarttest_unit" in ast.unparse(decorator)
+                or "pytest.mark.smarttest_integration" in ast.unparse(decorator))
+    ]
+    return f"{scope}:{ast.dump(normalized, include_attributes=False)}"
+
+
+def _test_functions(tree: ast.Module):
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+            yield tree.body, node, "module"
+        elif isinstance(node, ast.ClassDef):
+            for child in node.body:
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name.startswith("test_"):
+                    yield node.body, child, f"class:{node.name}"
+
+
+def _remove_existing_test_duplicates(
+    candidate: str, existing_test_sources: list[str],
+) -> tuple[str, list[str]]:
+    """Drop exact repeated tests from the project snapshot, never edit prior files."""
+    try:
+        candidate_tree = ast.parse(candidate)
+    except SyntaxError:
+        return candidate, []
+    known: set[str] = set()
+    for source in existing_test_sources:
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            continue
+        known.update(_test_function_fingerprint(node, scope) for _body, node, scope in _test_functions(tree))
+
+    removed: list[str] = []
+    for body, node, scope in list(_test_functions(candidate_tree)):
+        fingerprint = _test_function_fingerprint(node, scope)
+        if fingerprint in known:
+            body.remove(node)
+            removed.append(node.name)
+        else:
+            known.add(fingerprint)
+    if not removed:
+        return candidate, []
+    return ast.unparse(ast.fix_missing_locations(candidate_tree)) + "\n", sorted(removed)
 
 
 def _export_container_results(container: str, destination: Path, run=subprocess.run) -> None:

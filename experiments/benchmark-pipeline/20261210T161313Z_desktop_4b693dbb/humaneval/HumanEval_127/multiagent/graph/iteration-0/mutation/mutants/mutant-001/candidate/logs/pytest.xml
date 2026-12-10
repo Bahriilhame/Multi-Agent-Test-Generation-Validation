@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="3" skipped="0" tests="5" time="2.838" timestamp="2026-12-10T16:18:36.817419+00:00" hostname="935e848d640b"><testcase classname="tests.smarttest_generated.test_smarttest_ai_56f01690e5" name="test_intersection_prime_length_yes" time="0.016"><failure message="AssertionError: assert 'NO' == 'YES'&#10;  &#10;  - YES&#10;  + NO">@pytest.mark.smarttest_unit
+    def test_intersection_prime_length_yes():
+&gt;       assert intersection((0, 5), (3, 5)) == 'YES'
+E       AssertionError: assert 'NO' == 'YES'
+E         
+E         - YES
+E         + NO
+
+tests/smarttest_generated/test_smarttest_ai_56f01690e5.py:6: AssertionError</failure></testcase><testcase classname="tests.smarttest_generated.test_smarttest_ai_56f01690e5" name="test_intersection_nonprime_length_no" time="0.002" /><testcase classname="tests.smarttest_generated.test_smarttest_ai_56f01690e5" name="test_intersection_no_overlap_returns_no" time="0.008" /><testcase classname="tests.smarttest_generated.test_smarttest_ai_56f01690e5" name="test_intersection_is_prime_edge_cases" time="0.008"><failure message="AssertionError: assert 'YES' == 'NO'&#10;  &#10;  - NO&#10;  + YES">@pytest.mark.smarttest_unit
+    def test_intersection_is_prime_edge_cases():
+        """
+        Verify behavior for edge‑case intersection lengths:
+        - Length 0 (no overlap) should return "NO".
+        - Length 1 (not prime) should return "NO".
+        - Length 2 (prime) should return "YES".
+        """
+        assert intersection((0, 1), (2, 3)) == 'NO'
+&gt;       assert intersection((0, 2), (1, 2)) == 'NO'
+E       AssertionError: assert 'YES' == 'NO'
+E         
+E         - NO
+E         + YES
+
+tests/smarttest_generated/test_smarttest_ai_56f01690e5.py:26: AssertionError</failure></testcase><testcase classname="tests.test_reference" name="test_humaneval_initial" time="0.009"><failure message="AssertionError: assert 'YES' == 'NO'&#10;  &#10;  - NO&#10;  + YES">def test_humaneval_initial():
+&gt;       check_initial(intersection)
+
+tests/test_reference.py:10: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+candidate = &lt;function intersection at 0x7e58269ee160&gt;
+
+    def check_initial(candidate):
+&gt;       assert candidate((-1, 1), (0, 4)) == "NO"
+E       AssertionError: assert 'YES' == 'NO'
+E         
+E         - NO
+E         + YES
+
+tests/test_reference.py:4: AssertionError</failure></testcase></testsuite></testsuites>

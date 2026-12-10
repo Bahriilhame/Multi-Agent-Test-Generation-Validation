@@ -1,0 +1,24 @@
+[
+  {
+    "id": "21cf5ecfa187f735",
+    "category": "TEST_DEFECT",
+    "priority": "MAJOR",
+    "owner": "generator",
+    "file": "",
+    "test": "test_intersection_prime_length_yes",
+    "diagnosis": "no test asserts a prime intersection length of 3 Fix: add a test where length 3 returns 'YES'",
+    "context": "assert intersection((0, 5), (3, 5)) == 'YES'",
+    "tools": [
+      "pytest/JUnit evidence",
+      "source and test inspection"
+    ],
+    "expected_action": "add a test where length 3 returns 'YES'",
+    "action_result": "",
+    "status": "IN_PROGRESS",
+    "attempts": 1,
+    "first_iteration": 0,
+    "last_iteration": 0,
+    "verification": "not yet verified",
+    "source": "critic"
+  }
+]

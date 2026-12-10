@@ -1,0 +1,41 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.16, pytest-9.2.0, pluggy-1.7.0 -- /usr/local/bin/python
+rootdir: /app
+configfile: ../tmp/test-results/pytest-config/pytest.ini
+plugins: cov-7.1.0
+collecting ... collected 1 item
+
+tests/test_reference.py::test_humaneval_initial FAILED                   [100%]
+
+=================================== FAILURES ===================================
+____________________________ test_humaneval_initial ____________________________
+
+    def test_humaneval_initial():
+>       check_initial(intersection)
+
+tests/test_reference.py:10: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+candidate = <function intersection at 0x7928a618a2a0>
+
+    def check_initial(candidate):
+>       assert candidate((-1, 1), (0, 4)) == "NO"
+E       AssertionError: assert 'YES' == 'NO'
+E         
+E         - NO
+E         + YES
+
+tests/test_reference.py:4: AssertionError
+--------------- generated xml file: /tmp/test-results/pytest.xml ---------------
+================================ tests coverage ================================
+_______________ coverage: platform linux, python 3.12.16-final-0 _______________
+
+Name          Stmts   Miss Branch BrPart  Cover   Missing
+---------------------------------------------------------
+solution.py      16      7     10      2    42%   25-30, 36
+---------------------------------------------------------
+TOTAL            16      7     10      2    42%
+Coverage JSON written to file /tmp/test-results/coverage.json
+=========================== short test summary info ============================
+FAILED tests/test_reference.py::test_humaneval_initial - AssertionError: asse...
+============================== 1 failed in 1.84s ===============================

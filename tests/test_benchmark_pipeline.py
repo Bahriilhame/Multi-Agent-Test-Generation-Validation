@@ -94,7 +94,10 @@ def test_common_critic_uncertain_has_no_comparable_global_score(tmp_path, monkey
     response = {"score": 100, "heuristic_score": 100, "semantic_score": None, "accepted": False,
                 "assessment_status": "uncertain", "critic_schema_error": "provider error"}
     monkeypatch.setattr("agents.generic_pipeline.critic_node", lambda _state: {"critic_result": response})
-    result = benchmark_pipeline._common_critic("mbpp", {"task_id": 453}, "def test_x(): pass", {}, {}, {}, "", "", tmp_path / "eval", 70)
+    result = benchmark_pipeline._common_critic("mbpp", {"task_id": 453}, "def test_x(): pass",
+                                              {"execution_status": "passed", "collected": 1,
+                                               "generated_passed": 1, "generated_failed": 0},
+                                              {}, {}, "", "", tmp_path / "eval", 70)
     assert result["technical_score"] == 100
     assert result["semantic_score"] is None and result["global_score"] is None and result["score"] is None
     assert result["critic"]["reported_score"] == 100 and result["critic"]["score"] is None
@@ -333,7 +336,8 @@ def test_same_post_hoc_critic_is_used_as_shared_candidate_evaluator(tmp_path, mo
     monkeypatch.setattr("agents.generic_pipeline.critic_node", fake_critic)
     outcome = benchmark_pipeline._common_critic(
         "mbpp", {"task_id": 455, "prompt": "a function"}, "def test_x(): assert True",
-        {"exit_code": 0, "generated_passed": 1, "generated_failed": 0, "coverage": {"totals": {}}},
+        {"execution_status": "passed", "exit_code": 0, "collected": 1,
+         "generated_passed": 1, "generated_failed": 0, "coverage": {"totals": {}}},
         {"status": "completed"}, {}, "def f(): return 1", "def test_reference(): pass",
         tmp_path / "direct" / "common-evaluator", 70,
     )
@@ -343,6 +347,20 @@ def test_same_post_hoc_critic_is_used_as_shared_candidate_evaluator(tmp_path, mo
     assert outcome["critic"]["global_score"] == expected["score"]
     assert outcome["critic"]["reported_score"] == expected["score"]
     assert captured_state["min_semantic_score"] == 70
+
+
+def test_common_critic_skips_collection_blocker_without_llm(tmp_path, monkeypatch):
+    monkeypatch.setattr("agents.generic_pipeline.critic_node", lambda _state: pytest.fail("common Critic must not run without pytest evidence"))
+    result = benchmark_pipeline._common_critic(
+        "humaneval", {"task_id": 127}, "def test_candidate(): assert True",
+        {"execution_status": "runner_error", "exit_code": 1, "collected": 0,
+         "runner_diagnostic": "OSError: [Errno 5] Input/output error: '/app/pytest.ini'"},
+        {}, {}, "def solution(): pass", "def test_reference(): pass", tmp_path / "eval", 70,
+    )
+    assert result["status"] == "not_evaluated"
+    assert result["global_score"] is None and result["semantic_score"] is None
+    assert result["llm_calls"] == 0
+    assert "Input/output error" in result["reason"]
 
 
 def test_multiagent_uses_same_semantic_gate_as_shared_evaluator(tmp_path, monkeypatch):

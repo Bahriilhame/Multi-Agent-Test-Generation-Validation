@@ -1,0 +1,152 @@
+{
+  "project_summary": "project: static AST and pytest/coverage evidence; no behavioral guarantee beyond supplied source.",
+  "modules_analysis": [
+    {
+      "path": "solution.py",
+      "imports": [],
+      "classes": [],
+      "public_functions": [
+        {
+          "name": "intersection",
+          "line": 2,
+          "args": [
+            "interval1",
+            "interval2"
+          ],
+          "docstring": "You are given two intervals,\nwhere each interval is a pair of integers. For example, interval = (start, end) = (1, 2).\nThe given intervals are closed which means that the interval (start, end)\nincludes both start and end.\nFor each given interval, it is assumed that its start is less or equal its end"
+        },
+        {
+          "name": "is_prime",
+          "line": 22,
+          "args": [
+            "num"
+          ],
+          "docstring": ""
+        }
+      ]
+    }
+  ],
+  "functions_analysis": [
+    {
+      "module": "solution.py",
+      "name": "intersection",
+      "line": 2,
+      "args": [
+        "interval1",
+        "interval2"
+      ],
+      "docstring": "You are given two intervals,\nwhere each interval is a pair of integers. For example, interval = (start, end) = (1, 2).\nThe given intervals are closed which means that the interval (start, end)\nincludes both start and end.\nFor each given interval, it is assumed that its start is less or equal its end"
+    },
+    {
+      "module": "solution.py",
+      "name": "is_prime",
+      "line": 22,
+      "args": [
+        "num"
+      ],
+      "docstring": ""
+    }
+  ],
+  "existing_test_analysis": "1 existing test file(s); baseline collected 1 test(s).",
+  "uncovered_lines": [
+    {
+      "file": "solution.py",
+      "lines": [
+        27,
+        28,
+        29,
+        30
+      ]
+    }
+  ],
+  "uncovered_branches": [
+    {
+      "file": "solution.py",
+      "branches": [
+        [
+          25,
+          27
+        ],
+        [
+          27,
+          28
+        ],
+        [
+          27,
+          30
+        ],
+        [
+          28,
+          27
+        ],
+        [
+          28,
+          29
+        ]
+      ]
+    }
+  ],
+  "edge_cases": [
+    "Boundary and invalid inputs only when guarded or described by source."
+  ],
+  "exception_scenarios": [
+    "Check exceptions only where the source raises or documents them."
+  ],
+  "testing_priorities": [
+    "solution.py::intersection: Couvrir via la fonction publique `solution.py::intersection` la branche true du helper imbriqué `is_prime` de la condition `num % i == 0`."
+  ],
+  "test_plan": [
+    {
+      "scenario_id": "branch-1",
+      "description": "Couvrir via la fonction publique `solution.py::intersection` la branche true du helper imbriqué `is_prime` de la condition `num % i == 0`.",
+      "target": "solution.py::intersection",
+      "inputs": "À dériver dans l'API publique depuis le code source; échantillon de paramètres internes: {}",
+      "expected_behavior": "Reach the nested helper condition `num % i == 0` (true) through the public callable `solution.py::intersection`. Its local sample {} is not an argument to that callable; derive public inputs from the visible source and assert the outer contract, not the helper's local return alone.",
+      "priority": "high",
+      "evidence": "num % i == 0",
+      "category": "branch",
+      "test_type": "unit",
+      "component": "solution.py::intersection",
+      "dependencies": [],
+      "mocking_strategy": "Aucun mock; le helper est imbriqué et doit être atteint via la fonction publique ciblée.",
+      "coverage_evidence": {
+        "file": "solution.py",
+        "line": 28,
+        "uncovered_lines": [
+          29
+        ]
+      },
+      "oracle_confidence": "uncertain"
+    }
+  ],
+  "recommended_test_cases": [
+    {
+      "scenario_id": "branch-1",
+      "description": "Couvrir via la fonction publique `solution.py::intersection` la branche true du helper imbriqué `is_prime` de la condition `num % i == 0`.",
+      "target": "solution.py::intersection",
+      "inputs": "À dériver dans l'API publique depuis le code source; échantillon de paramètres internes: {}",
+      "expected_behavior": "Reach the nested helper condition `num % i == 0` (true) through the public callable `solution.py::intersection`. Its local sample {} is not an argument to that callable; derive public inputs from the visible source and assert the outer contract, not the helper's local return alone.",
+      "priority": "high",
+      "evidence": "num % i == 0",
+      "category": "branch",
+      "test_type": "unit",
+      "component": "solution.py::intersection",
+      "dependencies": [],
+      "mocking_strategy": "Aucun mock; le helper est imbriqué et doit être atteint via la fonction publique ciblée.",
+      "coverage_evidence": {
+        "file": "solution.py",
+        "line": 28,
+        "uncovered_lines": [
+          29
+        ]
+      },
+      "oracle_confidence": "uncertain"
+    }
+  ],
+  "dependencies_and_constraints": [
+    "baseline_collected=1",
+    "coverage_available=True"
+  ],
+  "validation_warnings": [],
+  "unimplemented_functions": []
+}

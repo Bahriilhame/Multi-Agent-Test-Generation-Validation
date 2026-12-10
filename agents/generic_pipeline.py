@@ -567,7 +567,11 @@ def analyze_node(state: dict[str, Any]) -> dict[str, Any]:
         "existing_tests": existing_context,
         "current_iteration": int(state.get("iteration", 0)),
         "maximum_iterations": int(state.get("max_iterations", 2)),
-        "coverage_metrics": {"baseline": coverage.get("totals", {}), "baseline_collected": baseline.get("collected", 0), "baseline_status": "no_tests_collected" if int(baseline.get("collected", 0)) == 0 else "completed" if baseline.get("exit_code") == 0 else "completed_with_failures"},
+        "coverage_metrics": {"baseline": coverage.get("totals", {}), "baseline_collected": baseline.get("collected", 0), "baseline_status": (
+            "no_tests_in_project" if int(baseline.get("collected", 0)) == 0 and int(baseline.get("project_test_files_detected", 0) or 0) == 0 else
+            baseline.get("execution_status") if baseline.get("execution_status") in {"environment_error", "timeout", "runner_error", "collection_error", "no_tests_collected"} else
+            "completed" if baseline.get("exit_code") == 0 else "completed_with_failures"
+        )},
         "mutation_results": {"status": "not_run", "reason": "Generic workflow does not run mutation testing."},
         "stage": "analyzed",
     }
@@ -1781,7 +1785,12 @@ def generate_node(state: dict[str, Any]) -> dict[str, Any]:
                         return _generation_validation_failure(state, second_error, llm_calls, persisted_calls, raw_path)
                 else:
                     return _generation_validation_failure(state, second_error, llm_calls, persisted_calls, raw_path)
-    if previous_code and previous_execution and not full_suite_repair:
+    # A later proposal is a patch to the suite, never an implicit wholesale
+    # replacement. Keep all prior tests unless execution evidence identified a
+    # collection/syntax defect that requires a full-suite repair. This also
+    # protects valid tests when an iteration is resumed without its transient
+    # execution state.
+    if previous_code and not full_suite_repair:
         code = _merge_retry_tests(
             previous_code,
             code,
@@ -2106,7 +2115,7 @@ def execute_node(state: dict[str, Any]) -> dict[str, Any]:
         failure for failure in failures
         if failure.get("outcome") == "error" and any(term in failure.get("detail", "").lower() for term in ("collecting", "collection", "importerror", "modulenotfounderror"))
     ]
-    environment_markers = ("no module named", "could not find a version", "dependency", "docker daemon", "permission denied", "network is unreachable")
+    environment_markers = ("no module named", "could not find a version", "dependency", "docker daemon", "permission denied", "network is unreachable", "input/output error", "errno 5")
     environment_errors = [
         detail for detail in [result.get("runner_diagnostic", ""), *[f.get("detail", "") for f in failures]]
         if any(marker in detail.lower() for marker in environment_markers)
@@ -2126,8 +2135,10 @@ def execute_node(state: dict[str, Any]) -> dict[str, Any]:
         node.name: node for node in ast.walk(test_tree)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_")
     }
-    if int(result.get("collected", 0)) == 0 and generated_names and not environment_errors:
-        full_suite_repair = True
+    # Zero collected items alone is not evidence that the generated module is
+    # broken. It can mean pytest never reached collection (for example, an EIO
+    # while loading pytest.ini), so only a JUnit error naming the generated
+    # module may trigger a full-suite repair.
     for failure in failures:
         detail = failure.get("detail", "")
         test_name = failure.get("name", "unknown")
@@ -2178,8 +2189,10 @@ def execute_node(state: dict[str, Any]) -> dict[str, Any]:
     result.update({
         "execution_status": (
             "timeout" if result.get("timed_out") else
+            "runner_error" if result.get("execution_status") == "runner_error" else
             "collection_error" if collection_errors else
             "environment_error" if environment_errors else
+            "collection_error" if int(result.get("collected", 0)) == 0 and int(result.get("project_test_files_detected", 0) or 0) > 0 else
             "no_tests_collected" if int(result.get("collected", 0)) == 0 else
             "passed" if result.get("exit_code") == 0 and result.get("failed", 0) == 0 and result.get("errors", 0) == 0 else
             "completed_with_failures"
@@ -2191,6 +2204,7 @@ def execute_node(state: dict[str, Any]) -> dict[str, Any]:
         "collection_errors": collection_errors,
         "environment_errors": environment_errors,
         "full_suite_repair": full_suite_repair,
+        "repairable_generated_collection": bool(full_suite_repair and collection_errors and not environment_errors),
         "unimplemented_functions": unimplemented,
         "unrepairable_generated_tests": sorted(set(unrepairable_generated_tests)),
         "detailed_failure_reports": detailed_failures,
@@ -2200,7 +2214,9 @@ def execute_node(state: dict[str, Any]) -> dict[str, Any]:
     coverage = result.get("coverage") or {}
     result = validate_execution_result(result)
     mutation_results = state.get("mutation_results", {"status": "not_run"})
-    if state.get("mutation_testing") and result.get("exit_code") != 0:
+    if state.get("mutation_testing") and result.get("execution_status") in {"environment_error", "timeout", "runner_error", "collection_error", "no_tests_collected"}:
+        mutation_results = {"status": "unavailable", "reason": "candidate execution/collection did not produce reliable pytest evidence", "mutants": []}
+    elif state.get("mutation_testing") and result.get("exit_code") != 0:
         mutation_results = {"status": "skipped", "reason": "candidate suite must pass before mutation testing", "mutants": []}
     elif state.get("mutation_testing"):
         try:
@@ -2462,7 +2478,7 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
         if ("generated_passed_tests" in execution and not execution.get("generated_passed_tests")
                 and generated_failed > 0):
             raise RuntimeError("Semantic critique skipped because every generated test failed; exact pytest evidence already supplies the repair targets.")
-        if execution.get("execution_status") in {"collection_error", "environment_error", "timeout", "runner_error"}:
+        if execution.get("execution_status") in {"collection_error", "environment_error", "timeout", "runner_error", "no_tests_collected"}:
             raise RuntimeError("Semantic critique skipped because pytest collection or the execution environment did not produce a valid behavioral run; deterministic diagnostics route recovery.")
         if int(state.get("llm_calls", 0)) >= max_calls:
             raise RuntimeError(f"LLM call budget exhausted ({max_calls}) before critique.")
@@ -2757,7 +2773,7 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
         feedback.append("A confirmed regression detection conflicts with the semantic score; retain the score and request review instead of changing thresholds.")
     execution_status = execution.get("execution_status")
     candidate_evaluated = bool(tests) and execution_status not in {
-        "generation_error", "collection_error", "environment_error", "timeout", "runner_error",
+        "generation_error", "collection_error", "environment_error", "timeout", "runner_error", "no_tests_collected",
     } and (generated_passed + generated_failed > 0 or execution_status in {"passed", "completed_with_failures"})
     if candidate_evaluated and critic_llm_attempted and semantic_score is None:
         critic_uncertain = True
@@ -2788,7 +2804,7 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
     critic_repair_targets = sorted(set(critic_repair_targets) - unrepairable_generated)
     # Collection/setup failures belong to the generated module even when pytest
     # cannot identify individual candidate functions.
-    if execution.get("full_suite_repair") and execution.get("execution_status") in {"collection_error", "generation_error"}:
+    if execution.get("repairable_generated_collection") and execution.get("execution_status") in {"collection_error", "generation_error"}:
         actionable_generated_names.add("__generated_suite__")
     if baseline_reproductions:
         feedback.append("Generated test failures share an exception signature with the baseline; that match is ambiguous and does not establish a source defect. Inspect traceback frames and the test oracle before routing a repair: " + ", ".join(baseline_reproductions))
@@ -2973,6 +2989,23 @@ def finalize_node(state: dict[str, Any]) -> dict[str, Any]:
     )
     global_timeout_hit = "global workflow timeout" in str(state.get("run_error", "")).lower()
     execution_timed_out = bool((execution or {}).get("timed_out"))
+    baseline = state.get("baseline_results") or {}
+    baseline_status = baseline.get("execution_status")
+    baseline_blocked = baseline_status in {"environment_error", "timeout", "runner_error", "collection_error"} or (
+        baseline_status == "no_tests_collected" and int(baseline.get("project_test_files_detected", 0) or 0) > 0
+    )
+    execution_status = (execution or {}).get("execution_status")
+    execution_blocked = execution_status in {"environment_error", "timeout", "runner_error"} or (
+        execution_status in {"collection_error", "no_tests_collected"}
+        and not (execution or {}).get("repairable_generated_collection")
+    )
+    evidence_blocked = baseline_blocked or execution_blocked
+    diagnostic = (
+        state.get("run_error")
+        or baseline.get("runner_diagnostic")
+        or ((execution or {}).get("runner_diagnostic") if evidence_blocked else None)
+        or ("Baseline pytest did not collect existing tests." if baseline_blocked else None)
+    )
     usage_path = run_dir / "llm_calls.json"
     llm_usage = json.loads(usage_path.read_text(encoding="utf-8")) if usage_path.is_file() else {"total": 0}
     if state.get("provider_suspension"):
@@ -2980,6 +3013,8 @@ def finalize_node(state: dict[str, Any]) -> dict[str, Any]:
     elif global_timeout_hit or execution_timed_out:
         status = "TIMEOUT"
     elif state.get("run_error"):
+        status = "ERROR"
+    elif evidence_blocked:
         status = "ERROR"
     elif execution and (
         execution.get("exit_code") != 0
@@ -3006,10 +3041,14 @@ def finalize_node(state: dict[str, Any]) -> dict[str, Any]:
     llm_budget = int(state.get("max_llm_calls", max(8, int(state.get("max_iterations", 2) or 2) * 8)))
     if state.get("provider_suspension"):
         run_outcome = "provider_quota_suspended"
-    elif global_timeout_hit or execution_timed_out or (not accepted and used_llm_calls >= llm_budget):
+    elif global_timeout_hit or execution_timed_out:
         run_outcome = "resource_limit"
     elif state.get("run_error"):
         run_outcome = "technical_block"
+    elif evidence_blocked:
+        run_outcome = "technical_block"
+    elif not accepted and used_llm_calls >= llm_budget:
+        run_outcome = "resource_limit"
     elif critic and critic.get("assessment_status") == "uncertain":
         run_outcome = "critic_uncertainty_review_required"
     elif accepted:
@@ -3036,13 +3075,15 @@ def finalize_node(state: dict[str, Any]) -> dict[str, Any]:
         "run_id": state.get("run_id"), "project": state.get("project_info"), "adapter": state.get("adapter"),
         "status": status, "outcome": run_outcome,
         "candidate_evaluated": bool(critic and critic.get("assessment_status") in {"evaluated", "uncertain"}),
-        "error": state.get("run_error"), "coverage_before": state.get("coverage_before"),
+        "error": diagnostic, "coverage_before": state.get("coverage_before"),
         "provider_suspension": state.get("provider_suspension"),
         "combined_coverage_before": state.get("combined_coverage_before"),
         "coverage_metric_version": "2.0",
         "error_attribution": state.get("run_blocker") or (
             {"category": "workflow_error", "phase": state.get("stage"), "message": state.get("run_error")}
             if state.get("run_error") else
+            {"category": "execution_infrastructure" if baseline_status in {"environment_error", "timeout", "runner_error"} else "test_collection", "phase": "baseline", "message": diagnostic, "execution_status": baseline_status}
+            if baseline_blocked else
             {"category": "generation_validation", "phase": "generator_output_validation", "message": (execution or {}).get("failure_details") or "; ".join((execution or {}).get("generation_errors", []))}
             if (execution or {}).get("execution_status") == "generation_error" else {}
         ),
@@ -3094,7 +3135,11 @@ def finalize_node(state: dict[str, Any]) -> dict[str, Any]:
         },
         "mutation_results": state.get("mutation_results", {"status": "not_run", "reason": "Generic workflow does not run mutation testing."}),
         "final_test_suite_code": best.get("generated_tests", "") if best else state.get("generated_tests", ""),
-        "baseline_status": "no_tests_collected" if int((state.get("baseline_results") or {}).get("collected", 0)) == 0 else "completed" if (state.get("baseline_results") or {}).get("exit_code") == 0 else "completed_with_failures",
+        "baseline_status": (
+            "no_tests_in_project" if int((state.get("baseline_results") or {}).get("collected", 0)) == 0 and int((state.get("baseline_results") or {}).get("project_test_files_detected", 0) or 0) == 0 else
+            (state.get("baseline_results") or {}).get("execution_status") if (state.get("baseline_results") or {}).get("execution_status") in {"environment_error", "timeout", "runner_error", "collection_error", "no_tests_collected"} else
+            "completed" if (state.get("baseline_results") or {}).get("exit_code") == 0 else "completed_with_failures"
+        ),
         "llm_calls": max(int(state.get("llm_calls", 0)), int(llm_usage.get("total", 0))),
         "max_llm_calls": state.get("max_llm_calls", max(8, int(state.get("max_iterations", 2) or 2) * 8)),
         "workflow_timeout_seconds": state.get("workflow_timeout_seconds"),

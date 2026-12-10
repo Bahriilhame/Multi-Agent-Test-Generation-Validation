@@ -1,0 +1,24 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.16, pytest-9.2.0, pluggy-1.7.0 -- /usr/local/bin/python
+rootdir: /app
+configfile: ../tmp/test-results/pytest-config/pytest.ini
+plugins: cov-7.1.0
+collecting ... collected 5 items
+
+tests/smarttest_generated/test_smarttest_ai_8e45aa2858.py::test_intersection_prime_length_yes PASSED [ 20%]
+tests/smarttest_generated/test_smarttest_ai_8e45aa2858.py::test_intersection_nonprime_length_no PASSED [ 40%]
+tests/smarttest_generated/test_smarttest_ai_8e45aa2858.py::test_intersection_no_overlap_returns_no PASSED [ 60%]
+tests/smarttest_generated/test_smarttest_ai_8e45aa2858.py::test_intersection_is_prime_edge_cases PASSED [ 80%]
+tests/test_reference.py::test_humaneval_holdout PASSED                   [100%]
+
+--------------- generated xml file: /tmp/test-results/pytest.xml ---------------
+================================ tests coverage ================================
+_______________ coverage: platform linux, python 3.12.16-final-0 _______________
+
+Name          Stmts   Miss Branch BrPart  Cover   Missing
+---------------------------------------------------------
+solution.py      16      1     10      2    88%   28->27, 30
+---------------------------------------------------------
+TOTAL            16      1     10      2    88%
+Coverage JSON written to file /tmp/test-results/coverage.json
+============================== 5 passed in 2.22s ===============================

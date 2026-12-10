@@ -1,0 +1,59 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.16, pytest-9.2.0, pluggy-1.7.0 -- /usr/local/bin/python
+rootdir: /app
+configfile: ../tmp/test-results/pytest-config/pytest.ini
+plugins: cov-7.1.0
+collecting ... collected 7 items
+
+tests/smarttest_generated/test_smarttest_ai_9199ab3680.py::test_touching_intervals PASSED [ 14%]
+tests/smarttest_generated/test_smarttest_ai_9199ab3680.py::test_prime_length_two PASSED [ 28%]
+tests/smarttest_generated/test_smarttest_ai_9199ab3680.py::test_prime_length_three PASSED [ 42%]
+tests/smarttest_generated/test_smarttest_ai_9199ab3680.py::test_nonprime_length_four PASSED [ 57%]
+tests/smarttest_generated/test_smarttest_ai_9199ab3680.py::test_length_one_not_prime FAILED [ 71%]
+tests/smarttest_generated/test_smarttest_ai_9199ab3680.py::test_disjoint_intervals PASSED [ 85%]
+tests/test_reference.py::test_humaneval_initial FAILED                   [100%]
+
+=================================== FAILURES ===================================
+__________________________ test_length_one_not_prime ___________________________
+
+    def test_length_one_not_prime():
+        # Intersection length = 1 (not prime) → NO
+>       assert intersection((0, 2), (1, 2)) == "NO"
+E       AssertionError: assert 'YES' == 'NO'
+E         
+E         - NO
+E         + YES
+
+tests/smarttest_generated/test_smarttest_ai_9199ab3680.py:22: AssertionError
+____________________________ test_humaneval_initial ____________________________
+
+    def test_humaneval_initial():
+>       check_initial(intersection)
+
+tests/test_reference.py:10: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+candidate = <function intersection at 0x7616583be160>
+
+    def check_initial(candidate):
+>       assert candidate((-1, 1), (0, 4)) == "NO"
+E       AssertionError: assert 'YES' == 'NO'
+E         
+E         - NO
+E         + YES
+
+tests/test_reference.py:4: AssertionError
+--------------- generated xml file: /tmp/test-results/pytest.xml ---------------
+================================ tests coverage ================================
+_______________ coverage: platform linux, python 3.12.16-final-0 _______________
+
+Name          Stmts   Miss Branch BrPart  Cover   Missing
+---------------------------------------------------------
+solution.py      16      0     10      0   100%
+---------------------------------------------------------
+TOTAL            16      0     10      0   100%
+Coverage JSON written to file /tmp/test-results/coverage.json
+=========================== short test summary info ============================
+FAILED tests/smarttest_generated/test_smarttest_ai_9199ab3680.py::test_length_one_not_prime
+FAILED tests/test_reference.py::test_humaneval_initial - AssertionError: asse...
+========================= 2 failed, 5 passed in 2.53s ==========================

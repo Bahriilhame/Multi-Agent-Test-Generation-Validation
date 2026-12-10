@@ -1,0 +1,46 @@
+[
+  {
+    "id": "9e41cae03c387f57",
+    "category": "TEST_DEFECT",
+    "priority": "MAJOR",
+    "owner": "generator",
+    "file": "",
+    "test": "test_intersection_prime_length",
+    "diagnosis": "expected result contradicts contract (length 4 is not prime) Fix: change expected value to \"NO\"",
+    "context": "assert intersection((-5, 5), (-2, 2)) == \"YES\"",
+    "tools": [
+      "pytest/JUnit evidence",
+      "source and test inspection"
+    ],
+    "expected_action": "change expected value to \"NO\"",
+    "action_result": "",
+    "status": "IN_PROGRESS",
+    "attempts": 1,
+    "first_iteration": 0,
+    "last_iteration": 0,
+    "verification": "not yet verified",
+    "source": "critic"
+  },
+  {
+    "id": "8a727b7c8bed8c17",
+    "category": "ENVIRONMENT_DEFECT",
+    "priority": "CRITICAL",
+    "owner": "critic",
+    "file": "",
+    "test": "pytest collection",
+    "diagnosis": "tests were not collected due to import error of solution module Fix: ensure the solution file is named solution.py or adjust import path",
+    "context": "\"execution_status\": \"no_tests_collected\"",
+    "tools": [
+      "pytest/JUnit evidence",
+      "source and test inspection"
+    ],
+    "expected_action": "ensure the solution file is named solution.py or adjust import path",
+    "action_result": "",
+    "status": "IN_PROGRESS",
+    "attempts": 1,
+    "first_iteration": 0,
+    "last_iteration": 0,
+    "verification": "not yet verified",
+    "source": "critic"
+  }
+]

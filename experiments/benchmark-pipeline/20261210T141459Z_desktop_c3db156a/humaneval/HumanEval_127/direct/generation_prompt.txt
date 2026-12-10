@@ -1,0 +1,69 @@
+Tu écris des tests pytest supplémentaires pour une fonction Python.
+
+Fonction testée : intersection
+
+Code source de référence :
+```python
+
+def intersection(interval1, interval2):
+    """You are given two intervals,
+    where each interval is a pair of integers. For example, interval = (start, end) = (1, 2).
+    The given intervals are closed which means that the interval (start, end)
+    includes both start and end.
+    For each given interval, it is assumed that its start is less or equal its end.
+    Your task is to determine whether the length of intersection of these two 
+    intervals is a prime number.
+    Example, the intersection of the intervals (1, 3), (2, 4) is (2, 3)
+    which its length is 1, which not a prime number.
+    If the length of the intersection is a prime number, return "YES",
+    otherwise, return "NO".
+    If the two intervals don't intersect, return "NO".
+
+
+    [input/output] samples:
+    intersection((1, 2), (2, 3)) ==> "NO"
+    intersection((-1, 1), (0, 4)) ==> "NO"
+    intersection((-3, -1), (-5, 5)) ==> "YES"
+    """
+    def is_prime(num):
+        if num == 1 or num == 0:
+            return False
+        if num == 2:
+            return True
+        for i in range(2, num):
+            if num%i == 0:
+                return False
+        return True
+
+    l = max(interval1[0], interval2[0])
+    r = min(interval1[1], interval2[1])
+    length = r - l
+    if length > 0 and is_prime(length):
+        return "YES"
+    return "NO"
+
+```
+
+Tests de référence HumanEval déjà présents :
+```python
+from solution import intersection
+
+def check_initial(candidate):
+    assert candidate((-1, 1), (0, 4)) == "NO"
+    assert candidate((-2, 2), (-4, 0)) == "YES"
+    assert candidate((-11, 2), (-1, -1)) == "NO"
+    assert candidate((1, 2), (3, 5)) == "NO"
+
+def test_humaneval_initial():
+    check_initial(intersection)
+
+```
+
+Lignes non couvertes par les tests de référence : [27, 28, 29, 30]
+
+Génère au maximum 6 tests supplémentaires, courts et indépendants, qui importent la fonction ainsi :
+`from solution import intersection`
+Vérifie des comportements distincts et des cas limites dans le domaine documenté. Ne suppose pas qu'une entrée invalide lève une exception, sauf si la spécification l'exige ou si le code la vérifie explicitement. Ne recopie pas les tests de référence. N'écris aucun code de production. Retourne uniquement du code Python contenant des fonctions `test_*`, avec des assertions explicites. N'utilise ni réseau, ni fichiers, ni processus, ni commandes système.
+Garde la réponse sous 300 tokens. Évite les chaînes multilignes, les messages d'erreur exacts et les longues explications. Si tu utilises `pytest.raises`, ajoute `import pytest`.
+
+Research protocol: add only issue/specification-grounded pytest tests. Do not change production code or existing reference tests.

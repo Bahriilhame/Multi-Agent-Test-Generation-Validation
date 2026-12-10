@@ -1,0 +1,269 @@
+{
+  "schema_version": 1,
+  "project": "project",
+  "runner": {
+    "adapter": "python",
+    "test_runner": "pytest",
+    "generated_test_path": "tests/smarttest_generated",
+    "evidence": "PythonAdapter and generic_runner"
+  },
+  "architecture": {
+    "source_files": 1,
+    "modules": [
+      {
+        "file": "solution.py",
+        "sha256": "7f0951c87fe5bcba20b3cd92de2b99fd910f784b402c745644247643cc1052b2",
+        "declarations": [
+          {
+            "kind": "function",
+            "name": "intersection",
+            "qualified_name": "intersection",
+            "callable_visibility": "public_callable",
+            "enclosing_public_callable": null,
+            "line": 2,
+            "end_line": 37,
+            "signature": "intersection(interval1, interval2)",
+            "decorators": [],
+            "docstring": "You are given two intervals,\nwhere each interval is a pair of integers. For example, interval = (start, end) = (1, 2).\nThe given intervals are closed which means that the interval (start, end)\nincludes both start and end.\nFor each given interval, it is assumed that its start is less or equal its end"
+          },
+          {
+            "kind": "function",
+            "name": "is_prime",
+            "qualified_name": "intersection.is_prime",
+            "callable_visibility": "nested_helper",
+            "enclosing_public_callable": "intersection",
+            "line": 22,
+            "end_line": 30,
+            "signature": "is_prime(num)",
+            "decorators": [],
+            "docstring": ""
+          }
+        ],
+        "imports": [],
+        "evidence": "parsed_source_ast"
+      }
+    ],
+    "entry_points": [],
+    "frameworks_detected": [],
+    "evidence": "project inventory and parsed source AST"
+  },
+  "branches": [
+    {
+      "file": "solution.py",
+      "line": 35,
+      "end_line": 37,
+      "kind": "if",
+      "condition": "length > 0 and is_prime(length)",
+      "evidence": "solution.py:35 length > 0 and is_prime(length)",
+      "source_excerpt": "    if length > 0 and is_prime(length):\n        return \"YES\"",
+      "sample_evidence": "no_sample_proven",
+      "then_outcome": {
+        "kind": "return",
+        "expression": "'YES'",
+        "value": "YES",
+        "evidence": "return 'YES'"
+      },
+      "else_outcome": {
+        "kind": "return",
+        "expression": "'NO'",
+        "value": "NO",
+        "evidence": "return 'NO'"
+      },
+      "condition_samples": {},
+      "then_lines": [
+        36
+      ],
+      "else_lines": [
+        37
+      ],
+      "target": "solution.py::intersection",
+      "branch_callable": "intersection",
+      "nested_helper": false,
+      "function_signature": "intersection(interval1, interval2)",
+      "uncovered_lines": [],
+      "uncovered_true_lines": [],
+      "uncovered_false_lines": [],
+      "coverage_evidence": "not_identified_as_uncovered"
+    },
+    {
+      "file": "solution.py",
+      "line": 23,
+      "end_line": 24,
+      "kind": "if",
+      "condition": "num == 1 or num == 0",
+      "evidence": "solution.py:23 num == 1 or num == 0",
+      "source_excerpt": "        if num == 1 or num == 0:\n            return False",
+      "sample_evidence": "no_sample_proven",
+      "then_outcome": {
+        "kind": "return",
+        "expression": "False",
+        "value": false,
+        "evidence": "return False"
+      },
+      "else_outcome": {
+        "kind": "unknown",
+        "expression": "",
+        "value": null,
+        "evidence": "No direct return/raise was proven in this branch."
+      },
+      "condition_samples": {},
+      "then_lines": [
+        24
+      ],
+      "else_lines": [],
+      "target": "solution.py::intersection",
+      "branch_callable": "is_prime",
+      "nested_helper": true,
+      "function_signature": "intersection(interval1, interval2)",
+      "uncovered_lines": [],
+      "uncovered_true_lines": [],
+      "uncovered_false_lines": [],
+      "coverage_evidence": "not_identified_as_uncovered"
+    },
+    {
+      "file": "solution.py",
+      "line": 25,
+      "end_line": 26,
+      "kind": "if",
+      "condition": "num == 2",
+      "evidence": "solution.py:25 num == 2",
+      "source_excerpt": "        if num == 2:\n            return True",
+      "sample_evidence": "literal_comparison_sample",
+      "then_outcome": {
+        "kind": "return",
+        "expression": "True",
+        "value": true,
+        "evidence": "return True",
+        "value_for_sample": true
+      },
+      "else_outcome": {
+        "kind": "unknown",
+        "expression": "",
+        "value": null,
+        "evidence": "No direct return/raise was proven in this branch."
+      },
+      "condition_samples": {
+        "true": {
+          "num": 2
+        },
+        "false": {
+          "num": 3
+        }
+      },
+      "then_lines": [
+        26
+      ],
+      "else_lines": [],
+      "target": "solution.py::intersection",
+      "branch_callable": "is_prime",
+      "nested_helper": true,
+      "function_signature": "intersection(interval1, interval2)",
+      "uncovered_lines": [],
+      "uncovered_true_lines": [],
+      "uncovered_false_lines": [],
+      "coverage_evidence": "not_identified_as_uncovered"
+    },
+    {
+      "file": "solution.py",
+      "line": 28,
+      "end_line": 29,
+      "kind": "if",
+      "condition": "num % i == 0",
+      "evidence": "solution.py:28 num % i == 0",
+      "source_excerpt": "            if num%i == 0:\n                return False",
+      "sample_evidence": "literal_comparison_sample",
+      "then_outcome": {
+        "kind": "return",
+        "expression": "False",
+        "value": false,
+        "evidence": "return False"
+      },
+      "else_outcome": {
+        "kind": "unknown",
+        "expression": "",
+        "value": null,
+        "evidence": "No direct return/raise was proven in this branch."
+      },
+      "condition_samples": {},
+      "then_lines": [
+        29
+      ],
+      "else_lines": [],
+      "target": "solution.py::intersection",
+      "branch_callable": "is_prime",
+      "nested_helper": true,
+      "function_signature": "intersection(interval1, interval2)",
+      "uncovered_lines": [
+        28,
+        29
+      ],
+      "uncovered_true_lines": [
+        29
+      ],
+      "uncovered_false_lines": [],
+      "coverage_evidence": "uncovered"
+    }
+  ],
+  "imports": [],
+  "dependencies": {
+    "manifests": [],
+    "stdlib_modules": [],
+    "third_party_import_roots": []
+  },
+  "configurations": [
+    "pytest.ini"
+  ],
+  "tests": [
+    {
+      "name": "test_humaneval_initial",
+      "file": "tests/test_reference.py",
+      "line": 9,
+      "fixtures": [],
+      "evidence": "parsed_existing_pytest_ast"
+    }
+  ],
+  "fixtures": {
+    "accessible_to_generated_suite": [],
+    "module_local_not_reusable": [],
+    "inventory": []
+  },
+  "coverage_gaps": [
+    {
+      "file": "solution.py",
+      "missing_lines": [
+        27,
+        28,
+        29,
+        30
+      ],
+      "missing_branches": [
+        [
+          25,
+          27
+        ],
+        [
+          27,
+          28
+        ],
+        [
+          27,
+          30
+        ],
+        [
+          28,
+          27
+        ],
+        [
+          28,
+          29
+        ]
+      ],
+      "evidence": "coverage_json"
+    }
+  ],
+  "parse_errors": [],
+  "uncertainties": [
+    "Dynamic imports, runtime registration, plugin-provided fixtures and behavior not explicit in source are not proven by this static inventory.",
+    "Inputs synthesized for comparisons between two untyped parameters are operator-satisfying candidates, not proof of runtime parameter types."
+  ]
+}

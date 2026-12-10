@@ -1,0 +1,24 @@
+[
+  {
+    "id": "a2a040b9ac01818a",
+    "category": "ASSERTION_ERROR",
+    "priority": "high",
+    "owner": "generator",
+    "file": "tests.smarttest_generated.test_smarttest_ai_1acb12c2b9",
+    "test": "test_intersection_is_prime_edge_cases",
+    "diagnosis": "AssertionError: assert 'NO' == 'YES'",
+    "context": "AssertionError: assert 'NO' == 'YES'\n  \n  - YES\n  + NO\n@pytest.mark.smarttest_unit\n    def test_intersection_is_prime_edge_cases():\n        # Length 1 is not prime, length 2 is prime, length 0 handled above\n>       assert intersection((0, 2), (1, 2)) == \"YES\"   # length 1? actually r-l =1 -> not prime -> NO\n        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nE       AssertionError: assert 'NO' == 'YES'\nE         \nE         - YES\nE         + NO\n\ntests/smarttest_generated/test_smarttest_ai_1acb12c2b9.py:28: AssertionError",
+    "tools": [
+      "pytest/JUnit evidence",
+      "source and test inspection"
+    ],
+    "expected_action": "Repair only this generated test using the exact traceback and project test conventions, then rerun it.",
+    "action_result": "repair verified by pytest",
+    "status": "VERIFIED",
+    "attempts": 1,
+    "first_iteration": 0,
+    "last_iteration": 0,
+    "verification": "the previously failing generated test passed in the current execution",
+    "source": "execution"
+  }
+]

@@ -1,0 +1,30 @@
+{
+  "total": 1,
+  "calls": [
+    {
+      "agent": "critic",
+      "iteration": 0,
+      "timestamp": "2026-12-10T14:16:01.440829+00:00",
+      "duration_seconds": 4.095,
+      "outcome": "completed",
+      "attempt": 1,
+      "prompt_chars": 8603,
+      "response_chars": 816,
+      "max_output_tokens": 2048,
+      "output_tokens": 1476,
+      "error_type": null,
+      "error_detail": null,
+      "requested_output_tokens": 2048,
+      "effective_output_tokens": 2048,
+      "structured_output": true,
+      "provider": "openai-compatible",
+      "model": "openai/gpt-oss-120b",
+      "reasoning_effort": "medium",
+      "estimated_prompt_tokens": 2175,
+      "estimated_total_tokens": 2936,
+      "provider_attempts": 1,
+      "prompt_tokens": 2579,
+      "finish_reason": "stop"
+    }
+  ]
+}

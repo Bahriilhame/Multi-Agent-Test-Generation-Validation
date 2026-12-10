@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="2" skipped="0" tests="7" time="2.604" timestamp="2026-12-10T16:15:27.071327+00:00" hostname="1bfcdbee9fe5"><testcase classname="tests.smarttest_generated.test_smarttest_ai_9199ab3680" name="test_touching_intervals" time="0.002" /><testcase classname="tests.smarttest_generated.test_smarttest_ai_9199ab3680" name="test_prime_length_two" time="0.002" /><testcase classname="tests.smarttest_generated.test_smarttest_ai_9199ab3680" name="test_prime_length_three" time="0.002" /><testcase classname="tests.smarttest_generated.test_smarttest_ai_9199ab3680" name="test_nonprime_length_four" time="0.002" /><testcase classname="tests.smarttest_generated.test_smarttest_ai_9199ab3680" name="test_length_one_not_prime" time="0.006"><failure message="AssertionError: assert 'YES' == 'NO'&#10;  &#10;  - NO&#10;  + YES">def test_length_one_not_prime():
+        # Intersection length = 1 (not prime) → NO
+&gt;       assert intersection((0, 2), (1, 2)) == "NO"
+E       AssertionError: assert 'YES' == 'NO'
+E         
+E         - NO
+E         + YES
+
+tests/smarttest_generated/test_smarttest_ai_9199ab3680.py:22: AssertionError</failure></testcase><testcase classname="tests.smarttest_generated.test_smarttest_ai_9199ab3680" name="test_disjoint_intervals" time="0.001" /><testcase classname="tests.test_reference" name="test_humaneval_initial" time="0.002"><failure message="AssertionError: assert 'YES' == 'NO'&#10;  &#10;  - NO&#10;  + YES">def test_humaneval_initial():
+&gt;       check_initial(intersection)
+
+tests/test_reference.py:10: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+candidate = &lt;function intersection at 0x7616583be160&gt;
+
+    def check_initial(candidate):
+&gt;       assert candidate((-1, 1), (0, 4)) == "NO"
+E       AssertionError: assert 'YES' == 'NO'
+E         
+E         - NO
+E         + YES
+
+tests/test_reference.py:4: AssertionError</failure></testcase></testsuite></testsuites>

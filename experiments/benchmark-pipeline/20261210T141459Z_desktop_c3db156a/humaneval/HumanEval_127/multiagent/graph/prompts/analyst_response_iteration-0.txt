@@ -1,0 +1,187 @@
+{
+  "project_summary": "The project consists of a single public function `intersection(interval1, interval2)` in `solution.py`. It computes the closed‑interval intersection length and returns \"YES\" if that length is a prime number, otherwise \"NO\". A nested helper `is_prime` implements a naïve primality test. Existing tests cover a few typical cases but miss many branches (zero/negative length, prime length 2, composite lengths, large primes, and the early‑return paths inside `is_prime`). No external dependencies exist.",
+  "test_plan": [
+    {
+      "scenario_id": "S1",
+      "description": "Intersection length is a prime number greater than 2 (e.g., length 5).",
+      "target": "intersection",
+      "inputs": {
+        "interval1": [0, 10],
+        "interval2": [5, 10]
+      },
+      "expected_behavior": "\"YES\"",
+      "priority": "critical",
+      "evidence": "Branch `length > 0 and is_prime(length)` true path; `is_prime` loop returns True for prime 5.",
+      "category": "normal",
+      "test_type": "unit",
+      "component": "solution.intersection",
+      "dependencies": [],
+      "mocking_strategy": "none"
+    },
+    {
+      "scenario_id": "S2",
+      "description": "Intersection length is exactly 2 (the smallest even prime).",
+      "target": "intersection",
+      "inputs": {
+        "interval1": [3, 7],
+        "interval2": [5, 9]
+      },
+      "expected_behavior": "\"YES\"",
+      "priority": "high",
+      "evidence": "Covers `is_prime` branch `num == 2` returning True; also covers main true branch.",
+      "category": "boundary",
+      "test_type": "unit",
+      "component": "solution.intersection",
+      "dependencies": [],
+      "mocking_strategy": "none"
+    },
+    {
+      "scenario_id": "S3",
+      "description": "Intervals touch at a single point (length 0) – should return \"NO\".",
+      "target": "intersection",
+      "inputs": {
+        "interval1": [1, 3],
+        "interval2": [3, 5]
+      },
+      "expected_behavior": "\"NO\"",
+      "priority": "high",
+      "evidence": "Ensures `length > 0` condition is false; tests edge where r - l == 0.",
+      "category": "boundary",
+      "test_type": "unit",
+      "component": "solution.intersection",
+      "dependencies": [],
+      "mocking_strategy": "none"
+    },
+    {
+      "scenario_id": "S4",
+      "description": "No overlap (negative length) – should return \"NO\" and not call `is_prime`.",
+      "target": "intersection",
+      "inputs": {
+        "interval1": [0, 2],
+        "interval2": [5, 7]
+      },
+      "expected_behavior": "\"NO\"",
+      "priority": "medium",
+      "evidence": "Covers case where `r < l`, length negative, bypasses prime check.",
+      "category": "invalid",
+      "test_type": "unit",
+      "component": "solution.intersection",
+      "dependencies": [],
+      "mocking_strategy": "none"
+    }
+  ],
+  "modules_analysis": [
+    {
+      "module": "solution.py",
+      "public_functions": ["intersection"],
+      "nested_helpers": ["is_prime"],
+      "imports": [],
+      "docstrings": {
+        "intersection": "Determines if the length of the intersection of two closed integer intervals is a prime number. Returns \"YES\" or \"NO\"."
+      }
+    }
+  ],
+  "functions_analysis": [
+    {
+      "name": "intersection",
+      "signature": "intersection(interval1, interval2)",
+      "docstring_summary": "Computes closed‑interval intersection length and returns \"YES\" if that length is prime, else \"NO\".",
+      "behaviors": [
+        "Calculate l = max(start1, start2) and r = min(end1, end2).",
+        "length = r - l.",
+        "If length > 0 and is_prime(length) → \"YES\".",
+        "Otherwise → \"NO\"."
+      ],
+      "uncertainties": "None; behavior fully described by code and docstring."
+    },
+    {
+      "name": "is_prime",
+      "signature": "is_prime(num)",
+      "docstring_summary": "Naïve primality test used internally.",
+      "behaviors": [
+        "num in {0,1} → False",
+        "num == 2 → True",
+        "for i in range(2, num): if num % i == 0 → False",
+        "otherwise → True"
+      ],
+      "uncertainties": "None."
+    }
+  ],
+  "existing_test_analysis": [
+    {
+      "test_file": "tests/test_reference.py",
+      "covered_cases": [
+        "(-1,1) & (0,4) → NO (overlap length 1, non‑prime)",
+        "(-2,2) & (-4,0) → YES (overlap length 2, prime)",
+        "(-11,2) & (-1,-1) → NO (no overlap, length negative)",
+        "(1,2) & (3,5) → NO (no overlap)"
+      ],
+      "gaps": [
+        "Length 0 (touching intervals)",
+        "Prime lengths >2",
+        "Composite lengths >2",
+        "Edge of is_prime branches (num==0/1, loop behavior)"
+      ]
+    }
+  ],
+  "uncovered_lines": [],
+  "uncovered_branches": [
+    {
+      "file": "solution.py",
+      "line": 35,
+      "condition": "length > 0 and is_prime(length)",
+      "true_path": "covered by existing test for length 2 (YES)",
+      "false_path": "partially uncovered – cases where length <=0 not exercised beyond negative length"
+    },
+    {
+      "file": "solution.py",
+      "line": 23,
+      "condition": "num == 1 or num == 0",
+      "true_path": "uncovered – no test where length is 0 or 1 triggers this branch",
+      "false_path": "covered by existing tests where length >=2"
+    },
+    {
+      "file": "solution.py",
+      "line": 25,
+      "condition": "num == 2",
+      "true_path": "covered by existing test (-2,2)&(-4,0)",
+      "false_path": "uncovered – prime numbers >2"
+    },
+    {
+      "file": "solution.py",
+      "line": 28,
+      "condition": "num % i == 0",
+      "true_path": "uncovered – need composite length >2",
+      "false_path": "partially covered"
+    }
+  ],
+  "edge_cases": [
+    {
+      "case": "Touching intervals (length 0)",
+      "inputs": {"interval1": [1,3], "interval2": [3,5]},
+      "expected": "\"NO\""
+    },
+    {
+      "case": "Large prime length (e.g., 13)",
+      "inputs": {"interval1": [0,20], "interval2": [7,20]},
+      "expected": "\"YES\""
+    }
+  ],
+  "exception_scenarios": [],
+  "testing_priorities": [
+    "Critical: verify true branch for prime lengths >2.",
+    "High: boundary lengths 0 and 2.",
+    "Medium: negative/zero length handling."
+  ],
+  "recommended_test_cases": [
+    "S1 – prime length 5 (normal case).",
+    "S2 – length 2 (boundary prime).",
+    "S3 – length 0 (touching intervals).",
+    "S4 – no overlap (negative length)."
+  ],
+  "dependencies_and_constraints": {
+    "external_dependencies": [],
+    "runtime_constraints": "Pure Python, no I/O, deterministic.",
+    "mocking_allowed": "None required; function is pure."
+  }
+}

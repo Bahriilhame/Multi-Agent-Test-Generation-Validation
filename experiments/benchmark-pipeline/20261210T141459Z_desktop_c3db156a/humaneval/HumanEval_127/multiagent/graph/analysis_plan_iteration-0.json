@@ -1,0 +1,104 @@
+{
+  "project_summary": "project: static AST and pytest/coverage evidence; no behavioral guarantee beyond supplied source.",
+  "modules_analysis": [
+    {
+      "path": "solution.py",
+      "imports": [],
+      "classes": [],
+      "public_functions": [
+        {
+          "name": "intersection",
+          "line": 2,
+          "args": [
+            "interval1",
+            "interval2"
+          ],
+          "docstring": "You are given two intervals,\nwhere each interval is a pair of integers. For example, interval = (start, end) = (1, 2).\nThe given intervals are closed which means that the interval (start, end)\nincludes both start and end.\nFor each given interval, it is assumed that its start is less or equal its end"
+        },
+        {
+          "name": "is_prime",
+          "line": 22,
+          "args": [
+            "num"
+          ],
+          "docstring": ""
+        }
+      ]
+    }
+  ],
+  "functions_analysis": [
+    {
+      "module": "solution.py",
+      "name": "intersection",
+      "line": 2,
+      "args": [
+        "interval1",
+        "interval2"
+      ],
+      "docstring": "You are given two intervals,\nwhere each interval is a pair of integers. For example, interval = (start, end) = (1, 2).\nThe given intervals are closed which means that the interval (start, end)\nincludes both start and end.\nFor each given interval, it is assumed that its start is less or equal its end"
+    },
+    {
+      "module": "solution.py",
+      "name": "is_prime",
+      "line": 22,
+      "args": [
+        "num"
+      ],
+      "docstring": ""
+    }
+  ],
+  "existing_test_analysis": "1 existing test file(s); baseline collected 0 test(s).",
+  "uncovered_lines": [],
+  "uncovered_branches": [],
+  "edge_cases": [
+    "Boundary and invalid inputs only when guarded or described by source."
+  ],
+  "exception_scenarios": [
+    "Check exceptions only where the source raises or documents them."
+  ],
+  "testing_priorities": [
+    "solution.py::intersection: Exercise the visible contract of intersection and assert its observable result."
+  ],
+  "test_plan": [
+    {
+      "scenario_id": "ast-1",
+      "description": "Exercise the visible contract of intersection and assert its observable result.",
+      "target": "solution.py::intersection",
+      "inputs": "Parameters: interval1, interval2; derive values from the function body and callers.",
+      "expected_behavior": "The source exposes this callable, but no concrete oracle was derived. Inspect its body and existing tests; do not invent expected values.",
+      "priority": "medium",
+      "evidence": "You are given two intervals,\nwhere each interval is a pair of integers. For example, interval = (start, end) = (1, 2).\nThe given intervals are closed which mean",
+      "category": "branch",
+      "test_type": "unit",
+      "component": "solution.py::intersection",
+      "dependencies": [],
+      "mocking_strategy": "No mock by default; isolate only external boundaries.",
+      "coverage_evidence": {},
+      "oracle_confidence": "uncertain"
+    }
+  ],
+  "recommended_test_cases": [
+    {
+      "scenario_id": "ast-1",
+      "description": "Exercise the visible contract of intersection and assert its observable result.",
+      "target": "solution.py::intersection",
+      "inputs": "Parameters: interval1, interval2; derive values from the function body and callers.",
+      "expected_behavior": "The source exposes this callable, but no concrete oracle was derived. Inspect its body and existing tests; do not invent expected values.",
+      "priority": "medium",
+      "evidence": "You are given two intervals,\nwhere each interval is a pair of integers. For example, interval = (start, end) = (1, 2).\nThe given intervals are closed which mean",
+      "category": "branch",
+      "test_type": "unit",
+      "component": "solution.py::intersection",
+      "dependencies": [],
+      "mocking_strategy": "No mock by default; isolate only external boundaries.",
+      "coverage_evidence": {},
+      "oracle_confidence": "uncertain"
+    }
+  ],
+  "dependencies_and_constraints": [
+    "baseline_collected=0",
+    "coverage_available=False"
+  ],
+  "validation_warnings": [],
+  "unimplemented_functions": []
+}

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="1" skipped="0" tests="7" time="0.969" timestamp="2026-12-10T16:15:47.645539+00:00" hostname="80748bf6b5b3"><testcase classname="tests.smarttest_generated.test_smarttest_ai_dcb6b1258d" name="test_touching_intervals" time="0.002" /><testcase classname="tests.smarttest_generated.test_smarttest_ai_dcb6b1258d" name="test_prime_length_two" time="0.001" /><testcase classname="tests.smarttest_generated.test_smarttest_ai_dcb6b1258d" name="test_prime_length_three" time="0.001" /><testcase classname="tests.smarttest_generated.test_smarttest_ai_dcb6b1258d" name="test_nonprime_length_four" time="0.005"><failure message="AssertionError: assert 'YES' == 'NO'&#10;  &#10;  - NO&#10;  + YES">def test_nonprime_length_four():
+        # Intersection length = 4 (composite) → NO
+&gt;       assert intersection((0, 5), (1, 5)) == "NO"
+E       AssertionError: assert 'YES' == 'NO'
+E         
+E         - NO
+E         + YES
+
+tests/smarttest_generated/test_smarttest_ai_dcb6b1258d.py:18: AssertionError</failure></testcase><testcase classname="tests.smarttest_generated.test_smarttest_ai_dcb6b1258d" name="test_length_one_not_prime" time="0.001" /><testcase classname="tests.smarttest_generated.test_smarttest_ai_dcb6b1258d" name="test_disjoint_intervals" time="0.002" /><testcase classname="tests.test_reference" name="test_humaneval_initial" time="0.001" /></testsuite></testsuites>

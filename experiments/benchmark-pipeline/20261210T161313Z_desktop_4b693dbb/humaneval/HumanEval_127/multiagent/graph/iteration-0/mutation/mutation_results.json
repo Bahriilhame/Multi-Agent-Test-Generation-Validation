@@ -1,0 +1,73 @@
+{
+  "status": "completed",
+  "mutants_generated": 3,
+  "mutants_executed": 3,
+  "killed": 3,
+  "survived": 0,
+  "timeouts": 0,
+  "mutation_score": 100.0,
+  "mutants": [
+    {
+      "id": "M001",
+      "file": "solution.py",
+      "mutation": [
+        "Eq",
+        23,
+        "compare:0"
+      ],
+      "status": "killed",
+      "failed_tests": [
+        "test_intersection_is_prime_edge_cases",
+        "test_intersection_prime_length_yes"
+      ],
+      "baseline_status": "killed",
+      "incremental_status": "baseline_already_killed",
+      "failure_details": "================ FAILURES ================\n______________________ test_intersection_prime_length_yes ______________________\n\n    @pytest.mark.smarttest_unit\n    def test_intersection_prime_length_yes():\n>       assert intersection((0, 5), (3, 5)) == 'YES'\nE       AssertionError: assert 'NO' == 'YES'\nE         \nE         - YES\nE         + NO\n\ntests/smarttest_generated/test_smarttest_ai_56f01690e5.py:6: AssertionError\n____________________ test_intersection_is_prime_edge_cases _____________________\n\n    @pytest.mark.smarttest_unit\n    def test_intersection_is_prime_edge_cases():\n        \"\"\"\n        Verify behavior for edge‑case intersection lengths:\n        - Length 0 (no overlap) should return \"NO\".\n        - Length 1 (not prime) should return \"NO\".\n        - Length 2 (prime) should return \"YES\".\n        \"\"\"\n        assert intersection((0, 1), (2, 3)) == 'NO'\n>       assert intersection((0, 2), (1, 2)) == 'NO'\nE       AssertionError: assert 'YES' == 'NO'\nE         \nE         - NO\nE         + YES\n\ntests/smarttest_generated/test_smarttest_ai_56f01690e5.py:26: AssertionError\n____________________________ test_humaneval_initial ____________________________\n\n    def test_humaneval_initial(",
+      "execution_status": "completed_with_failures",
+      "collected": 5
+    },
+    {
+      "id": "M002",
+      "file": "solution.py",
+      "mutation": [
+        "Constant",
+        24,
+        "literal"
+      ],
+      "status": "killed",
+      "failed_tests": [
+        "test_intersection_is_prime_edge_cases"
+      ],
+      "baseline_status": "killed",
+      "incremental_status": "baseline_already_killed",
+      "failure_details": "================ FAILURES ================\n____________________ test_intersection_is_prime_edge_cases _____________________\n\n    @pytest.mark.smarttest_unit\n    def test_intersection_is_prime_edge_cases():\n        \"\"\"\n        Verify behavior for edge‑case intersection lengths:\n        - Length 0 (no overlap) should return \"NO\".\n        - Length 1 (not prime) should return \"NO\".\n        - Length 2 (prime) should return \"YES\".\n        \"\"\"\n        assert intersection((0, 1), (2, 3)) == 'NO'\n>       assert intersection((0, 2), (1, 2)) == 'NO'\nE       AssertionError: assert 'YES' == 'NO'\nE         \nE         - NO\nE         + YES\n\ntests/smarttest_generated/test_smarttest_ai_3f185a9179.py:26: AssertionError\n____________________________ test_humaneval_initial ____________________________\n\n    def test_humaneval_initial():\n>       check_initial(intersection)\n\ntests/test_reference.py:10: \n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ \n\ncandidate = <function intersection at 0x7c140ac9e160>\n\n    def check_initial(candidate):\n>       assert candidate((-1, 1), (0, 4)) == \"NO\"\nE       AssertionError: assert 'YES' == 'NO'\nE         \nE         - NO\nE         + YES\n",
+      "execution_status": "completed_with_failures",
+      "collected": 5
+    },
+    {
+      "id": "M003",
+      "file": "solution.py",
+      "mutation": [
+        "Mod",
+        28,
+        "operator"
+      ],
+      "status": "killed",
+      "failed_tests": [
+        "test_intersection_nonprime_length_no"
+      ],
+      "baseline_status": "survived",
+      "incremental_status": "killed",
+      "failure_details": "================ FAILURES ================\n_____________________ test_intersection_nonprime_length_no _____________________\n\n    @pytest.mark.smarttest_unit\n    def test_intersection_nonprime_length_no():\n>       assert intersection((1, 7), (3, 7)) == 'NO'\nE       AssertionError: assert 'YES' == 'NO'\nE         \nE         - NO\nE         + YES\n\ntests/smarttest_generated/test_smarttest_ai_bfbeff6045.py:10: AssertionError\n--------------- generated xml file: /tmp/test-results/pytest.xml ---------------",
+      "execution_status": "completed_with_failures",
+      "collected": 5
+    }
+  ],
+  "baseline_comparison": "same mutated source, reference suite alone vs reference plus generated suite",
+  "incremental_mutants_executed": 1,
+  "incremental_killed": 1,
+  "incremental_survived": 0,
+  "baseline_already_killed": 2,
+  "incremental_mutation_score": 100.0,
+  "duration_seconds": 94.809
+}

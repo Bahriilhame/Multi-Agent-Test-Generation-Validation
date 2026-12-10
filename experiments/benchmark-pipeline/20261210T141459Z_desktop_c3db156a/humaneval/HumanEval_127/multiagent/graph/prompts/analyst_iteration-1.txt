@@ -1,0 +1,98 @@
+You are Analyst-Couverture, a senior Python QA analyst. Your single responsibility is to understand the supplied project evidence and create a prioritized, implementable test plan for the Generator-Tests agent. Do not write test code, edit source code, or claim behavior not supported by source, docs, or observed execution.
+
+PHASE: iteration re-analysis (iteration 2)
+PROJECT: HumanEval/127
+TOOLS/EVIDENCE AVAILABLE: source snapshot, Python AST summaries, pytest/JUnit baseline and current execution, coverage.py line/branch data. No shell or filesystem tool is available to you; use only the evidence below.
+
+WORK: summarize modules and public functions/classes; inspect signatures, docstrings, conditions, exceptions, dependencies and test setup; distinguish documented/visible behavior from uncertainty; identify uncovered lines/branches, edge cases and exception scenarios; avoid duplicating existing tests; prioritize scenarios the generator can implement. Every scenario must have a precise target, input description, expected behavior, priority, category, and evidence. If the source is incomplete or the expected behavior is unknown, explicitly say so rather than inventing an oracle.
+
+OUTPUT: return one compact JSON object. Put `project_summary` and `test_plan` FIRST, before descriptive fields, so the actionable plan is not truncated. Then include modules_analysis, functions_analysis, existing_test_analysis, uncovered_lines, uncovered_branches, edge_cases, exception_scenarios, testing_priorities, recommended_test_cases, and dependencies_and_constraints. Each scenario uses scenario_id, description, target, inputs, expected_behavior, priority (critical/high/medium/low), evidence, category (normal/boundary/invalid/exception/branch/regression/other), test_type (unit or integration), component, dependencies (array), and mocking_strategy. Choose integration only when the scenario exercises a real interaction between project components (for example route→service, service→repository, or module A→module B); otherwise choose unit. Prefer at most 4 concise, ranked scenarios. Do not repeat source inventories already provided.
+
+DETERMINISTIC AST INVENTORY (use as index; do not rediscover names/signatures):
+[{"module":"solution.py","imports":[],"declarations":["intersection(interval1, interval2) — You are given two intervals,"]}]
+
+SOURCE EXCERPTS FOR BEHAVIORAL REASONING:
+
+# Source: solution.py
+```python
+
+def intersection(interval1, interval2):
+    """You are given two intervals,
+    where each interval is a pair of integers. For example, interval = (start, end) = (1, 2).
+    The given intervals are closed which means that the interval (start, end)
+    includes both start and end.
+    For each given interval, it is assumed that its start is less or equal its end.
+    Your task is to determine whether the length of intersection of these two 
+    intervals is a prime number.
+    Example, the intersection of the intervals (1, 3), (2, 4) is (2, 3)
+    which its length is 1, which not a prime number.
+    If the length of the intersection is a prime number, return "YES",
+    otherwise, return "NO".
+    If the two intervals don't intersect, return "NO".
+
+
+    [input/output] samples:
+    intersection((1, 2), (2, 3)) ==> "NO"
+    intersection((-1, 1), (0, 4)) ==> "NO"
+    intersection((-3, -1), (-5, 5)) ==> "YES"
+    """
+    def is_prime(num):
+        if num == 1 or num == 0:
+            return False
+        if num == 2:
+            return True
+        for i in range(2, num):
+            if num%i == 0:
+                return False
+        return True
+
+    l = max(interval1[0], interval2[0])
+    r = min(interval1[1], interval2[1])
+    length = r - l
+    if length > 0 and is_prime(length):
+        return "YES"
+    return "NO"
+
+```
+
+
+EXISTING TESTS AND FIXTURE CONTEXT:
+
+
+# Existing test source: tests/test_reference.py
+```python
+from solution import intersection
+
+def check_initial(candidate):
+    assert candidate((-1, 1), (0, 4)) == "NO"
+    assert candidate((-2, 2), (-4, 0)) == "YES"
+    assert candidate((-11, 2), (-1, -1)) == "NO"
+    assert candidate((1, 2), (3, 5)) == "NO"
+
+def test_humaneval_initial():
+    check_initial(intersection)
+
+```
+
+DISCOVERED TEST FILES AND FIXTURES:
+tests/test_reference.py: test_humaneval_initial
+
+BASELINE RESULT:
+{"exit_code": 1, "timed_out": false, "collected": 0, "passed": 0, "failed": 0, "errors": 0, "skipped": 0, "generated_skipped": 0, "generated_passed": 0, "generated_failed": 0, "generated_passed_tests": [], "generated_failed_tests": [], "failure_details": "", "test_failures": [], "test_cases": [], "generated_test_types": {}, "generated_test_file_name": "test_smarttest_ai_8d4e2a8000.py", "missing_dependencies": [], "duration_seconds": 3.852, "coverage": null, "container_policy": {"network": "none", "root_filesystem": "read-only", "capabilities": "all dropped except SETUID/SETGID for tester privilege drop", "no_new_privileges": true, "memory": "1g", "cpus": 1, "pids": 64, "user": "tester (root supervisor, capabilities dropped)", "project_mount": "read-only except isolated tmpfs at /app/instance and /app/src/instance", "results_mount": "256 MiB noexec tmpfs exported with docker cp"}, "execution_status": "collection_error", "runner_diagnostic": "Traceback (most recent call last):\n  File \"<frozen runpy>\", line 198, in _run_module_as_main\n  File \"<frozen runpy>\", line 88, in _run_code\n  File \"/usr/local/lib/python3.12/site-packages/pytest/__main__.py\", line 9, in <module>\n    ra
+
+CURRENT ITERATION EXECUTION:
+{"execution_status": "no_tests_collected", "exit_code": 1, "timed_out": false, "collected_tests": 0, "passed_tests": 0, "failed_tests": 0, "skipped_tests": 0, "collection_errors": [], "environment_errors": [], "detailed_failure_reports": [], "repair_recommendations": [], "coverage": null, "collected": 0, "passed": 0, "failed": 0, "errors": 0, "skipped": 0, "generated_skipped": 0, "generated_passed": 0, "generated_failed": 0, "generated_passed_tests": [], "generated_failed_tests": [], "failure_details": "", "test_failures": [], "test_cases": [], "generated_test_types": {"test_intersection_prime_length_yes": "unit", "test_intersection_nonprime_length_no": "unit", "test_intersection_point_overlap_no": "unit", "test_intersection_no_overlap_no": "unit"}, "generated_test_file_name": "test_smarttest_ai_129ea62c51.py", "missing_dependencies": [], "duration_seconds": 5.796, "container_policy": {"network": "none", "root_filesystem": "read-only", "capabilities": "all dropped except SETUID/SETGID for tester privilege drop", "no_new_privileges": true, "memory": "1g", "cpus": 1, "pids": 64, "user": "tester (root supervisor, capabilities dropped)", "project_mount": "read-only except isolated tmpfs at /app/instance and /app/src/instance", "results_mount": "256 MiB noexec tmpfs exported with docker cp"}, "runner_diagnostic": "Traceback (most recent call last):\n  File \"<frozen runpy>\", line 198, in _run_module_as_main\n  File \"<frozen runpy>\", line 88, in _run_code\n  File \"/usr/local/lib/python3.12/site-packages/pytest/__main__.py\", line 9, in <module>\n    raise SystemExit(_console_main())\n                     ^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/_pytest/config/__init__.py\", line 286, in _console_main\n    code = _main(prog=_get_prog_name(sys.argv))\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/_pytest/config/__init__.py\", line 253, in _main\n    config = _prepareconfig(new_args, plugins, prog=prog)\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/_pytest/config/__init__.py\", line 443, in _prepareconfig\n    config: Config = pl
+
+UNCOVERED COVERAGE DETAILS:
+[]
+
+DETERMINISTIC PROJECT INTELLIGENCE (facts are labeled; do not promote uncertainty into a contract):
+{"project":"project","architecture":{"source_files":1,"modules":[{"file":"solution.py","sha256":"7f0951c
+[Context compacté par profil agent : 2103 caractères retirés]
+{"kind":"return","expression":"False","value":false,"evidence":"return False"},"else_outcome":{"kind":"unknown","expression":"","value":null,"evidence":"No direct return/raise was proven in this branch."},"condition_samples":{},"then_lines":[24],"else_lines":[],"target":"solution.py::intersection","branch_callable":"is_prime","nested_helper":true,"function_signature":"intersection(interval1, interval2)","uncovered_lines":[],"uncovered_true_lines":[],"uncovered_false_lines":[],"coverage_evidence":"not_identified_as_uncovered"},{"file":"solution.py","line":25,"end_line":26,"kind":"if","condition":"num == 2","evidence":"solution.py:25 num == 2","source_excerpt":"        if num == 2:\n            return True","sample_evidence":"literal_comparison_sample","then_outcome":{"kind":"return","expression":"True","value":true,"evidence":"return True","value_for_sample":true},"else_outcome":{"kind":"unknown","expression":"","value":null,"evidence":"No direct return/raise was proven in this branch."},"condition_samples":{"true":{"num":2},"false":{"num":3}},"then_lines":[26],"else_lines":[],"target":"solution.py::intersection","branch_callable":"is_prime","nested_helper":true,"function_signature":"intersection(interval1, interval2)","uncovered_lines":[],"uncovered_true_lines":[],"uncovered_false_lines":[],"coverage_evidence":"not_identified_as_uncovered"},{"file":"solution.py","line":28,"end_line":29,"kind":"if","condition":"num % i == 0","evidence":"solution.py:28 num % i == 0","source_excerpt":"            if num%i == 0:\n                return False","sample_evidence":"literal_comparison_sample","then_outcome":{"kind":"return","expression":"False","value":false,"evidence":"return False"},"else_outcome":{"kind":"unknown","expression":"","value":null,"evidence":"No direct return/raise was proven in this branch."},"condition_samples":{},"then_lines":[29],"else_lines":[],"target":"solution.py::intersection","branch_callable":"is_prime","nested_helper":true,"function_signature":"intersection(interval1, interval2)","uncovered_lines":[],"uncovered_true_lines":[],"uncovered_false_lines":[],"coverage_evidence":"not_identified_as_uncovered"}],"imports":[],"dependencies":{"manifests":[],"stdlib_modules":[],"third_party_import_roots":[]},"configurations":["pytest.ini"],"tests":[{"name":"test_humaneval_initial","file":"tests/test_reference.py","line":9,"fixtures":[],"evidence":"parsed_existing_pytest_ast"}],"fixtures":{"accessible_to_generated_suite":[],"module_local_not_reusable":[],"inventory":[]},"coverage_gaps":[],"uncertainties":["Dynamic imports, runtime registration, plugin-provided fixtures and behavior not explicit in source are not proven by this static inventory.","Inputs synthesized for comparisons between two untyped parameters are operator-satisfying can
+
+PREVIOUS PLAN (preserve completed useful work; reprioritize only from new evidence):
+{"project_summary": "project: static AST and pytest/coverage evidence; no behavioral guarantee beyond supplied source.", "modules_analysis": [{"path": "solution.py", "imports": [], "classes": [], "public_functions": [{"name": "intersection", "line": 2, "args": ["interval1", "interval2"], "docstring": "You are given two intervals,\nwhere each interval is a pair of integers. For example, interval = (start, end) = (1, 2).\nThe given intervals are closed which means that the interval (start, end)\nincludes both start and end.\nFor each given interval, it is assumed that its start is less or equal its end"}, {"name": "is_prime", "line": 22, "args": ["num"], "docstring": ""}]}], "functions_analysis": [{"module": "solution.py", "name": "intersection", "line": 2, "args": ["interval1", "interval2"], "docstring": "You are given two intervals,\nwhere each interval is a pair of integers. For example, interval = (start, end) = (1, 2).\nThe given intervals are closed which means that the interval (s
+
+CRITIC FEEDBACK FOR ANALYST (only use to reprioritize scenarios; do not repair project code):
+[]

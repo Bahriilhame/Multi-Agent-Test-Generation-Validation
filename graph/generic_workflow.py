@@ -103,7 +103,19 @@ def _safe(node):
 def _after(state):
     # Full baseline coverage is not a reason to skip the generated-test
     # execution/critic/repair cycle. It only satisfies the coverage objective.
-    return "finalize" if state.get("run_error") else "generator"
+    if state.get("run_error"):
+        return "finalize"
+    baseline = state.get("baseline_results") or {}
+    blocked = baseline.get("execution_status") in {"environment_error", "timeout", "runner_error", "collection_error"}
+    existing_files = int(baseline.get("project_test_files_detected", 0) or 0)
+    blocked = blocked or (baseline.get("execution_status") == "no_tests_collected" and existing_files > 0)
+    if blocked:
+        _record_stop_reason(
+            state, baseline.get("execution_status", "baseline_collection_error"),
+            "The baseline could not produce reliable pytest evidence although existing test modules are present; stopped before Analyst/Generator/Critic LLM calls.",
+        )
+        return "finalize"
+    return "generator"
 
 
 def _after_analyst(state):
@@ -137,6 +149,13 @@ def _retry_or_finish(state):
     if execution.get("execution_status") in {"environment_error", "timeout", "runner_error"}:
         _record_stop_reason(state, execution.get("execution_status"), "Pytest did not produce reliable behavioral evidence because the Docker runner or environment failed.")
         return "finalize"
+    if (execution.get("execution_status") == "collection_error"
+            and not execution.get("repairable_generated_collection")):
+        _record_stop_reason(state, "collection_error", "Pytest collection failed without a confirmed error isolated to the generated module; no LLM repair is justified.")
+        return "finalize"
+    if execution.get("execution_status") == "no_tests_collected":
+        _record_stop_reason(state, "no_tests_collected", "Pytest collected no tests; no repair is routed without a concrete generated-test collection error or execution proof.")
+        return "finalize"
     max_calls = int(state.get("max_llm_calls", max(8, int(state.get("max_iterations", 2)) * 8)))
     has_generator_work = bool(
         state.get("actionable_generator_targets")
@@ -161,9 +180,9 @@ def _retry_or_finish(state):
         _record_stop_reason(state, "critic_uncertainty_without_repair_target",
                             "Critic evidence or score rationale is uncertain, and no grounded test, mutation, execution or coverage repair target remains. Preserve the candidate for explicit review instead of generating again.")
         return "finalize"
-    if not has_generator_work and state.get("best_candidate"):
+    if not has_generator_work:
         _record_stop_reason(state, "no_actionable_objective",
-                            "No failing generated test, grounded Critic repair, uncovered measurable branch, or surviving mutant targets the current candidate; stop without another generation.")
+                            "No failing generated test, grounded Critic repair, uncovered measurable branch, or surviving mutant justifies another generation; preserve the current/best candidate and stop.")
         return "finalize"
     if int(state.get("llm_calls", 0)) >= max_calls:
         return "finalize"

@@ -1,0 +1,124 @@
+{
+  "run_id": "20261210T161313Z_desktop_4b693dbb",
+  "benchmarks": "humaneval",
+  "selected_ids": {
+    "humaneval": [
+      "HumanEval/127"
+    ]
+  },
+  "swe_split": "test",
+  "swe_environment": "official",
+  "protocol_version": 5,
+  "shared_evaluator": "post-hoc Critique-Pertinence; same prompt/schema/evidence validator and thresholds for direct and multiagent candidates",
+  "metric_version": "2.0",
+  "coverage_metric_definition": "line=Coverage.py percent_statements_covered; branch=percent_branches_covered; combined=percent_covered (statements+branches)",
+  "mutation_metric": "Global score counts all executed mutants; incremental score counts only mutants surviving reference tests and killed by candidate tests, with each denominator reported separately.",
+  "seed": 42,
+  "model": "openai/gpt-oss-120b",
+  "docker_image": "smarttest-runner:latest",
+  "strategies": [
+    "reference",
+    "direct",
+    "multiagent"
+  ],
+  "ollama_runtime": {
+    "provider": "openai-compatible",
+    "base_url": "https://api.groq.com/openai/v1",
+    "temperature": 0.0,
+    "top_p": null,
+    "num_ctx": 4096,
+    "num_thread": 4,
+    "keep_alive": "30m",
+    "timeout_seconds": 600.0,
+    "agent_providers": {
+      "analyst": "openai-compatible",
+      "analyst_repair": "openai-compatible",
+      "generator": "openai-compatible",
+      "generator_repair": "openai-compatible",
+      "critic": "openai-compatible",
+      "critic_json_repair": "openai-compatible"
+    }
+  },
+  "iterations": 2,
+  "llm_budget": 6,
+  "generation_token_budget": 750,
+  "suite_profile": "partial",
+  "agent_profiles": {
+    "analyst": {
+      "provider": "openai-compatible",
+      "model": "openai/gpt-oss-120b",
+      "base_url": "https://api.groq.com/openai/v1",
+      "api_key_env": "SMARTTEST_DESKTOP_API_KEY",
+      "api_key_ref": "desktop-default",
+      "temperature": 0,
+      "timeout_seconds": 180,
+      "max_output_tokens": 2048,
+      "reasoning_effort": "low"
+    },
+    "analyst_repair": {
+      "provider": "openai-compatible",
+      "model": "openai/gpt-oss-120b",
+      "base_url": "https://api.groq.com/openai/v1",
+      "api_key_env": "SMARTTEST_DESKTOP_API_KEY",
+      "api_key_ref": "desktop-default",
+      "temperature": 0,
+      "timeout_seconds": 180,
+      "max_output_tokens": 250
+    },
+    "generator": {
+      "provider": "openai-compatible",
+      "model": "openai/gpt-oss-120b",
+      "base_url": "https://api.groq.com/openai/v1",
+      "api_key_env": "SMARTTEST_DESKTOP_API_KEY",
+      "api_key_ref": "desktop-default",
+      "temperature": 0,
+      "timeout_seconds": 300,
+      "max_output_tokens": 2048,
+      "reasoning_effort": "low"
+    },
+    "generator_repair": {
+      "provider": "openai-compatible",
+      "model": "openai/gpt-oss-120b",
+      "base_url": "https://api.groq.com/openai/v1",
+      "api_key_env": "SMARTTEST_DESKTOP_API_KEY",
+      "api_key_ref": "desktop-default",
+      "temperature": 0,
+      "timeout_seconds": 240,
+      "max_output_tokens": 2048,
+      "reasoning_effort": "low"
+    },
+    "critic": {
+      "provider": "openai-compatible",
+      "model": "openai/gpt-oss-120b",
+      "base_url": "https://api.groq.com/openai/v1",
+      "api_key_env": "SMARTTEST_DESKTOP_API_KEY",
+      "api_key_ref": "desktop-default",
+      "temperature": 0,
+      "timeout_seconds": 240,
+      "max_output_tokens": 2048,
+      "reasoning_effort": "medium"
+    },
+    "critic_json_repair": {
+      "provider": "openai-compatible",
+      "model": "openai/gpt-oss-120b",
+      "base_url": "https://api.groq.com/openai/v1",
+      "api_key_env": "SMARTTEST_DESKTOP_API_KEY",
+      "api_key_ref": "desktop-default",
+      "temperature": 0,
+      "timeout_seconds": 180,
+      "max_output_tokens": 250
+    }
+  },
+  "tool_first_enabled": true,
+  "timeout_seconds": 180,
+  "quality_threshold": 70.0,
+  "created_at": "2026-12-10T16:13:22.388637+00:00",
+  "protocol": "same official task IDs and agent-visible partial suite; reference vs one-shot direct vs LangGraph; all candidates receive the same post-hoc Critique-Pertinence evaluator at the configured quality threshold; evaluator-only holdout is a partition of public official checks and is not an independent private oracle; metrics are not official benchmark scores",
+  "status": "completed",
+  "resumed_at": "2026-12-10T16:13:22.388637+00:00",
+  "dataset_fingerprints": {
+    "humaneval": "b796127e635a67f93fb35c04f4cb03cf06f38c8072ee7cee8833d7bee06979ef"
+  },
+  "finished_at": "2026-12-10T16:20:07.241731+00:00",
+  "errors": []
+}

@@ -104,6 +104,27 @@ def _test_pass_metrics(execution: dict[str, Any] | None, *, generated_only: bool
             "test_success_rate_percent": round(100 * passed / total, 2) if total else None}
 
 
+def _execution_outcome(execution: dict[str, Any] | None) -> str:
+    value = execution or {}
+    if value.get("execution_status") in {"environment_error", "timeout", "runner_error", "collection_error", "no_tests_collected"}:
+        return "unavailable"
+    if value.get("collected") == 0:
+        return "unavailable"
+    return "passed" if value.get("exit_code") == 0 else "failed"
+
+
+def _execution_passed(execution: dict[str, Any] | None) -> bool | None:
+    outcome = _execution_outcome(execution)
+    return None if outcome == "unavailable" else outcome == "passed"
+
+
+def _execution_unavailable_reason(execution: dict[str, Any] | None) -> str | None:
+    value = execution or {}
+    if _execution_outcome(value) != "unavailable":
+        return None
+    return str(value.get("runner_diagnostic") or value.get("execution_status") or "no tests were collected")[:1200]
+
+
 def _safe_id(value: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", value)
     if not cleaned or cleaned in {".", ".."}:
@@ -250,6 +271,39 @@ def _common_critic(
     from agents.generic_pipeline import critic_node
 
     baseline = baseline or {}
+    execution = execution or {}
+    execution_blocked = execution.get("execution_status") in {
+        "environment_error", "timeout", "runner_error", "collection_error", "no_tests_collected",
+    }
+    generated_executed = int(execution.get("generated_passed", 0) or 0) + int(execution.get("generated_failed", 0) or 0)
+    if execution_blocked or generated_executed == 0:
+        reason = str(
+            execution.get("runner_diagnostic")
+            or execution.get("execution_status")
+            or "No generated test has valid pytest execution evidence."
+        )[:1200]
+        result = {
+            "score": None, "reported_score": None, "technical_score": None,
+            "heuristic_score": None, "global_score": None, "semantic_score": None,
+            "assessment_status": "not_evaluated_no_valid_suite", "accepted": False,
+            "semantic_refuted_issues": [], "semantic_unsupported_issues": [],
+            "issues": [], "feedback": [reason],
+            "method": "Common Critic skipped because no valid generated-test execution evidence exists.",
+        }
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "evaluation.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        return {
+            "status": "not_evaluated", "assessment_status": result["assessment_status"],
+            "technical_score": None, "semantic_score": None, "global_score": None,
+            "score": None, "accepted": False, "critic": result,
+            "provider_suspension": None, "llm_calls": 0,
+            "tokens": {"prompt": 0, "output": 0}, "provider_retries": 0,
+            "provider_retry_wait_seconds": 0.0, "provider_attempts": 0,
+            "provider_quota_waits": 0, "provider_quota_wait_seconds": 0.0,
+            "llm_duration_seconds": 0.0, "llm_active_seconds": 0.0,
+            "evaluator": "same post-hoc Critique-Pertinence node; skipped because pytest evidence is unavailable",
+            "reason": reason,
+        }
     base_line, base_branch = _coverage(baseline)
     line, branch = _coverage(execution)
     state = {
@@ -1078,10 +1132,13 @@ def run(args: argparse.Namespace) -> int:
                         holdout_execution = run_in_docker(
                             holdout_project, folder / "evaluator_holdout" / strategy / "pytest",
                             record["generated_tests"], image=image, timeout_seconds=args.timeout,
+                            deduplicate_against_project_tests=False,
                         )
                         record["evaluator_holdout"] = {
                             "hidden_reference_checks": suite_split["holdout_checks"],
-                            "passed": holdout_execution.get("exit_code") == 0,
+                            "status": _execution_outcome(holdout_execution),
+                            "passed": _execution_passed(holdout_execution),
+                            "unavailable_reason": _execution_unavailable_reason(holdout_execution),
                             "execution": holdout_execution,
                             "agent_visible": False,
                         }
@@ -1089,7 +1146,14 @@ def run(args: argparse.Namespace) -> int:
                         holdout_project = folder / "evaluator_holdout" / "reference" / "project"
                         _write_case(holdout_project, source, holdout_reference)
                         holdout_execution = run_in_docker(holdout_project, folder / "evaluator_holdout" / "reference" / "pytest", "", image=image, timeout_seconds=args.timeout)
-                        record["evaluator_holdout"] = {"hidden_reference_checks": suite_split["holdout_checks"], "passed": holdout_execution.get("exit_code") == 0, "execution": holdout_execution, "agent_visible": False}
+                        record["evaluator_holdout"] = {
+                            "hidden_reference_checks": suite_split["holdout_checks"],
+                            "status": _execution_outcome(holdout_execution),
+                            "passed": _execution_passed(holdout_execution),
+                            "unavailable_reason": _execution_unavailable_reason(holdout_execution),
+                            "execution": holdout_execution,
+                            "agent_visible": False,
+                        }
                     result["strategies"][strategy] = record
                     provider_suspension = _provider_suspension(record)
                     if provider_suspension:

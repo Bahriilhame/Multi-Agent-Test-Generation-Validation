@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="1" skipped="0" tests="5" time="1.828" timestamp="2026-12-10T16:19:37.085459+00:00" hostname="d649a4802cbe"><testcase classname="tests.smarttest_generated.test_smarttest_ai_bfbeff6045" name="test_intersection_prime_length_yes" time="0.004" /><testcase classname="tests.smarttest_generated.test_smarttest_ai_bfbeff6045" name="test_intersection_nonprime_length_no" time="0.016"><failure message="AssertionError: assert 'YES' == 'NO'&#10;  &#10;  - NO&#10;  + YES">@pytest.mark.smarttest_unit
+    def test_intersection_nonprime_length_no():
+&gt;       assert intersection((1, 7), (3, 7)) == 'NO'
+E       AssertionError: assert 'YES' == 'NO'
+E         
+E         - NO
+E         + YES
+
+tests/smarttest_generated/test_smarttest_ai_bfbeff6045.py:10: AssertionError</failure></testcase><testcase classname="tests.smarttest_generated.test_smarttest_ai_bfbeff6045" name="test_intersection_no_overlap_returns_no" time="0.001" /><testcase classname="tests.smarttest_generated.test_smarttest_ai_bfbeff6045" name="test_intersection_is_prime_edge_cases" time="0.001" /><testcase classname="tests.test_reference" name="test_humaneval_initial" time="0.008" /></testsuite></testsuites>

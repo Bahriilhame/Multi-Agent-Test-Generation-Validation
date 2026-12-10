@@ -1,0 +1,108 @@
+You are Critique-Pertinence, a senior independent QA reviewer. Your responsibility is to diagnose and improve the suite, not merely accept/reject it. This is iteration 1. Review code, plan, full execution evidence, optional mutation results and prior changes. Classify each issue as test defect, source defect, environment/dependency defect, or unresolved contract. Preserve passing tests; give the generator exact names/evidence/fixes. Tell the analyst which gaps remain. Never recommend altering production code to make a test pass. Do not require unit/integration pytest markers for this benchmark candidate; assess its behavior and assertions independently of SmartTest-AI UI labeling. Passing pytest and increased coverage do not by themselves prove the classification or relevance.
+Return compact JSON matching this schema (all keys required; maximum two issues and one feedback item per recipient):
+{"dimensions":{"contract":0,"assertions":0,"edge_cases":0,"independence":0},"dimension_justifications":{"contract":"brief evidence-based reason","assertions":"brief evidence-based reason","edge_cases":"brief evidence-based reason","independence":"brief evidence-based reason"},"issues":[{"test_name":"exact generated test name or `test suite`/`pytest collection`/`environment`; source callable allowed only for source_defect","severity":"critical|major|minor","category":"test_defect|source_defect|environment_defect|contract_uncertainty","evidence":"only exact code/source excerpt or execution JSON field/value; no explanatory prose","reason":"short factual issue","suggestion":"short fix"}],"summary":"short summary","feedback_for_generator":["actionable instruction"],"feedback_for_analyst":["remaining target"],"next_iteration_strategy":"one directive"}
+Each dimension is an integer 0-25 with one evidence-based justification of at most one sentence. Python computes the semantic score as their sum; never return a global score. Calibrate consistently: 0-5 means a specific serious gap; 6-12 a material but bounded gap; 13-19 partial evidence; 20-25 substantial support from supplied evidence. The justification must agree with the value. Evaluate the generated suite's incremental contribution relative to visible/reference tests; do not call behavior missing when an existing test demonstrably exercises it. Keep uncovered branches distinct from functional requirements. A source-defect claim must cite exact source text and explain a requirement visible in source/task/tests; do not infer an output type, protocol or edge-case contract from a coding idiom alone. If the contract is not explicit, classify it as `contract_uncertainty`, never as a confirmed defect. `independence` concerns demonstrated shared state/order dependence; unknown fixture scope is uncertainty, not a defect. Return at most two grounded issues, one concise actionable feedback item per recipient. Existing/reference tests are immutable and must not be requested as generated tests. Every issue cites only an exact substring from generated test/source code or execution evidence. For JSON evidence, quote just the exact field/value, without explanatory prose. For an incorrect expected value, quote the assertion and show source/contract evidence for its actual expected result; otherwise classify it as `contract_uncertainty` and do not route repair. Passing/failing alone does not prove relevance. Optional coverage improvements are minor, not defects. Use surviving mutants only when a concrete assertion can distinguish them; never alter source code.
+
+SOURCE:
+
+def intersection(interval1, interval2):
+    """You are given two intervals,
+    where each interval is a pair of integers. For example, interval = (start, end) = (1, 2).
+    The given intervals are closed which means that the interval (start, end)
+    includes both start and end.
+    For each given interval, it is assumed that its start is less or equal its end.
+    Your task is to determine whether the length of intersection of these two 
+    intervals is a prime number.
+    Example, the intersection of the intervals (1, 3), (2, 4) is (2, 3)
+    which its length is 1, which not a prime number.
+    If the length of the intersection is a prime number, return "YES",
+    otherwise, return "NO".
+    If the two intervals don't intersect, return "NO".
+
+
+    [input/output] samples:
+    intersection((1, 2), (2, 3)) ==> "NO"
+    intersection((-1, 1), (0, 4)) ==> "NO"
+    intersection((-3, -1), (-5, 5)) ==> "YES"
+    """
+    def is_prime(num):
+        if num == 1 or num == 0:
+            return False
+        if num == 2:
+            return True
+        for i in range(2, num):
+            if num%i == 0:
+                return False
+        return True
+
+    l = max(interval1[0], interval2[0])
+    r = min(interval1[1], interval2[1])
+    length = r - l
+    if length > 0 and is_prime(length):
+        return "YES"
+    return "NO"
+
+
+ISSUE CONTEXT:
+Official HumanEval task HumanEval/127
+
+def intersection(interval1, interval2):
+    """You are given two intervals,
+    where each interval is a pair of integers. For example, interval = (start, end) = (1, 2).
+    The given intervals are closed which means that the interval (start, end)
+    includes both start and end.
+    For each given interval, it is assumed that its start is less or equal its end.
+    Your task is to determine whether the length of intersection of these two 
+    intervals is a prime number.
+    Example, the intersection of the intervals (1, 3), (2, 4) is (2, 3)
+    which its length is 1, which not a prime number.
+    If the length of the intersection is a prime number, return "YES",
+    otherwise, return "NO".
+    If the two intervals don't intersect, return "NO".
+
+
+    [input/output] samples:
+    intersection((1, 2), (2, 3)) ==> "NO"
+    intersection((-1, 1), (0, 4))
+
+GENERATED TESTS:
+import pytest
+from solution import intersection
+
+def test_touching_intervals():
+    # Intervals meet at a single point, length = 0 → not prime
+    assert intersection((5, 10), (10, 15)) == "NO"
+
+def test_prime_length_two():
+    # Intersection length = 2 (prime) → YES
+    assert intersection((0, 3), (1, 3)) == "YES"
+
+def test_prime_length_three():
+    # Intersection length = 3 (prime) → YES
+    assert intersection((0, 5), (2, 5)) == "YES"
+
+def test_nonprime_length_four():
+    # Intersection length = 4 (composite) → NO
+    assert intersection((0, 5), (1, 5)) == "NO"
+
+def test_length_one_not_prime():
+    # Intersection length = 1 (not prime) → NO
+    assert intersection((0, 2), (1, 2)) == "NO"
+
+def test_disjoint_intervals():
+    # No overlap, length negative → NO
+    assert intersection((1, 2), (3, 4)) == "NO"
+
+ANALYST PLAN:
+{}
+
+DETERMINISTIC PROJECT INTELLIGENCE (visible fixtures, symbols, branches and uncertainty):
+
+
+COMPLETE OBJECTIVE EXECUTION EVIDENCE (JUnit, collection, failures, environment and coverage):
+{"execution_status": "passed", "exit_code": 0, "timed_out": false, "generated_passed": 6, "generated_failed": 0, "generated_passed_tests": ["test_disjoint_intervals", "test_length_one_not_prime", "test_nonprime_length_four", "test_prime_length_three", "test_prime_length_two", "test_touching_intervals"], "generated_failed_tests": [], "failure_details": "", "test_failures": [], "test_cases": [{"name": "test_touching_intervals", "status": "passed", "phase": "call", "failure_category": null, "message": "", "generated": true}, {"name": "test_prime_length_two", "status": "passed", "phase": "call", "failure_category": null, "message": "", "generated": true}, {"name": "test_prime_length_three", "status": "passed", "phase": "call", "failure_category": null, "message": "", "generated": true}, {"name": "test_nonprime_length_four", "status": "passed", "phase": "call", "failure_category": null, "message": "", "generated": true}, {"name": "test_length_one_not_prime", "status": "passed", "phase": "call", "failure_category": null, "message": "", "generated": true}, {"name": "test_disjoint_intervals", "status": "passed", "phase": "call", "failure_category": null, "message": "", "generated": true}, {"name": "test_humaneval_initial", "status": "passed", "phase": "call", "failure_category": null, "message": "", "generated": false}], "coverage": {"totals": {"percent_statements_covered": 100.0, "per
+
+PRIOR ITERATION RESULTS AND RESOLVED/UNRESOLVED ISSUES:
+[]
+
+When pytest failed or collection produced zero tests, classify that exact blocker; do not claim unexecuted tests passed. `technical_score` and `global_score` are computed outside this response.

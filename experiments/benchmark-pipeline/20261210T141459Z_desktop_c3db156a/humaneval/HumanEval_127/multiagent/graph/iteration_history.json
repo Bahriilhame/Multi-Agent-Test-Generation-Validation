@@ -1,0 +1,73 @@
+[
+  {
+    "iteration": 1,
+    "repair_attempt": 0,
+    "candidate_evaluated": false,
+    "generation_mode": "INITIAL_GENERATION",
+    "test_count": 4,
+    "execution_status": "no_tests_collected",
+    "collected_tests": 0,
+    "passed": 0,
+    "failed": 0,
+    "generated_passed": 0,
+    "generated_failed": 0,
+    "coverage_after": null,
+    "branch_coverage_after": null,
+    "critic_score": 43.0,
+    "semantic_score": 25.0,
+    "semantic_independence_validation": {
+      "reported": 0.0,
+      "deterministic": 25,
+      "adjusted_semantic_score": 25.0,
+      "method": "AST cross-test dependency/global-state scan and pytest fixture-scope inspection"
+    },
+    "repair_targets": [],
+    "feedback_for_generator": [
+      "Test execution reported 0 failures/errors (0 generated, 0 existing or setup); inspect the classified evidence below.",
+      "Docker/pytest runner diagnostic:\nTraceback (most recent call last):\n  File \"<frozen runpy>\", line 198, in _run_module_as_main\n  File \"<frozen runpy>\", line 88, in _run_code\n  File \"/usr/local/lib/python3.12/site-packages/pytest/__main__.py\", line 9, in <module>\n    raise SystemExit(_console_main())\n                     ^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/_pytest/config/__init__.py\", line 286, in _console_main\n    code = _main(prog=_get_prog_name(sys.argv))\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/_pytest/config/__init__.py\", line 253, in _main\n    config = _prepareconfig(new_args, plugins, prog=prog)\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/_pytest/config/__init__.py\", line 443, in _prepareconfig\n    config: Config = pluginmanager.hook.pytest_cmdline_parse(\n                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/pluggy/_caller.py\", line 197, in __call__\n    return self._hookexec(\n           ^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/pluggy/_manager.py\", line 183, in _hookexec\n    return self._inner_hookexec(hook_name, methods, kwargs, firstresult)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/pluggy/_execution.py\", line 195, in _multicall\n    raise exception\n  File \"/usr/local/lib/python3.12/site-packages/pluggy/_execution.py\", line 167, in _multicall\n    teardown.throw(exception)\n  File \"/usr/local/lib/python3.12/site-packages/_pytest/helpconfig.py\", line 126, in pytest_cmdline_parse\n    config = yield\n             ^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/pluggy/_execution.py\", line 147, in _multicall\n    res = hook_impl.function(*args)\n          ^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/_pytest/config/__init__.py\", line 1397, in pytest_cmdline_parse\n    self.parse(args)\n  File \"/usr/local/lib/python3.12/site-packages/_pytest/config/__init__.py\", line 1705, in parse\n    rootpath, inipath, inicfg, ignored_config_files = determine_setup(\n                                                      ^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/_pytest/config/findpaths.py\", line 425, in determine_setup\n    if not inipath_.exists():\n           ^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/pathlib.py\", line 860, in exists\n    self.stat(follow_symlinks=follow_symlinks)\n  File \"/usr/local/lib/python3.12/pathlib.py\", line 840, in stat\n    return os.stat(self, follow_symlinks=follow_symlinks)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nOSError: [Errno 5] Input/output error: '/app/pytest.ini'\n",
+      "Ignored free-form Analyst follow-up because no validated high-severity contract issue supported it.",
+      "Combined quality score 43.0 is below the required 70.0.",
+      "Semantic Critic score 25.0 is below the minimum 70.0; a high execution/heuristic score cannot override this quality gate."
+    ],
+    "next_iteration_strategy": "No targeted repair is supported by the current evidence.",
+    "accepted": false,
+    "candidate_fingerprint": "7ad2ad98414f5aae689b3f5087b2eeacd60fcbb5c7bc5737cc3e8f1bca0d89fe",
+    "test_file": null
+  },
+  {
+    "iteration": 2,
+    "repair_attempt": 0,
+    "candidate_evaluated": false,
+    "generation_mode": "FAILURE_REPAIR",
+    "test_count": 2,
+    "execution_status": "no_tests_collected",
+    "collected_tests": 0,
+    "passed": 0,
+    "failed": 0,
+    "generated_passed": 0,
+    "generated_failed": 0,
+    "coverage_after": null,
+    "branch_coverage_after": null,
+    "critic_score": 44.5,
+    "semantic_score": 31.0,
+    "semantic_independence_validation": {
+      "reported": 2.0,
+      "deterministic": 25,
+      "adjusted_semantic_score": 31.0,
+      "method": "AST cross-test dependency/global-state scan and pytest fixture-scope inspection"
+    },
+    "repair_targets": [],
+    "feedback_for_generator": [
+      "Test execution reported 0 failures/errors (0 generated, 0 existing or setup); inspect the classified evidence below.",
+      "Docker/pytest runner diagnostic:\nTraceback (most recent call last):\n  File \"<frozen runpy>\", line 198, in _run_module_as_main\n  File \"<frozen runpy>\", line 88, in _run_code\n  File \"/usr/local/lib/python3.12/site-packages/pytest/__main__.py\", line 9, in <module>\n    raise SystemExit(_console_main())\n                     ^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/_pytest/config/__init__.py\", line 286, in _console_main\n    code = _main(prog=_get_prog_name(sys.argv))\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/_pytest/config/__init__.py\", line 253, in _main\n    config = _prepareconfig(new_args, plugins, prog=prog)\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/_pytest/config/__init__.py\", line 443, in _prepareconfig\n    config: Config = pluginmanager.hook.pytest_cmdline_parse(\n                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/pluggy/_caller.py\", line 197, in __call__\n    return self._hookexec(\n           ^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/pluggy/_manager.py\", line 183, in _hookexec\n    return self._inner_hookexec(hook_name, methods, kwargs, firstresult)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/pluggy/_execution.py\", line 195, in _multicall\n    raise exception\n  File \"/usr/local/lib/python3.12/site-packages/pluggy/_execution.py\", line 167, in _multicall\n    teardown.throw(exception)\n  File \"/usr/local/lib/python3.12/site-packages/_pytest/helpconfig.py\", line 126, in pytest_cmdline_parse\n    config = yield\n             ^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/pluggy/_execution.py\", line 147, in _multicall\n    res = hook_impl.function(*args)\n          ^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/_pytest/config/__init__.py\", line 1397, in pytest_cmdline_parse\n    self.parse(args)\n  File \"/usr/local/lib/python3.12/site-packages/_pytest/config/__init__.py\", line 1705, in parse\n    rootpath, inipath, inicfg, ignored_config_files = determine_setup(\n                                                      ^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/site-packages/_pytest/config/findpaths.py\", line 425, in determine_setup\n    if not inipath_.exists():\n           ^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/pathlib.py\", line 860, in exists\n    self.stat(follow_symlinks=follow_symlinks)\n  File \"/usr/local/lib/python3.12/pathlib.py\", line 840, in stat\n    return os.stat(self, follow_symlinks=follow_symlinks)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nOSError: [Errno 5] Input/output error: '/app/pytest.ini'\n",
+      "Ignored free-form Analyst follow-up because no validated high-severity contract issue supported it.",
+      "Combined quality score 44.5 is below the required 70.0.",
+      "Semantic Critic score 31.0 is below the minimum 70.0; a high execution/heuristic score cannot override this quality gate.",
+      "Critic dimension justifications contradict their rubric values; the scores are retained for audit but cannot support automatic acceptance."
+    ],
+    "next_iteration_strategy": "No targeted repair is supported by the current evidence.",
+    "accepted": false,
+    "candidate_fingerprint": "d42ed2df68766baa6750f9fed0b3b2f3a5089d67491d23495173b5ec352e1347",
+    "test_file": null
+  }
+]

@@ -1,0 +1,35 @@
+[
+  {
+    "iteration": 1,
+    "repair_attempt": 0,
+    "candidate_evaluated": true,
+    "generation_mode": "unknown",
+    "test_count": 6,
+    "execution_status": "passed",
+    "collected_tests": 7,
+    "passed": 7,
+    "failed": 0,
+    "generated_passed": 6,
+    "generated_failed": 0,
+    "coverage_after": 93.75,
+    "branch_coverage_after": 90.0,
+    "critic_score": 91.25,
+    "semantic_score": 65.0,
+    "semantic_independence_validation": {
+      "reported": 20.0,
+      "deterministic": 25,
+      "adjusted_semantic_score": 65.0,
+      "method": "AST cross-test dependency/global-state scan and pytest fixture-scope inspection"
+    },
+    "repair_targets": [],
+    "feedback_for_generator": [
+      "Ignored free-form Analyst follow-up because no validated high-severity contract issue supported it.",
+      "Semantic Critic score 65.0 is below the minimum 70.0; a high execution/heuristic score cannot override this quality gate.",
+      "Critic score conflicts with verified tests: one or more critical/major claims about passing tests were refuted, or the below-threshold score has no grounded issue explaining it. The candidate is not accepted or rejected automatically; human review is required."
+    ],
+    "next_iteration_strategy": "No targeted repair is supported by the current evidence.",
+    "accepted": false,
+    "candidate_fingerprint": "a981bf15c31cf3ba51627395128e47559a9437dd19cb92d67b87ee340c94749c",
+    "test_file": null
+  }
+]

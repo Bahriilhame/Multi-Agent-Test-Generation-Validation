@@ -1,0 +1,77 @@
+[
+  {
+    "iteration": 1,
+    "repair_attempt": 0,
+    "candidate_evaluated": true,
+    "generation_mode": "INITIAL_GENERATION",
+    "test_count": 4,
+    "execution_status": "completed_with_failures",
+    "collected_tests": 5,
+    "passed": 4,
+    "failed": 1,
+    "generated_passed": 3,
+    "generated_failed": 1,
+    "coverage_after": 93.75,
+    "branch_coverage_after": 80.0,
+    "critic_score": 52.0,
+    "semantic_score": 61.0,
+    "semantic_independence_validation": {
+      "reported": 22.0,
+      "deterministic": 25,
+      "adjusted_semantic_score": 61.0,
+      "method": "AST cross-test dependency/global-state scan and pytest fixture-scope inspection"
+    },
+    "repair_targets": [
+      "test_intersection_is_prime_edge_cases"
+    ],
+    "feedback_for_generator": [
+      "Test execution reported 1 failures/errors (1 generated, 0 existing or setup); inspect the classified evidence below.",
+      "pytest failure [call / test_or_project_behavior]: tests.smarttest_generated.test_smarttest_ai_1acb12c2b9::test_intersection_is_prime_edge_cases\nAssertionError: assert 'NO' == 'YES'\n  \n  - YES\n  + NO\n@pytest.mark.smarttest_unit\n    def test_intersection_is_prime_edge_cases():\n        # Length 1 is not prime, length 2 is prime, length 0 handled above\n>       assert intersection((0, 2), (1, 2)) == \"YES\"   # length 1? actually r-l =1 -> not prime -> NO\n        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nE       AssertionError: assert 'NO' == 'YES'\nE         \nE         - YES\nE         + NO\n\ntests/smarttest_generated/test_smarttest_ai_1acb12c2b9.py:28: AssertionError",
+      "Failure diagnosis for test_intersection_is_prime_edge_cases: category=assertion_or_behavior_mismatch; error=AssertionError; recommendation=Compare the asserted expected value with the source contract and observed value; correct the test oracle only when contradicted by evidence.\nAssertionError: assert 'NO' == 'YES'\n  \n  - YES\n  + NO\n@pytest.mark.smarttest_unit\n    def test_intersection_is_prime_edge_cases():\n        # Length 1 is not prime, length 2 is prime, length 0 handled above\n>       assert intersection((0, 2), (1, 2)) == \"YES\"   # length 1? actually r-l =1 -> not prime -> NO\n        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nE       AssertionError: assert 'NO' == 'YES'\nE         \nE         - YES\nE         + NO\n\ntests/smarttest_generated/test_smarttest_ai_1acb12c2b9.py:28: AssertionError",
+      "Concise pytest failure summary:\n- test_intersection_is_prime_edge_cases: AssertionError: assert 'NO' == 'YES'; assert intersection((0, 2), (1, 2)) == \"YES\"   # length 1? actually r-l =1 -> not prime -> NO",
+      "These generated tests failed and must be replaced or corrected. Do not copy them unchanged. Use the observed exception as evidence of actual behavior; avoid repeating a side effect unless the test explicitly expects that exception.\nFailing test test_intersection_is_prime_edge_cases:\ndef test_intersection_is_prime_edge_cases():\n    # Length 1 is not prime, length 2 is prime, length 0 handled above\n    assert intersection((0, 2), (1, 2)) == \"YES\"   # length 1? actually r-l =1 -> not prime -> NO\n    # Correcting: use length 2 case\n    assert intersection((0, 3), (1, 3)) == \"YES\"   # length 2 -> prime\n    # length 1 case\n    assert intersection((0, 2), (1, 2)) == \"NO\"",
+      "Replace only these failed generated tests: test_intersection_is_prime_edge_cases",
+      "Keep these passing generated tests unchanged: test_intersection_no_overlap_returns_no, test_intersection_nonprime_length_no, test_intersection_prime_length_yes",
+      "Ignored free-form Analyst follow-up because no validated high-severity contract issue supported it.",
+      "Combined quality score 52.0 is below the required 70.0.",
+      "Semantic Critic score 61.0 is below the minimum 70.0; a high execution/heuristic score cannot override this quality gate."
+    ],
+    "next_iteration_strategy": "Repair the failed generated tests identified by pytest evidence.",
+    "accepted": false,
+    "candidate_fingerprint": "3fea419ddb09d73a7fc4188b47e5b2dc867e9e646ebdb0cb178d56d1398d4cf0",
+    "test_file": null
+  },
+  {
+    "iteration": 1,
+    "repair_attempt": 1,
+    "candidate_evaluated": true,
+    "generation_mode": "FAILURE_REPAIR",
+    "test_count": 4,
+    "execution_status": "passed",
+    "collected_tests": 5,
+    "passed": 5,
+    "failed": 0,
+    "generated_passed": 4,
+    "generated_failed": 0,
+    "coverage_after": 93.75,
+    "branch_coverage_after": 80.0,
+    "critic_score": 85.0,
+    "semantic_score": 40.0,
+    "semantic_independence_validation": {
+      "reported": 20.0,
+      "deterministic": 25,
+      "adjusted_semantic_score": 40.0,
+      "method": "AST cross-test dependency/global-state scan and pytest fixture-scope inspection"
+    },
+    "repair_targets": [],
+    "feedback_for_generator": [
+      "Ignored free-form Analyst follow-up because no validated high-severity contract issue supported it.",
+      "Semantic Critic score 40.0 is below the minimum 70.0; a high execution/heuristic score cannot override this quality gate.",
+      "Critic score conflicts with verified tests: one or more critical/major claims about passing tests were refuted, or the below-threshold score has no grounded issue explaining it. The candidate is not accepted or rejected automatically; human review is required."
+    ],
+    "next_iteration_strategy": "No targeted repair is supported by the current evidence.",
+    "accepted": false,
+    "candidate_fingerprint": "8eb2c390e497b3a456d0e2bdf6ff8e678ecb0d5c77fc25ca3eb9e4de13a3f950",
+    "test_file": null
+  }
+]

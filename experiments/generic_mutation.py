@@ -161,12 +161,27 @@ def run_mutation_testing(
                     project_copy, output / "mutants" / f"mutant-{index:03d}" / "baseline", "",
                     timeout_seconds=timeout_seconds, image=image,
                 )
+                baseline_invalid = (
+                    baseline_execution.get("execution_status") in {"environment_error", "timeout", "runner_error", "collection_error", "no_tests_collected", "generation_error"}
+                    or baseline_execution.get("collected", 0) <= 0
+                    or baseline_execution.get("errors", 0) > 0
+                    or baseline_execution.get("collection_errors", 0) > 0
+                )
+                if baseline_invalid:
+                    results.append({
+                        "id": f"M{index:03d}", "file": candidate["file"], "mutation": candidate["target"],
+                        "status": "invalid", "failed_tests": [], "baseline_status": "invalid",
+                        "incremental_status": "invalid", "failure_details": (baseline_execution.get("runner_diagnostic") or baseline_execution.get("failure_details") or "")[:1200],
+                        "execution_status": baseline_execution.get("execution_status"),
+                        "collected": baseline_execution.get("collected", 0),
+                    })
+                    break
             execution = run_in_docker(
                 project_copy, output / "mutants" / f"mutant-{index:03d}" / "candidate", tests_source,
                 timeout_seconds=timeout_seconds, image=image,
             )
             infra_error = (
-                execution.get("execution_status") in {"environment_error", "collection_error", "generation_error"}
+                execution.get("execution_status") in {"environment_error", "timeout", "runner_error", "collection_error", "no_tests_collected", "generation_error"}
                 or execution.get("collected", 0) <= 0
                 or execution.get("errors", 0) > 0
                 or execution.get("collection_errors", 0) > 0
@@ -176,7 +191,7 @@ def run_mutation_testing(
             incremental_status = None
             if baseline_execution is not None:
                 baseline_invalid = (
-                    baseline_execution.get("execution_status") in {"environment_error", "collection_error", "generation_error"}
+                    baseline_execution.get("execution_status") in {"environment_error", "timeout", "runner_error", "collection_error", "no_tests_collected", "generation_error"}
                     or baseline_execution.get("collected", 0) <= 0
                     or baseline_execution.get("errors", 0) > 0
                     or baseline_execution.get("collection_errors", 0) > 0
@@ -198,18 +213,25 @@ def run_mutation_testing(
                 "execution_status": execution.get("execution_status"),
                 "collected": execution.get("collected", 0),
             })
+            # A runner/collection outage invalidates this and later mutation
+            # evidence. Stop instead of repeating identical Docker failures.
+            if infra_error or execution.get("timed_out"):
+                break
     finally:
         shutil.rmtree(work_root, ignore_errors=True)
     executed = [item for item in results if item["status"] in {"killed", "survived"}]
     killed = sum(item["status"] == "killed" for item in executed)
+    unavailable = not executed and bool(results) and any(item["status"] in {"invalid", "timeout"} for item in results)
     result = {
-        "status": "completed" if len(results) == len(candidates) and not any(item["status"] == "invalid" for item in results) else "partial",
+        "status": "unavailable" if unavailable else "completed" if len(results) == len(candidates) and not any(item["status"] == "invalid" for item in results) else "partial",
         "mutants_generated": len(candidates), "mutants_executed": len(executed),
         "killed": killed, "survived": sum(item["status"] == "survived" for item in executed),
         "timeouts": sum(item["status"] == "timeout" for item in results),
         "mutation_score": round(100 * killed / len(executed), 2) if executed else None,
         "mutants": results,
     }
+    if unavailable:
+        result["reason"] = str(results[0].get("failure_details") or results[0].get("execution_status") or "No mutant produced valid pytest evidence.")[:1200]
     if compare_baseline:
         incremental = [item for item in results if item.get("incremental_status") in {"killed", "survived"}]
         incremental_killed = sum(item["incremental_status"] == "killed" for item in incremental)

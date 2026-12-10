@@ -2,6 +2,7 @@ import ast
 import json
 import subprocess
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -152,6 +153,28 @@ def test_retry_replaces_failed_method_inside_existing_test_class():
     assert "assert create() == 2" in merged
     assert "def test_read" in merged
     assert "assert create() == 1" not in merged
+
+
+def test_coverage_extension_keeps_every_passing_generated_test_and_adds_only_new_names():
+    previous = (
+        "import pytest\n"
+        "@pytest.mark.smarttest_unit\ndef test_prime_length_two(): assert check(2) == 'YES'\n"
+        "@pytest.mark.smarttest_unit\ndef test_composite_length_four(): assert check(4) == 'NO'\n"
+        "@pytest.mark.smarttest_unit\ndef test_overlap(): assert check(1, 5, 2, 4) == 'NO'\n"
+        "@pytest.mark.smarttest_unit\ndef test_disjoint(): assert check(1, 2, 3, 4) == 'NO'\n"
+    )
+    proposed = (
+        "import pytest\n"
+        "@pytest.mark.smarttest_unit\ndef test_missing_branch(): assert check(2, 5, 3, 4) == 'YES'\n"
+    )
+    merged = _merge_retry_tests(previous, proposed, [])
+    tree = ast.parse(merged)
+    names = [node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")]
+    assert set(names) == {
+        "test_prime_length_two", "test_composite_length_four", "test_overlap",
+        "test_disjoint", "test_missing_branch",
+    }
+    assert "def test_composite_length_four" in merged
 
 
 def test_generated_test_code_adds_import_for_project_symbol_used_in_fixture(tmp_path):
@@ -748,6 +771,21 @@ def test_uncertainty_without_a_grounded_objective_stops_without_regeneration():
     }) == "finalize"
 
 
+def test_retry_does_not_replan_without_targets_even_when_no_best_candidate_exists(tmp_path):
+    state = {
+        "critic_repair_targets": [], "actionable_generator_targets": [], "mutation_repair_targets": [],
+        "execution_result": {"execution_status": "no_tests_collected", "generated_failed_tests": []},
+        "run_dir": str(tmp_path), "llm_calls": 2, "max_llm_calls": 8, "iteration": 0, "max_iterations": 3,
+    }
+    assert generic_workflow._retry_or_finish(state) == "finalize"
+
+    # The same no-target case must not silently start another Analyst pass
+    # simply because a best_candidate checkpoint has not yet been established.
+    no_candidate = {**state, "execution_result": {"execution_status": "passed"}}
+    assert generic_workflow._retry_or_finish(no_candidate) == "finalize"
+    assert json.loads((tmp_path / "stop_reason.json").read_text(encoding="utf-8"))["reason"] == "no_actionable_objective"
+
+
 def test_failed_generated_test_remains_repairable_when_semantic_critic_is_uncertain():
     assert generic_workflow._retry_or_finish({
         "critic_uncertain": True, "actionable_generator_targets": ["test_generated"],
@@ -1006,7 +1044,7 @@ def test_critic_feedback_repairs_weak_test_and_preserves_source(tmp_path, monkey
     assert "mutation `x + 1 -> x - 1`" in generation_prompts[0]
     assert generated["execution_result"] == {}
     assert generated["generation_error"] is None
-    assert "Successful non-targeted generated tests are retained automatically: none yet" in generation_prompts[0]
+    assert "Other passing generated tests are retained automatically:" in generation_prompts[0]
     assert "assert 4 == 4" in generated["generated_tests"]
     assert source.read_text(encoding="utf-8") == "def value(): return 4\n"
 
@@ -1061,6 +1099,114 @@ def test_validation_classifies_environment_error_without_repairing_test_suite(tm
     assert result["execution_result"]["execution_status"] == "environment_error"
     assert result["execution_result"]["environment_errors"]
     assert result["execution_result"]["full_suite_repair"] is False
+
+
+def test_validation_does_not_repair_or_mutate_after_pytest_runner_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr("agents.generic_pipeline.run_in_docker", lambda *_args, **_kwargs: {
+        "exit_code": 1, "timed_out": False, "collected": 0, "passed": 0, "failed": 0, "errors": 0,
+        "generated_passed": 0, "generated_failed": 0, "project_test_files_detected": 1,
+        "execution_status": "runner_error", "runner_failure_phase": "pytest_configuration_mount",
+        "runner_diagnostic": "OSError: [Errno 5] Input/output error: '/app/pytest.ini'",
+        "test_failures": [], "output": "OSError: [Errno 5] Input/output error", "coverage": None,
+    })
+    result = execute_node({
+        "project_path": str(tmp_path), "run_dir": str(tmp_path / "run"), "iteration": 0,
+        "generated_tests": "def test_example():\n    assert True\n", "timeout_seconds": 20,
+        "mutation_testing": True,
+    })
+    assert result["execution_result"]["execution_status"] == "runner_error"
+    assert result["execution_result"]["full_suite_repair"] is False
+    assert result["execution_result"]["repairable_generated_collection"] is False
+    assert result["mutation_results"]["status"] == "unavailable"
+
+
+def test_critic_skips_llm_when_no_tests_were_collected(tmp_path, monkeypatch):
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", lambda *_args, **_kwargs: pytest.fail("Critic must not use an LLM without pytest evidence"))
+    result = critic_node({
+        "run_dir": str(tmp_path), "generated_tests": "def test_candidate():\n    assert 1 == 1\n",
+        "execution_result": {"execution_status": "collection_error", "exit_code": 1, "collected": 0,
+                             "project_test_files_detected": 1, "passed": 0, "failed": 0, "errors": 0,
+                             "generated_passed": 0, "generated_failed": 0,
+                             "runner_diagnostic": "OSError: [Errno 5] Input/output error: '/app/pytest.ini'"},
+        "llm_calls": 0, "max_llm_calls": 8,
+    })
+    assert result["llm_calls"] == 0
+    assert result["critic_result"]["semantic_score"] is None
+    assert result["critic_result"]["assessment_status"] == "not_evaluated_no_valid_suite"
+    assert result["critic_repair_targets"] == []
+    assert result["accepted"] is False
+
+
+def test_workflow_stops_after_baseline_collection_failure_before_agents(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(generic_workflow, "analyze_node", lambda _state: {
+        "baseline_results": {"execution_status": "runner_error", "collected": 0, "project_test_files_detected": 1},
+        "stage": "analyzed",
+    })
+    for name in ("plan_node", "generate_node", "execute_node", "critic_node"):
+        monkeypatch.setattr(generic_workflow, name, lambda _state, n=name: calls.append(n) or pytest.fail(f"unexpected {n} call"))
+    monkeypatch.setattr(generic_workflow, "finalize_node", lambda _state: calls.append("finalize") or {"final_report": {"status": "ERROR"}})
+    result = generic_workflow.build_generic_workflow().invoke({
+        "project_path": str(tmp_path), "run_dir": str(tmp_path / "run"), "iteration": 0, "max_iterations": 2,
+    })
+    assert calls == ["finalize"]
+    assert result["final_report"]["status"] == "ERROR"
+    stop = json.loads((tmp_path / "run" / "stop_reason.json").read_text(encoding="utf-8"))
+    assert stop["reason"] == "runner_error"
+
+
+def test_final_report_calls_baseline_runner_failure_technical_not_quality_rejection(tmp_path):
+    report = finalize_node({
+        "run_dir": str(tmp_path), "baseline_results": {
+            "execution_status": "runner_error", "exit_code": 1, "collected": 0,
+            "project_test_files_detected": 1,
+            "runner_diagnostic": "OSError: [Errno 5] Input/output error: '/app/pytest.ini'",
+        },
+        "llm_calls": 6, "max_llm_calls": 6, "iteration": 0,
+    })["final_report"]
+    assert report["status"] == "ERROR"
+    assert report["outcome"] == "technical_block"
+    assert report["candidate_evaluated"] is False
+    assert report["error_attribution"]["phase"] == "baseline"
+    assert "Input/output error" in report["error"]
+
+
+def test_retry_stops_on_collection_failure_even_if_old_repair_targets_exist(tmp_path):
+    state = {"run_dir": str(tmp_path), "execution_result": {"execution_status": "collection_error"},
+             "actionable_generator_targets": ["test_any"], "iteration": 0, "max_iterations": 3,
+             "max_repair_attempts": 3, "llm_calls": 0, "max_llm_calls": 8}
+    assert generic_workflow._retry_or_finish(state) == "finalize"
+    assert json.loads((tmp_path / "stop_reason.json").read_text(encoding="utf-8"))["reason"] == "collection_error"
+
+
+def test_mutation_testing_stops_after_first_infrastructure_failure(tmp_path, monkeypatch):
+    from experiments.generic_mutation import run_mutation_testing
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "math.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    calls = []
+    def failed_runner(*_args, **_kwargs):
+        calls.append(1)
+        return {"execution_status": "runner_error", "exit_code": 1, "collected": 0,
+                "runner_diagnostic": "pytest configuration EIO", "timed_out": False}
+    monkeypatch.setattr("experiments.generic_mutation.run_in_docker", failed_runner)
+    report = run_mutation_testing(project, "def test_add(): assert True", tmp_path / "mutation", image="test",
+                                  max_mutants=5, compare_baseline=True)
+    assert len(calls) == 1
+    assert report["status"] == "unavailable"
+    assert report["mutants_executed"] == 0
+    assert report["mutation_score"] is None
+
+
+def test_holdout_infrastructure_failure_is_unavailable_not_a_failed_test():
+    from experiments.benchmark_pipeline import _execution_outcome, _execution_passed, _execution_unavailable_reason
+
+    execution = {"execution_status": "runner_error", "exit_code": 1, "collected": 0,
+                 "runner_diagnostic": "pytest configuration EIO"}
+    assert _execution_outcome(execution) == "unavailable"
+    assert _execution_passed(execution) is None
+    assert _execution_unavailable_reason(execution) == "pytest configuration EIO"
 
 
 def test_critic_requires_real_coverage_gain_when_uncovered_code_remains(monkeypatch):
@@ -2160,18 +2306,21 @@ def test_langgraph_retries_then_accepts_with_iteration_bound(tmp_path, monkeypat
 
     def critic(_state):
         counts["critic"] += 1
-        return {"accepted": counts["critic"] == 2, "critic_feedback": "repair"}
+        return {"accepted": counts["critic"] == 2, "critic_feedback": "repair",
+                "critic_repair_targets": ["test_generated"], "actionable_generator_targets": ["test_generated"]}
 
     def finalize(_state):
         return {"stage": "completed"}
 
     monkeypatch.setattr(generic_workflow, "analyze_node", analyze)
+    monkeypatch.setattr(generic_workflow, "plan_node", lambda _state: {"test_plan": [{"scenario_id": "S1"}]})
     monkeypatch.setattr(generic_workflow, "generate_node", generate)
     monkeypatch.setattr(generic_workflow, "execute_node", execute)
     monkeypatch.setattr(generic_workflow, "critic_node", critic)
     monkeypatch.setattr(generic_workflow, "finalize_node", finalize)
     result = generic_workflow.build_generic_workflow().invoke({
         "project_path": str(tmp_path), "run_dir": str(tmp_path / "run"), "iteration": 0, "max_iterations": 2,
+        "max_repair_attempts": 0,
     })
     assert counts == {"generate": 2, "execute": 2, "critic": 2}
     assert result["accepted"] is True
@@ -2286,12 +2435,21 @@ def test_docker_runner_stages_tests_and_enforces_container_policy(tmp_path, monk
     (src_package / "__init__.py").write_text("def add(a, b): return a + b\n", encoding="utf-8")
     (project / "tests").mkdir()
     (project / "tests" / "test_app.py").write_text("from sample_package import add\ndef test_add(): assert add(1, 2) == 3\n", encoding="utf-8")
+    applied_dir = project / "tests" / "smarttest_generated"
+    applied_dir.mkdir()
+    applied_test = applied_dir / "test_applied.py"
+    applied_test.write_text(
+        "import pytest\n@pytest.mark.smarttest_unit\ndef test_generated(): assert True\n",
+        encoding="utf-8",
+    )
+    (project / "pytest.ini").write_text("[pytest]\npython_files = test_*.py\n", encoding="utf-8")
     (project / ".env").write_text("SECRET=hidden\n", encoding="utf-8")
     (project / "templates" / "reports").mkdir(parents=True)
     (project / "templates" / "reports" / "index.html").write_text("<h1>Reports</h1>", encoding="utf-8")
     (project / "experiments").mkdir()
     (project / "experiments" / "analysis.py").write_text("VALUE = 1\n", encoding="utf-8")
     calls = []
+    lifecycle = {"started": False, "config_written": False, "pytest_released": False, "exports": []}
 
     def fake_run(command, **kwargs):
         calls.append(command)
@@ -2300,27 +2458,60 @@ def test_docker_runner_stages_tests_and_enforces_container_policy(tmp_path, monk
         if command[:3] == ["docker", "image", "inspect"]:
             return subprocess.CompletedProcess(command, 0, "image", "")
         if command[:2] == ["docker", "exec"]:
+            assert lifecycle["started"], "Docker exec must happen only after docker run starts the container and mounts tmpfs"
+            if command[2] == "-i":
+                assert command[4:6] == ["sh", "-c"]
+                assert b"[pytest]" in kwargs["input"]
+                lifecycle["config_written"] = True
+                return subprocess.CompletedProcess(command, 0, b"", b"")
             if command[3] == "test":
+                assert lifecycle["pytest_released"]
                 return subprocess.CompletedProcess(command, 0, "", "")
             if command[3] == "cat":
                 return subprocess.CompletedProcess(command, 0, "0", "")
+            if command[3] == "touch":
+                assert lifecycle["config_written"], "pytest start gate must follow config creation inside the container"
+                lifecycle["pytest_released"] = True
+                return subprocess.CompletedProcess(command, 0, "", "")
+            if command[3] in {"mkdir", "chmod"}:
+                return subprocess.CompletedProcess(command, 0, "", "")
             files = {"pytest.xml": b"<testsuite tests='1'></testsuite>", "coverage.json": b'{"totals":{"percent_covered":100,"percent_branches_covered":100}}', "runner.log": b"2 passed in 0.1s"}
             name = command[-1].rsplit("/", 1)[-1]
+            if name in files:
+                lifecycle["exports"].append(name)
             return subprocess.CompletedProcess(command, 0 if name in files else 1, files.get(name, b""), b"")
         if command[:3] == ["docker", "rm", "-f"]:
+            assert {"pytest.xml", "coverage.json", "runner.log"}.issubset(lifecycle["exports"]), "results must be read before tmpfs/container teardown"
             return subprocess.CompletedProcess(command, 0, "", "")
         assert command[:3] == ["docker", "run", "-d"]
+        lifecycle["started"] = True
+        bind = next(value for value in command if value.startswith("type=bind,source="))
+        mounted = Path(bind.split("source=", 1)[1].split(",target=", 1)[0])
+        assert (mounted / "pytest.ini").is_file()
+        assert list((mounted / "tests" / "smarttest_generated").glob("test_smarttest_ai_*.py"))
         return subprocess.CompletedProcess(command, 0, "container-id", "")
 
+    staging_root = tmp_path / "short-docker-temp"
+    monkeypatch.setenv("SMARTTEST_DOCKER_STAGING_DIR", str(staging_root))
     monkeypatch.setattr("sandbox.generic_runner.subprocess.run", fake_run)
     run_dir = tmp_path / "run"
-    result = run_in_docker(project, run_dir, "def test_generated():\n    assert True\n")
+    result = run_in_docker(
+        project, run_dir,
+        "import pytest\n@pytest.mark.smarttest_unit\ndef test_generated(): assert True\n"
+        "@pytest.mark.smarttest_unit\ndef test_new_candidate(): assert 1 + 1 == 2\n",
+    )
 
     staged = run_dir / "runtime" / "app"
     candidate_files = list((staged / "tests" / "smarttest_generated").glob("test_smarttest_ai_*.py"))
     assert len(candidate_files) == 1
     assert (staged / "templates" / "reports" / "index.html").is_file()
     assert (staged / "experiments" / "analysis.py").is_file()
+    assert (staged / "tests" / "smarttest_generated" / "test_applied.py").read_text(encoding="utf-8") == applied_test.read_text(encoding="utf-8")
+    assert result["preexisting_generated_test_files"] == ["tests/smarttest_generated/test_applied.py"]
+    assert "previously_applied_test_files" not in result
+    assert result["existing_project_test_files"] == ["tests/test_app.py"]
+    assert result["project_test_files_detected"] == 2
+    assert result["duplicate_generated_tests_skipped"] == ["test_generated"]
     assert not (staged / ".env").exists()
     docker_run = next(call for call in calls if len(call) > 2 and call[1:3] == ["run", "-d"])
     assert docker_run[docker_run.index("--name") + 1].startswith("smarttest-")
@@ -2328,6 +2519,16 @@ def test_docker_runner_stages_tests_and_enforces_container_policy(tmp_path, monk
         assert flag in docker_run
     assert "PYTHONPATH=/opt/project-dependencies:/app/src:/app" in docker_run
     assert "/app" in " ".join(docker_run)
+    assert "/tmp/test-results/pytest-config/pytest.ini" in " ".join(docker_run)
+    assert "--rootdir=/app" in docker_run[-1]
+    container_name = docker_run[docker_run.index("--name") + 1]
+    assert any(call[:2] == ["docker", "exec"] and "chmod" in call for call in calls)
+    config_index = next(index for index, call in enumerate(calls) if call[:3] == ["docker", "exec", "-i"])
+    start_index = next(index for index, call in enumerate(calls) if call[:2] == ["docker", "exec"] and "touch" in call)
+    export_index = next(index for index, call in enumerate(calls) if call[:2] == ["docker", "exec"] and call[-1].endswith("pytest.xml"))
+    remove_index = next(index for index, call in enumerate(calls) if call[:3] == ["docker", "rm", "-f"])
+    assert calls.index(docker_run) < config_index < start_index < export_index < remove_index
+    assert calls[config_index][4:6] == ["sh", "-c"]
     assert "/app/smarttest_generated/test_generated.py" not in docker_run
     assert result["exit_code"] == 0
     assert result["container_policy"]["network"] == "none"
@@ -2338,6 +2539,153 @@ def test_docker_runner_stages_tests_and_enforces_container_policy(tmp_path, monk
     assert result["coverage"]["totals"]["percent_covered"] == 100
     assert "/app/instance:rw,noexec,nosuid,size=128m,mode=1777" in docker_run
     assert "/app/src/instance:rw,noexec,nosuid,size=128m,mode=1777" in docker_run
+    bind = next(value for value in docker_run if value.startswith("type=bind,source="))
+    mounted_app = bind.split("source=", 1)[1].split(",target=", 1)[0]
+    assert str(staging_root) in mounted_app
+    assert str(run_dir) not in mounted_app
+    assert result["docker_staging"] == "short_temporary_copy"
+    assert result["docker_staging_root"] == str(staging_root)
+    assert not Path(mounted_app).exists(), "temporary Docker copy must be cleaned after container teardown"
+    marker_option = docker_run[-1]
+    assert "smarttest_unit" in marker_option and "smarttest_integration" in marker_option
+
+
+@pytest.mark.parametrize("empty_file", [False, True])
+def test_docker_runner_accepts_preexisting_empty_generated_directory_or_file(tmp_path, monkeypatch, empty_file):
+    project = tmp_path / "project-with-empty-generated-dir"
+    (project / "tests" / "smarttest_generated").mkdir(parents=True)
+    if empty_file:
+        (project / "tests" / "smarttest_generated" / "test_smarttest_ai_8d4e2a8000.py").write_text("", encoding="utf-8")
+    (project / "tests" / "test_existing.py").write_text("def test_existing(): assert True\n", encoding="utf-8")
+
+    def fake_run(command, **_kwargs):
+        if command[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(command, 0, "image", "")
+        if command[:3] == ["docker", "run", "-d"]:
+            return subprocess.CompletedProcess(command, 0, "container-id", "")
+        if command[:2] == ["docker", "exec"]:
+            if command[3] == "touch":
+                return subprocess.CompletedProcess(command, 0, "", "")
+            if command[3] == "test":
+                return subprocess.CompletedProcess(command, 0, "", "")
+            if command[3] == "cat":
+                return subprocess.CompletedProcess(command, 0, "0", "")
+            if command[3] in {"mkdir", "chmod"}:
+                return subprocess.CompletedProcess(command, 0, "", "")
+            name = command[-1].rsplit("/", 1)[-1]
+            files = {"pytest.xml": b"<testsuite tests='1'></testsuite>", "runner.log": b"1 passed"}
+            return subprocess.CompletedProcess(command, 0 if name in files else 1, files.get(name, b""), b"")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr("sandbox.generic_runner.subprocess.run", fake_run)
+    result = run_in_docker(project, tmp_path / "run", "def test_new(): assert True\n")
+    assert result["execution_status"] == "passed"
+    assert result["project_test_files_detected"] == 1 + int(empty_file)
+    assert result["preexisting_generated_test_files"] == []
+    assert result["empty_generated_test_files"] == (
+        ["tests/smarttest_generated/test_smarttest_ai_8d4e2a8000.py"] if empty_file else []
+    )
+    assert len(list((tmp_path / "run" / "runtime" / "app" / "tests" / "smarttest_generated").glob("*.py"))) == 1 + int(empty_file)
+
+
+def test_docker_runner_reports_staging_access_failure_as_infrastructure_error(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    staging_root = tmp_path / "short-temp"
+    monkeypatch.setenv("SMARTTEST_DOCKER_STAGING_DIR", str(staging_root))
+
+    def fake_docker(command, **_kwargs):
+        assert command[:3] == ["docker", "image", "inspect"]
+        return subprocess.CompletedProcess(command, 0, "image", "")
+
+    def denied_copy(*_args, **_kwargs):
+        raise PermissionError("staging volume is not writable")
+
+    monkeypatch.setattr("sandbox.generic_runner.subprocess.run", fake_docker)
+    monkeypatch.setattr("sandbox.generic_runner.shutil.copytree", denied_copy)
+    with pytest.raises(RuntimeError, match="isolated Docker staging copy"):
+        run_in_docker(project, tmp_path / "run", "")
+    assert list(staging_root.iterdir()) == []
+
+
+def test_docker_runner_classifies_pytest_config_bind_mount_eio_as_runner_error(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    (project / "tests").mkdir(parents=True)
+    (project / "tests" / "test_existing.py").write_text("def test_existing(): assert True\n", encoding="utf-8")
+    (project / "pytest.ini").write_text("[pytest]\npython_files = test_*.py\n", encoding="utf-8")
+    eio = "Traceback (most recent call last):\n  File '_pytest/config/findpaths.py', line 425\nOSError: [Errno 5] Input/output error: '/app/pytest.ini'"
+
+    def fake_run(command, **_kwargs):
+        if command[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(command, 0, "image", "")
+        if command[:3] == ["docker", "run", "-d"]:
+            return subprocess.CompletedProcess(command, 0, "container-id", "")
+        if command[:2] == ["docker", "exec"]:
+            if command[2] == "-i":
+                return subprocess.CompletedProcess(command, 0, b"", b"")
+            if command[3] in {"mkdir", "touch", "chmod"}:
+                return subprocess.CompletedProcess(command, 0, "", "")
+            if command[3] == "test":
+                return subprocess.CompletedProcess(command, 0, "", "")
+            if command[3] == "cat":
+                return subprocess.CompletedProcess(command, 0, "1", "")
+            files = {"runner.log": eio}
+            name = command[-1].rsplit("/", 1)[-1]
+            data = files.get(name, b"")
+            return subprocess.CompletedProcess(command, 0 if name in files else 1, data, b"")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr("sandbox.generic_runner.subprocess.run", fake_run)
+    result = run_in_docker(project, tmp_path / "run", "")
+    assert result["execution_status"] == "runner_error"
+    assert result["runner_failure_phase"] == "pytest_configuration_mount"
+    assert result["runner_failure_category"] == "docker_bind_mount_io"
+    assert result["collected"] == 0
+    assert result["project_test_files_detected"] == 1
+
+
+def test_docker_runner_distinguishes_a_project_without_tests_from_collection_failure(tmp_path, monkeypatch):
+    project = tmp_path / "empty-project"
+    project.mkdir()
+
+    def fake_run(command, **_kwargs):
+        if command[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(command, 0, "image", "")
+        if command[:3] == ["docker", "run", "-d"]:
+            return subprocess.CompletedProcess(command, 0, "container-id", "")
+        if command[:2] == ["docker", "exec"]:
+            if command[3] == "touch":
+                return subprocess.CompletedProcess(command, 0, "", "")
+            if command[3] == "test":
+                return subprocess.CompletedProcess(command, 0, "", "")
+            if command[3] == "cat":
+                return subprocess.CompletedProcess(command, 0, "5", "")
+            if command[-1].endswith("runner.log"):
+                return subprocess.CompletedProcess(command, 0, "no tests ran in 0.01s", "")
+            return subprocess.CompletedProcess(command, 1, b"", b"")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr("sandbox.generic_runner.subprocess.run", fake_run)
+    result = run_in_docker(project, tmp_path / "run", "")
+    assert result["execution_status"] == "no_tests_collected"
+    assert result["project_test_files_detected"] == 0
+    assert result["collected"] == 0
+
+
+def test_baseline_with_no_existing_tests_may_still_reach_agent_planning():
+    state = {"baseline_results": {"execution_status": "no_tests_collected", "project_test_files_detected": 0}}
+    assert generic_workflow._after(state) == "generator"
+    blocked = {"baseline_results": {"execution_status": "no_tests_collected", "project_test_files_detected": 1}}
+    assert generic_workflow._after(blocked) == "finalize"
+
+
+def test_project_test_detection_respects_custom_pytest_file_patterns(tmp_path):
+    from sandbox.generic_runner import _project_test_file_count
+
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "checks.py").write_text("def check_contract(): pass\n", encoding="utf-8")
+    assert _project_test_file_count(tmp_path, "[pytest]\npython_files = check_*.py\n") == 1
 
 
 def test_container_result_export_reads_only_bounded_allow_list(tmp_path):
@@ -2472,6 +2820,8 @@ def test_docker_runner_timeout_is_reported_and_container_is_cleaned(tmp_path, mo
         if command[:3] == ["docker", "run", "-d"]:
             return subprocess.CompletedProcess(command, 0, "container-id", "")
         if command[:2] == ["docker", "exec"]:
+            if command[3] == "touch":
+                return subprocess.CompletedProcess(command, 0, "", "")
             return subprocess.CompletedProcess(command, 1, "", "")
         return subprocess.CompletedProcess(command, 0, "", "")
 
