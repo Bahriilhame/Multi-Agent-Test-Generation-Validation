@@ -1,1 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="0" skipped="0" tests="1" time="1.147" timestamp="2026-12-10T16:19:25.759239+00:00" hostname="1c473b26eb13"><testcase classname="tests.test_reference" name="test_humaneval_initial" time="0.003" /></testsuite></testsuites>

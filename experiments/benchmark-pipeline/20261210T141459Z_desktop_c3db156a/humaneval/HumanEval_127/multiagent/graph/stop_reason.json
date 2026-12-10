@@ -1,7 +1,0 @@
-{
-  "reason": "critic_uncertainty_without_repair_target",
-  "detail": "Critic evidence or score rationale is uncertain, and no grounded test, mutation, execution or coverage repair target remains. Preserve the candidate for explicit review instead of generating again.",
-  "timestamp": "2026-12-10T14:19:39.234302+00:00",
-  "iteration": 1,
-  "repair_attempt": 0
-}
