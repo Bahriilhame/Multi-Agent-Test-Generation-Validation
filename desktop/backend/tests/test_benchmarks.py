@@ -97,6 +97,28 @@ def test_historical_cli_run_is_found_under_repository_output_root(tmp_path, monk
     assert detail["config"]["selection"] == {"mbpp": ["16"]}
 
 
+def test_multiagent_history_recomputes_pytest_duration_without_mutation_or_archive_writes(tmp_path):
+    output = tmp_path / "benchmark-output"
+    graph = output / "run-001" / "humaneval" / "HumanEval_127" / "multiagent" / "graph"
+    evidence = {
+        "baseline/logs/execution-result.json": 13.081,
+        "iteration-0/logs/execution-result.json": 14.457,
+        "iteration-0-repair-1/logs/execution-result.json": 14.684,
+        "iteration-0/mutation/mutants/M001/candidate/logs/execution-result.json": 94.8,
+    }
+    for relative, duration in evidence.items():
+        path = graph / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"duration_seconds": duration}), encoding="utf-8")
+    record = {"docker_duration_seconds": 27.765, "generated_tests": "def test_candidate():\n    assert True\n",
+              "execution": {"coverage": {"totals": {}}}}
+    service = BenchmarkService(tmp_path / "repo", tmp_path / "data")
+    hydrated = service._hydrate_strategy(output / "run-001", "humaneval", "HumanEval/127", "multiagent", record)
+    assert hydrated["docker_duration_seconds"] == 42.222
+    assert record["docker_duration_seconds"] == 27.765
+    assert not (output / "run-001" / "humaneval" / "HumanEval_127" / "multiagent" / "task_results.json").exists()
+
+
 def test_pilot_selection_is_exactly_seven_official_instances(tmp_path):
     service = BenchmarkService(tmp_path / "repo", tmp_path / "data")
     config = service._validate_config({"benchmark": "pilot7"})

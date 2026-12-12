@@ -87,6 +87,24 @@ def _mutation_metrics(mutation: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def _multiagent_docker_duration(run_dir: Path, execution: dict[str, Any], baseline: dict[str, Any]) -> float:
+    """Sum persisted regular pytest runs once; mutation Docker time is separate."""
+    candidate_runs = []
+    for path in sorted(Path(run_dir).glob("iteration-*/logs/execution-result.json")):
+        recorded = _read_json(path, {}) or {}
+        duration = recorded.get("duration_seconds")
+        if isinstance(duration, (int, float)) and duration >= 0:
+            candidate_runs.append(float(duration))
+    if not candidate_runs:
+        duration = (execution or {}).get("duration_seconds")
+        if isinstance(duration, (int, float)) and duration >= 0:
+            candidate_runs.append(float(duration))
+    baseline_duration = (baseline or {}).get("duration_seconds")
+    if isinstance(baseline_duration, (int, float)) and baseline_duration >= 0:
+        candidate_runs.append(float(baseline_duration))
+    return round(sum(candidate_runs), 3)
+
+
 def _coverage_delta(before: Any, after: Any) -> float | None:
     return round(float(after) - float(before), 2) if before is not None and after is not None else None
 
@@ -691,6 +709,8 @@ def _multiagent(
             "provider_quota_waits": sum(int(call.get("provider_quota_waits") or 0) for call in calls),
             "provider_quota_wait_seconds": round(sum(float(call.get("provider_quota_wait_seconds") or 0) for call in calls), 3),
             "duration_seconds": elapsed, "run_error": report.get("error"),
+            "docker_duration_seconds": _multiagent_docker_duration(
+                run_dir, execution, report.get("baseline") or state.get("baseline_results") or {}),
             "llm_duration_seconds": round(sum(float(call.get("duration_seconds") or 0) for call in calls), 3),
             "autonomous_repair_attempts": len([row for row in state.get("iteration_history", []) if int(row.get("repair_attempt", 0)) > 0]),
             "tool_first_enabled": tool_first_enabled,
@@ -769,7 +789,7 @@ def _multiagent(
         "duration_seconds": elapsed, "run_error": state.get("run_error"),
         "llm_duration_seconds": round(sum(float(call.get("duration_seconds") or 0) for call in usage.get("calls", [])) + float(common.get("llm_duration_seconds") or 0), 3),
         "llm_active_seconds": round(sum(max(0.0, float(call.get("duration_seconds") or 0) - float(call.get("provider_retry_wait_seconds") or 0) - float(call.get("provider_quota_wait_seconds") or 0)) for call in usage.get("calls", [])) + float(common.get("llm_active_seconds") or 0), 3),
-        "docker_duration_seconds": round(sum(float(value.get("duration_seconds") or 0) for value in [execution, baseline]), 3),
+        "docker_duration_seconds": _multiagent_docker_duration(run_dir, execution, baseline),
         "regression_evidence": report.get("benchmark_regression_evidence") or state.get("benchmark_regression_evidence"),
         "autonomous_repair_attempts": len(repair_rows),
         "autonomous_repair_successes": repair_successes,

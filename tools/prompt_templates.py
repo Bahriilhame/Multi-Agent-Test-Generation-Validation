@@ -130,7 +130,7 @@ def build_generic_generation_prompt(
         + ", ".join(repair_targets or [])
         + ". Successful generated tests are kept by the workflow; do not regenerate or rename them."
         if repair_mode
-        else "Generate 2-4 concise additional pytest tests using the project’s actual test fixtures and the analyst plan."
+        else "Generate the smallest complete set of pytest tests justified by the prioritized analyst plan, using the project’s actual fixtures when relevant. Do not impose a test count or invent an oracle."
     )
     return f"""You are Generator-Tests, a senior Python test engineer responsible for producing and repairing only generated pytest tests. This is iteration {iteration + 1}; mode={generation_mode}. You collaborate with Analyst-Couverture, Exécuteur-Validation and Critique-Pertinence through the structured evidence below.
 ROLE AND DECISION RULES: implement prioritized scenarios from the analyst plan; use execution tracebacks to distinguish a broken test/import/data setup from a source/environment defect; never weaken an assertion merely to pass, delete a meaningful failing test, or edit application code. Treat supplied tests, conftest and project intelligence only as project-specific evidence: reuse a fixture or setup pattern only when it is visible and applicable to the target. Never assume a web framework, database, route, protocol, model method, request field, response string or status code unless project evidence establishes it. Never import an AST declaration marked `nested_helper`; test its enclosing public callable and reach the helper through that boundary. Avoid imports used only for type annotations; fixture arguments do not need type-only imports. When correcting a failure, make the smallest evidence-backed change and retain all passing tests. If expected behavior is uncertain, avoid inventing an oracle and state the uncertainty only when needed. If the source appears broken, generate independent tests only when imports/setup are valid; let the critic/report expose the source defect. Every generated function must have exactly one explicit marker: `@pytest.mark.smarttest_unit` or `@pytest.mark.smarttest_integration`, matching its analyst scenario. Unit tests isolate one component; integration tests exercise at least two real project components through their actual boundary. Keep integration dependencies local/isolated and do not contact production services.
@@ -150,8 +150,7 @@ Uncovered source lines/functions (coverage is not a behavior specification):
 {_compact_uncovered(uncovered, max_chars=900)}
 Critic feedback to address on this iteration:
 {feedback[:1100]}
-Validated analyst plan (highest priority first; source evidence remains authoritative):
-{json.dumps(analysis_plan or {}, ensure_ascii=False)[:1800]}
+The complete, compact, prioritized Analyst scenario checklist and visible fixture definitions are supplied at the end of this prompt. Treat each entry as addressed, behaviorally validated, or explicitly deferred with its oracle uncertainty; do not silently omit entries.
 Issue/task context (if supplied; source code remains authoritative for visible behavior):
 {task_context[:300]}
 Source context:

@@ -22,7 +22,7 @@ type Props = {
 };
 
 const nodeLabel: Record<string, string> = {
-  environment: 'Préparation environnement', dependencies: 'Dépendances', baseline: 'Tests de référence',
+  project_discovery: 'Inspection du projet', environment_preflight: 'Configuration de test', environment: 'Préparation environnement', dependencies: 'Dépendances', baseline: 'Tests de référence',
   analyze: 'Inspection', analyst: 'Analyste-Couverture', generator: 'Générateur-Tests',
   validation: 'Exécuteur Docker', critic: 'Critique-Pertinence', retry: 'Itération suivante',
   repair: 'Réparation ciblée', problem_router: 'Problem Ledger', finalize: 'Rapport final',

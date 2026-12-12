@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import configparser
 import hashlib
 import json
 import re
@@ -31,6 +32,7 @@ SYSTEM_BUILD_DEPENDENCIES = {
 }
 IMPORT_TO_DISTRIBUTION = {
     "PIL": "Pillow",
+    "pytest_asyncio": "pytest-asyncio",
     "bs4": "beautifulsoup4",
     "cv2": "opencv-python-headless",
     "Crypto": "pycryptodome",
@@ -153,6 +155,30 @@ def _python_version(root: Path) -> str | None:
             if match:
                 candidates.append(match.group(1))
                 break
+    # Reuse a documented base-runtime version as evidence when no explicit
+    # version pin was provided. The project Dockerfile itself is never built.
+    for path in sorted(root.glob("Dockerfile*")):
+        try:
+            match = re.search(r"(?im)^\s*FROM\s+(?:--platform=\S+\s+)?python:(3\.\d+)(?:[.-][^\s]+)?", path.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            continue
+        if match:
+            candidates.append(match.group(1))
+            break
+    workflow_versions: list[str] = []
+    workflows_dir = root / ".github" / "workflows"
+    if workflows_dir.is_dir():
+        workflows = sorted(workflows_dir.glob("**/*.yml")) + sorted(workflows_dir.glob("**/*.yaml"))
+        for workflow in workflows:
+            try:
+                content = workflow.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for line in content.splitlines():
+                if re.search(r"(?i)python-version\s*:", line):
+                    workflow_versions.extend(re.findall(r"3\.\d+", line))
+    if workflow_versions:
+        candidates.append(max(workflow_versions, key=lambda value: tuple(map(int, value.split(".")))))
     requirements: list[str] = []
     pyproject = root / "pyproject.toml"
     if pyproject.is_file():
@@ -214,50 +240,217 @@ def _system_dependencies(dependencies: list[str]) -> list[str]:
     return sorted(selected)
 
 
-def _project_dependencies(root: Path, extra_modules: list[str] | None = None) -> tuple[list[str], list[str]]:
+def _is_test_dependency_group(name: str) -> bool:
+    return bool(re.search(r"(?:^|[-_])(tests?|testing|dev|development|qa|ci)(?:$|[-_])", name.lower()))
+
+
+def _flatten_dependency_groups(groups: object, roots: list[str] | None = None) -> list[str]:
+    """Resolve PEP 735 include-group references without invoking a package manager."""
+    if not isinstance(groups, dict):
+        return []
+    flattened: list[str] = []
+    active: set[str] = set()
+
+    def visit(name: str) -> None:
+        if name in active:
+            return
+        active.add(name)
+        for item in groups.get(name, []) if isinstance(groups.get(name), list) else []:
+            if isinstance(item, str):
+                flattened.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("include-group"), str):
+                visit(item["include-group"])
+        active.remove(name)
+
+    for group_name in roots if roots is not None else groups:
+        visit(str(group_name))
+    return list(dict.fromkeys(flattened))
+
+
+def _project_dependencies(
+    root: Path,
+    extra_modules: list[str] | None = None,
+    project_intelligence: dict | None = None,
+) -> tuple[list[str], list[str]]:
+    """Resolve declared and statically imported runtime *and test* dependencies.
+
+    Test imports matter before the baseline (notably imports in conftest files).
+    Local project modules and standard-library imports are filtered so they are
+    never mistaken for distributions. Documents are never executed as commands.
+    """
     requirements: list[Path] = sorted(root.glob("requirements*.txt"))
-    deps: list[str] = []
-    for path in requirements:
-        deps.append(path.read_text(encoding="utf-8", errors="replace"))
+    deps: list[str] = [path.read_text(encoding="utf-8", errors="replace") for path in requirements]
 
     pyproject = root / "pyproject.toml"
     if pyproject.is_file():
         data = tomllib.loads(pyproject.read_text(encoding="utf-8", errors="replace"))
         project = data.get("project", {})
         deps.extend(project.get("dependencies", []))
-        for group in project.get("optional-dependencies", {}).values():
-            deps.extend(group)
+        for group_name, group in project.get("optional-dependencies", {}).items():
+            if _is_test_dependency_group(str(group_name)):
+                deps.extend(group)
         poetry = data.get("tool", {}).get("poetry", {})
         for name, value in poetry.get("dependencies", {}).items():
             if name.lower() == "python":
                 continue
             deps.append(_poetry_requirement(name, value))
-        for group in poetry.get("group", {}).values():
+        for group_name, group in poetry.get("group", {}).items():
+            if not _is_test_dependency_group(str(group_name)):
+                continue
             for name, value in group.get("dependencies", {}).items():
                 deps.append(_poetry_requirement(name, value))
+        # PEP 735 is used by modern uv/PDM projects and is not represented by
+        # PEP 621 optional-dependencies. Install declared groups in the isolated
+        # test image, preserving their version constraints.
+        dependency_groups = data.get("dependency-groups", {})
+        if isinstance(dependency_groups, dict):
+            selected_groups = [str(name) for name in dependency_groups if _is_test_dependency_group(str(name))]
+            deps.extend(_flatten_dependency_groups(dependency_groups, selected_groups))
+        pdm = data.get("tool", {}).get("pdm", {})
+        for group in pdm.get("dev-dependencies", {}).values() if isinstance(pdm.get("dev-dependencies"), dict) else []:
+            if isinstance(group, list):
+                deps.extend(str(item) for item in group if isinstance(item, str))
+
+    pipfile = root / "Pipfile"
+    if pipfile.is_file():
+        try:
+            pip_data = tomllib.loads(pipfile.read_text(encoding="utf-8", errors="replace"))
+            for section in ("packages", "dev-packages"):
+                packages = pip_data.get(section, {})
+                if isinstance(packages, dict):
+                    for name, spec in packages.items():
+                        if isinstance(spec, str) and spec not in {"*", ""}:
+                            deps.append(f"{name}{spec if spec.startswith(("=", "<", ">", "!", "~")) else "==" + spec}")
+                        elif isinstance(spec, dict):
+                            version = spec.get("version", "")
+                            deps.append(f"{name}{version if str(version).startswith(("=", "<", ">", "!", "~")) else "==" + str(version)}" if version else name)
+                        else:
+                            deps.append(name)
+        except (OSError, tomllib.TOMLDecodeError):
+            pass
+
+    # setup.cfg is parseable without executing setup.py. Never import or run
+    # setup.py while inspecting an untrusted project.
+    setup_cfg = root / "setup.cfg"
+    if setup_cfg.is_file():
+        parser = configparser.ConfigParser()
+        try:
+            parser.read_string(setup_cfg.read_text(encoding="utf-8", errors="replace"))
+            deps.extend(parser.get("options", "install_requires", fallback="").splitlines())
+            extras = parser.items("options.extras_require") if parser.has_section("options.extras_require") else []
+            for group_name, values in extras:
+                if _is_test_dependency_group(group_name):
+                    deps.extend(values.splitlines())
+        except (OSError, configparser.Error):
+            pass
 
     project_modules: set[str] = set()
-    imported: set[str] = set()
-    for path in root.rglob("*.py"):
-        relative = path.relative_to(root)
-        if any(part in {".git", ".venv", "venv", "tests", "test", "__pycache__", "node_modules", ".tox", ".mypy_cache"} for part in relative.parts):
-            continue
-        project_modules.add(path.stem)
-        project_modules.update(part for part in relative.parent.parts if part.isidentifier())
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
-        except (OSError, SyntaxError):
-            continue
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                imported.update(alias.name.split(".")[0] for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                imported.add(node.module.split(".")[0])
-    inferred = sorted((imported | set(extra_modules or [])) - BASE_MODULES - project_modules)
-    inferred_lines = [IMPORT_TO_DISTRIBUTION.get(name, name) for name in inferred]
+    runtime_imported: set[str] = set()
+    test_imported: set[str] = set()
+    if project_intelligence:
+        architecture = project_intelligence.get("architecture", {})
+        for item in architecture.get("modules", []):
+            relative = Path(item.get("file", ""))
+            if relative.name:
+                project_modules.add(relative.stem)
+                project_modules.update(part for part in relative.parent.parts if part.isidentifier())
+        dependencies_info = project_intelligence.get("dependencies", {})
+        runtime_imported.update(dependencies_info.get("runtime_import_roots", []))
+        test_imported.update(dependencies_info.get("test_import_roots", []))
+        test_imported.update(project_intelligence.get("test_environment", {}).get("declared_pytest_plugins", []))
+        for candidate in project_intelligence.get("environment_preparation", {}).get("configuration_candidates", []):
+            scheme = str(candidate.get("scheme", "")).lower()
+            if scheme == "sqlite+aiosqlite":
+                test_imported.add("aiosqlite")
+            elif "+" in scheme:
+                # Driver packages are part of the test runner even when the
+                # fixture reaches them indirectly through SQLAlchemy.
+                test_imported.add(scheme.split("+", 1)[1])
+    else:
+        python_paths = [path for path in root.rglob("*.py") if path.is_file()]
+        for path in python_paths:
+            relative = path.relative_to(root)
+            if any(part in {".git", ".venv", "venv", "__pycache__", "node_modules", ".tox", ".mypy_cache", "site-packages", "build", "dist"} for part in relative.parts):
+                continue
+            project_modules.add(path.stem)
+            project_modules.update(part for part in relative.parent.parts if part.isidentifier())
+        for path in python_paths:
+            relative = path.relative_to(root)
+            if any(part in {".git", ".venv", "venv", "__pycache__", "node_modules", ".tox", ".mypy_cache", "site-packages", "build", "dist"} for part in relative.parts):
+                continue
+            is_test_context = "tests" in relative.parts or "test" in relative.parts or path.name.startswith("test_") or path.name == "conftest.py"
+            try:
+                tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, SyntaxError):
+                continue
+            imported = test_imported if is_test_context else runtime_imported
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    imported.update(alias.name.split(".")[0] for alias in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    imported.add(node.module.split(".")[0])
+    local_test_names = {"tests", "test", "conftest", "smarttest_generated"}
+    inferred_runtime = sorted(runtime_imported - BASE_MODULES - project_modules - local_test_names)
+    inferred_test = sorted(test_imported - BASE_MODULES - project_modules - local_test_names)
+    inferred = sorted((set(inferred_runtime) | set(inferred_test) | set(extra_modules or [])) - BASE_MODULES - project_modules)
+    declared_names = set()
+    for line in "\n".join(deps).splitlines():
+        match = re.match(r"\s*([A-Za-z0-9_.-]+)", line)
+        if match and not line.lstrip().startswith(("-", "#")):
+            declared_names.add(re.sub(r"[-_.]+", "-", match.group(1)).lower())
+    inferred_lines = []
+    for module in inferred:
+        distribution = IMPORT_TO_DISTRIBUTION.get(module, module)
+        normalized = re.sub(r"[-_.]+", "-", distribution).lower()
+        if normalized not in declared_names:
+            inferred_lines.append(distribution)
     combined = "\n".join([*deps, *inferred_lines])
     unique = list(dict.fromkeys(line.strip() for line in combined.splitlines() if line.strip() and not line.lstrip().startswith("#")))
-    return unique, inferred
+    return _pin_from_supported_lockfile(root, unique), inferred
+
+
+def _pin_from_supported_lockfile(root: Path, requirements: list[str]) -> list[str]:
+    """Apply unambiguous direct-package versions from uv/Poetry lock metadata.
+
+    This intentionally leaves transitive pins and platform/marker variants to
+    the package resolver instead of guessing between multiple lock records.
+    """
+    records: dict[str, set[str]] = {}
+    for filename in ("uv.lock", "poetry.lock"):
+        path = root / filename
+        if not path.is_file():
+            continue
+        try:
+            data = tomllib.loads(path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, tomllib.TOMLDecodeError):
+            continue
+        packages = data.get("package", [])
+        if isinstance(packages, list):
+            for package in packages:
+                if isinstance(package, dict) and package.get("name") and package.get("version"):
+                    name = re.sub(r"[-_.]+", "-", str(package["name"])).lower()
+                    records.setdefault(name, set()).add(str(package["version"]))
+    if not records:
+        return requirements
+    try:
+        from packaging.requirements import Requirement
+    except ImportError:
+        return requirements
+    resolved = []
+    for line in requirements:
+        try:
+            requirement = Requirement(line)
+        except Exception:
+            resolved.append(line)
+            continue
+        versions = records.get(re.sub(r"[-_.]+", "-", requirement.name).lower(), set())
+        if len(versions) != 1 or requirement.url:
+            resolved.append(line)
+            continue
+        suffix = f"[{','.join(sorted(requirement.extras))}]" if requirement.extras else ""
+        marker = f"; {requirement.marker}" if requirement.marker else ""
+        resolved.append(f"{requirement.name}{suffix}=={next(iter(versions))}{marker}")
+    return list(dict.fromkeys(resolved))
 
 
 def _poetry_requirement(name: str, value: object) -> str:
@@ -282,12 +475,13 @@ def build_project_image(
     extra_modules: list[str] | None = None,
     base_image: str | None = None,
     python_version: str | None = None,
+    project_intelligence: dict | None = None,
     progress: Callable[[str, str, str | None], None] | None = None,
 ) -> tuple[str, list[str]]:
     """Create a non-root dependency image; only dependency metadata enters its build context."""
     root = Path(project_root).resolve()
     run = Path(run_dir).resolve()
-    dependencies, inferred_modules = _project_dependencies(root, extra_modules)
+    dependencies, inferred_modules = _project_dependencies(root, extra_modules, project_intelligence)
     detected_python = python_version or _python_version(root)
     selected_base = base_image or (f"python:{detected_python}-slim" if detected_python else BASE_IMAGE)
     if not base_image and detected_python and _image_python_minor(BASE_IMAGE) == detected_python:
@@ -321,17 +515,56 @@ def build_project_image(
         data = tomllib.loads(pyproject.read_text(encoding="utf-8", errors="replace"))
         project = data.get("project", {})
         pyproject_dependencies.extend(project.get("dependencies", []))
-        for group in project.get("optional-dependencies", {}).values():
-            pyproject_dependencies.extend(group)
+        for group_name, group in project.get("optional-dependencies", {}).items():
+            if _is_test_dependency_group(str(group_name)):
+                pyproject_dependencies.extend(group)
         poetry = data.get("tool", {}).get("poetry", {})
         for name, value in poetry.get("dependencies", {}).items():
             if name.lower() != "python":
                 pyproject_dependencies.append(_poetry_requirement(name, value))
-        for group in poetry.get("group", {}).values():
+        for group_name, group in poetry.get("group", {}).items():
+            if not _is_test_dependency_group(str(group_name)):
+                continue
             pyproject_dependencies.extend(
                 _poetry_requirement(name, value)
                 for name, value in group.get("dependencies", {}).items()
             )
+        dependency_groups = data.get("dependency-groups", {})
+        if isinstance(dependency_groups, dict):
+            selected_groups = [str(name) for name in dependency_groups if _is_test_dependency_group(str(name))]
+            pyproject_dependencies.extend(_flatten_dependency_groups(dependency_groups, selected_groups))
+        pdm = data.get("tool", {}).get("pdm", {})
+        pdm_groups = pdm.get("dev-dependencies", {})
+        if isinstance(pdm_groups, dict):
+            pyproject_dependencies.extend(str(item) for group in pdm_groups.values() if isinstance(group, list) for item in group)
+    setup_cfg = root / "setup.cfg"
+    if setup_cfg.is_file():
+        parser = configparser.ConfigParser()
+        try:
+            parser.read_string(setup_cfg.read_text(encoding="utf-8", errors="replace"))
+            pyproject_dependencies.extend(parser.get("options", "install_requires", fallback="").splitlines())
+            if parser.has_section("options.extras_require"):
+                pyproject_dependencies.extend(
+                    value for group_name, values in parser.items("options.extras_require")
+                    if _is_test_dependency_group(group_name) for value in values.splitlines()
+                )
+        except (OSError, configparser.Error):
+            pass
+    pipfile = root / "Pipfile"
+    if pipfile.is_file():
+        try:
+            pip_data = tomllib.loads(pipfile.read_text(encoding="utf-8", errors="replace"))
+            for section in ("packages", "dev-packages"):
+                for name, spec in pip_data.get(section, {}).items():
+                    if isinstance(spec, str) and spec not in {"", "*"}:
+                        pyproject_dependencies.append(f"{name}{spec if spec.startswith(("=", "<", ">", "!", "~")) else "==" + spec}")
+                    elif isinstance(spec, dict) and spec.get("version"):
+                        version = str(spec["version"])
+                        pyproject_dependencies.append(f"{name}{version if version.startswith(("=", "<", ">", "!", "~")) else "==" + version}")
+                    else:
+                        pyproject_dependencies.append(name)
+        except (OSError, tomllib.TOMLDecodeError):
+            pass
     auto_dependencies = [*pyproject_dependencies, *inferred]
     if auto_dependencies:
         (context / "requirements-auto.txt").write_text("\n".join(auto_dependencies) + "\n", encoding="utf-8")

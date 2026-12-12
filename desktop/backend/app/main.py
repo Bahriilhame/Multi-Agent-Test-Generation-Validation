@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -74,6 +75,13 @@ class PreviewRequest(BaseModel):
 
 class EditRequest(BaseModel):
     code: str = Field(min_length=1, max_length=100_000)
+
+
+class WorkspaceFileSaveRequest(BaseModel):
+    project: str = Field(min_length=1, max_length=2000)
+    path: str = Field(min_length=1, max_length=2000)
+    content: str = Field(max_length=2_000_000)
+    expected_fingerprint: str = Field(min_length=64, max_length=64)
 
 
 class HumanValidationRequest(BaseModel):
@@ -254,7 +262,17 @@ def read_file(project: str, path: str):
     file_path = safe_path(root, path, must_exist=True)
     if not file_path.is_file() or file_path.stat().st_size > 2_000_000:
         raise HTTPException(404 if not file_path.is_file() else 413, "file is missing or exceeds 2 MB")
-    return {"path": path, "content": file_path.read_text(encoding="utf-8", errors="replace")}
+    raw = file_path.read_bytes()
+    try:
+        content = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise HTTPException(415, "Seuls les fichiers texte UTF-8 peuvent être ouverts dans Monaco.") from exc
+    return {"path": path, "content": content, "fingerprint": hashlib.sha256(raw).hexdigest()}
+
+
+@app.put("/api/file")
+def save_file(payload: WorkspaceFileSaveRequest):
+    return service.save_workspace_file(payload.project, payload.path, payload.content, payload.expected_fingerprint)
 
 
 @app.post("/api/runs", status_code=202)

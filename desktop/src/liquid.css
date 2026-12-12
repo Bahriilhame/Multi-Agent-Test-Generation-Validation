@@ -254,6 +254,17 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 .candidate-validation-card > summary span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .candidate-validation-card > small { display: block; margin-top: 7px; }
 .candidate-validation-card > button { flex: none; }
+.proposal-evidence-card { flex: 0 0 auto; max-height: 22vh; overflow: auto; padding: 8px 12px; border-top: 1px solid var(--line); color: var(--ink-muted); }
+.proposal-evidence-card > summary, .proposal-version-list details > summary { cursor: pointer; color: var(--ink); font-size: 11px; }
+.proposal-evidence-card h4 { margin: 9px 0 5px; color: var(--ink); font-size: 10px; }
+.proposal-evidence-card article { padding: 6px 0; border-top: 1px solid var(--line); }
+.proposal-evidence-card article b { color: var(--ink); font-size: 10px; }
+.proposal-evidence-card pre { max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 10px/1.5 var(--mono); }
+.proposal-version-list { display: grid; gap: 4px; padding: 7px 0; }
+.execution-population { display: flex; flex-wrap: wrap; gap: 6px 16px; padding: 7px 10px; color: var(--ink-muted); font-size: 10px; }
+.execution-population span { min-width: 180px; }
+.coverage-result-metrics b { font-size: 11px; }
+.coverage-result-metrics small { display: block; color: var(--ink-muted); font-size: 9px; margin-top: 2px; }
 .event-feed > h4 { margin: 10px 0 4px; padding: 0 0 5px; border-bottom: 1px solid var(--glass-border); color: var(--ink-secondary); font-size: 10px; }
 .theme-light .review-footer { box-shadow: 0 -10px 24px rgba(31, 45, 70, .08); }
 @media (max-width: 900px) {

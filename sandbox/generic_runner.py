@@ -11,6 +11,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
@@ -20,7 +21,7 @@ from typing import Any
 
 from adapters.base import IGNORED_DIRS
 from tools.agent_contracts import extract_test_types
-from sandbox.dependency_image import DependencyImageBuildError, _docker_build
+from sandbox.dependency_image import BASE_MODULES, IMPORT_TO_DISTRIBUTION, DependencyImageBuildError, _docker_build, _project_dependencies
 
 EXCLUDED_FILES = {".env", ".env.local", ".env.production", "secrets.json", "id_rsa", ".npmrc", ".pypirc", "credentials", "credentials.json"}
 
@@ -74,6 +75,8 @@ def run_in_docker(
     timeout_seconds: int = 120,
     image: str = "smarttest-runner:latest",
     deduplicate_against_project_tests: bool = True,
+    environment: dict[str, str] | None = None,
+    project_intelligence: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run existing and generated tests in a constrained, offline container.
 
@@ -87,6 +90,21 @@ def run_in_docker(
         raise NotADirectoryError(root)
     if timeout_seconds < 1:
         raise ValueError("timeout_seconds must be a positive number")
+    if environment is None:
+        # Each invocation (including repairs, mutations, previews and Apply
+        # verification) reconstructs only test-safe values from source/fixtures.
+        # Raw values are used transiently in the temporary env file and never
+        # enter the checkpoint or durable execution report.
+        from tools.project_intelligence import resolve_runner_environment
+
+        environment_resolution = resolve_runner_environment(root, run)
+        runner_environment = environment_resolution.get("values", {})
+    else:
+        environment_resolution = {"status": "explicit" if environment else "none", "blockers": []}
+        runner_environment = environment
+    for key, value in runner_environment.items():
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(key)) or "\n" in str(value) or "\r" in str(value):
+            raise ValueError("Runner environment must contain valid variable names and single-line values.")
     run.mkdir(parents=True, exist_ok=True)
     app = run / "runtime" / "app"
     results = run / "runtime" / "results"
@@ -184,6 +202,9 @@ def run_in_docker(
         staging_root = Path(tempfile.mkdtemp(prefix="st_", dir=staging_base))
         mount_app = staging_root / "app"
         shutil.copytree(app, mount_app, symlinks=False)
+        env_file = staging_root / "runner.env"
+        if runner_environment:
+            env_file.write_text("".join(f"{key}={value}\n" for key, value in runner_environment.items()), encoding="utf-8")
     except OSError as error:
         if "staging_root" in locals():
             shutil.rmtree(staging_root, ignore_errors=True)
@@ -224,6 +245,8 @@ def run_in_docker(
         "-e", "COVERAGE_FILE=/tmp/test-results/.coverage",
         image, "sh", "-c", supervisor_script,
     ]
+    if runner_environment:
+        command[command.index("--mount"):command.index("--mount")] = ["--env-file", str(env_file)]
     started = time.perf_counter()
     container_name = command[command.index("--name") + 1]
     def docker_command(*args, **kwargs):
@@ -330,6 +353,15 @@ def run_in_docker(
     except (OSError, json.JSONDecodeError):
         coverage = None
     junit_metrics = _pytest_metrics(junit_report, generated_file_name=generated_file_name)
+    test_failures = _pytest_test_failures(junit_report, generated_file_name=generated_file_name)
+    test_cases = _pytest_test_cases(junit_report, generated_file_name=generated_file_name, generated_test_types=generated_types)
+    missing_dependencies = _missing_import_modules(output, test_failures, test_cases)
+    candidate_import_roots = _python_import_roots(generated_tests)
+    known_import_roots = _known_project_import_roots(app, project_intelligence)
+    generated_import_defects = sorted({name.split(".", 1)[0] for name in missing_dependencies
+                                       if name.split(".", 1)[0] in candidate_import_roots
+                                       and name.split(".", 1)[0] not in known_import_roots})
+    infrastructure_missing_dependencies = sorted(set(missing_dependencies) - set(generated_import_defects))
     collected_match = re.search(r"collected\s+(\d+)\s+items?", output, re.IGNORECASE)
     collected_count = int(collected_match.group(1)) if collected_match else (junit_metrics or {}).get("collected", 0)
     result = {
@@ -346,12 +378,19 @@ def run_in_docker(
         "generated_passed_tests": (junit_metrics or {}).get("generated_passed_tests", _generated_test_names(output, "PASSED", generated_file_name)),
         "generated_failed_tests": (junit_metrics or {}).get("generated_failed_tests", _generated_test_names(output, "FAILED|ERROR", generated_file_name)),
         "failure_details": _failure_details(output),
-        "test_failures": _pytest_test_failures(junit_report, generated_file_name=generated_file_name),
-        "test_cases": _pytest_test_cases(junit_report, generated_file_name=generated_file_name, generated_test_types=generated_types),
+        "test_failures": test_failures,
+        "test_cases": test_cases,
         "generated_test_types": generated_types,
         "generated_test_file_name": generated_file_name,
         "generated_test_files": [generated_file_name],
         "duplicate_generated_tests_skipped": duplicate_generated_tests,
+        "runner_environment_names": sorted(runner_environment),
+        "runner_environment_values_persisted": False,
+        "runner_environment_status": environment_resolution.get("status", "explicit"),
+        "runner_environment_blockers": [
+            {key: item.get(key) for key in ("environment_name", "source", "line", "reason") if key in item}
+            for item in environment_resolution.get("blockers", [])
+        ],
         "duplicate_check_scope": "project_and_preexisting_generated" if deduplicate_against_project_tests else "preexisting_generated_only",
         "existing_project_test_files": [path.relative_to(app).as_posix() for path in project_test_files],
         "preexisting_generated_test_files": [path.relative_to(app).as_posix() for path in preexisting_generated_files],
@@ -361,7 +400,10 @@ def run_in_docker(
         "docker_staging": "short_temporary_copy",
         "docker_staging_root": str(staging_base),
         "project_test_files_detected": project_test_files_detected,
-        "missing_dependencies": sorted(set(re.findall(r"No module named ['\"]([^'\"]+)['\"]", output))),
+        "missing_dependencies": missing_dependencies,
+        "infrastructure_missing_dependencies": infrastructure_missing_dependencies,
+        "generated_import_defects": generated_import_defects,
+        "generated_collection_errors": (junit_metrics or {}).get("generated_collection_errors", 0),
         "duration_seconds": duration,
         "output": output,
         "coverage": coverage,
@@ -371,6 +413,22 @@ def run_in_docker(
             "project_mount": "read-only except isolated tmpfs at /app/instance and /app/src/instance", "results_mount": "256 MiB noexec tmpfs exported with docker cp",
         },
     }
+    for failure in result["test_failures"]:
+        if failure.get("generated") and any(
+            str(failure.get("detail", "")).find(module) >= 0 for module in generated_import_defects
+        ):
+            failure["category"] = "generated_test_import"
+    result["generated_import_defect_tests"] = sorted({
+        failure.get("name") for failure in result["test_failures"]
+        if failure.get("generated") and failure.get("category") == "generated_test_import" and failure.get("name")
+    })
+    for case in result["test_cases"]:
+        if case.get("generated") and any(
+            module in str(case.get("message", "")) for module in generated_import_defects
+        ):
+            case["failure_category"] = "generated_test_import"
+    result["collection_error_cases"] = [failure for failure in result["test_failures"]
+                                        if failure.get("outcome") == "error" and failure.get("phase") == "collection"]
     config_mount_io_error = bool(re.search(
         r"OSError:\s*\[Errno\s+5\].*Input/output error.*(?:pytest\.toml|pytest\.ini|pyproject\.toml|tox\.ini|setup\.cfg)",
         output, re.IGNORECASE | re.DOTALL,
@@ -378,10 +436,15 @@ def run_in_docker(
     if config_mount_io_error:
         result["runner_failure_phase"] = "pytest_configuration_mount"
         result["runner_failure_category"] = "docker_bind_mount_io"
+    pydantic_settings_error = _pydantic_settings_configuration_error(output, collected_count)
+    if pydantic_settings_error:
+        result["runner_failure_phase"] = "project_settings_initialization"
+        result["runner_failure_category"] = "environment_configuration"
     result["execution_status"] = (
         "timeout" if timed_out else
         "runner_error" if config_mount_io_error or exit_code == 125 else
-        "environment_error" if result["missing_dependencies"] else
+        "environment_error" if pydantic_settings_error else
+        "environment_error" if infrastructure_missing_dependencies else
         "collection_error" if collected_count == 0 and result["project_test_files_detected"] > 0 and (result["errors"] or exit_code != 0) else
         "no_tests_collected" if collected_count == 0 and exit_code == 5 else
         "passed" if exit_code == 0 and result["failed"] == 0 and result["errors"] == 0 else
@@ -432,6 +495,15 @@ def _docker_error_text(*results: Any) -> str:
             if value:
                 return str(value).strip()
     return "unknown Docker staging error"
+
+
+def _pydantic_settings_configuration_error(output: str, collected: int) -> bool:
+    return bool(
+        collected == 0
+        and re.search(r"pydantic(?:_core)?(?:\._pydantic_core)?\.ValidationError", output, re.IGNORECASE)
+        and re.search(r"(?:Field required|field required|missing)", output, re.IGNORECASE)
+        and re.search(r"(?:BaseSettings|Settings)", output, re.IGNORECASE)
+    )
 
 
 def _test_function_fingerprint(node: ast.FunctionDef | ast.AsyncFunctionDef, scope: str) -> str:
@@ -514,6 +586,78 @@ def _summary_count(output: str, name: str) -> int:
     return int(found[-1]) if found else 0
 
 
+def _is_generated_case(case: ET.Element, generated_file_name: str | None, detail: str = "") -> bool:
+    identity = "/".join((case.attrib.get("classname", ""), case.attrib.get("file", ""),
+                         case.attrib.get("name", ""), detail)).replace("\\", "/").lower()
+    if generated_file_name:
+        # Once a run-specific candidate filename is known, a generic
+        # smarttest_generated directory/classname is insufficient: it can
+        # refer to tests applied during a prior run.
+        return bool(
+            Path(case.attrib.get("file", "")).name == generated_file_name
+            or case.attrib.get("classname", "").endswith(Path(generated_file_name).stem)
+            or generated_file_name.lower() in identity
+            or Path(generated_file_name).stem.lower() in identity
+        )
+    return "smarttest_generated" in identity
+
+
+def _python_import_roots(source: str) -> set[str]:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return set()
+    roots: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            roots.update(alias.name.split(".", 1)[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            roots.add(node.module.split(".", 1)[0])
+    return roots
+
+
+def _missing_import_modules(output: str, failures: list[dict[str, Any]], cases: list[dict[str, Any]]) -> list[str]:
+    """Collect missing-module evidence from stdout and parsed JUnit details."""
+    diagnostic_text = "\n".join([output, *(str(item.get("detail", "")) for item in failures),
+                                  *(str(item.get("message", "")) for item in cases)])
+    return sorted(set(re.findall(r"No module named ['\"]([^'\"]+)['\"]", diagnostic_text)))
+
+
+def _known_project_import_roots(project_root: Path, project_intelligence: dict[str, Any] | None) -> set[str]:
+    roots = set(sys.stdlib_module_names) | set(BASE_MODULES)
+    if isinstance(project_intelligence, dict):
+        dependencies = project_intelligence.get("dependencies", {})
+        roots.update(str(item).split(".", 1)[0] for item in dependencies.get("runtime_import_roots", []))
+        roots.update(str(item).split(".", 1)[0] for item in dependencies.get("test_import_roots", []))
+        roots.update(str(item).split(".", 1)[0] for item in dependencies.get("third_party_import_roots", []))
+        roots.update(str(item).split(".", 1)[0] for item in dependencies.get("stdlib_modules", []))
+    else:
+        for current, directories, filenames in os.walk(project_root):
+            relative = Path(current).relative_to(project_root)
+            directories[:] = [name for name in directories if name not in IGNORED_DIRS and name != "smarttest_generated"]
+            if "smarttest_generated" in relative.parts:
+                continue
+            for filename in filenames:
+                if not filename.endswith(".py"):
+                    continue
+                try:
+                    roots.update(_python_import_roots((Path(current) / filename).read_text(encoding="utf-8", errors="replace")))
+                except OSError:
+                    continue
+    try:
+        declared, _inferred = _project_dependencies(project_root)
+    except (OSError, ValueError, TypeError):
+        declared = []
+    distributions = {
+        re.sub(r"[-_.]+", "-", match.group(1)).lower()
+        for line in declared if (match := re.match(r"\s*([A-Za-z0-9_.-]+)", str(line)))
+    }
+    roots.update(name.replace("-", "_") for name in distributions)
+    roots.update(module for module, distribution in IMPORT_TO_DISTRIBUTION.items()
+                 if re.sub(r"[-_.]+", "-", distribution).lower() in distributions)
+    return roots
+
+
 def _generated_test_names(output: str, outcome: str, generated_file_name: str = "test_generated.py") -> list[str]:
     filename_pattern = re.escape(generated_file_name) if generated_file_name else r"[\w-]+\.py"
     matches = re.findall(
@@ -554,13 +698,7 @@ def _pytest_test_failures(report_path: Path, *, generated_file_name: str | None 
             "outcome": result.tag,
             "phase": phase,
             "category": _pytest_failure_category(detail, phase),
-            "generated": bool(
-                (generated_file_name and (
-                    Path(case.attrib.get("file", "")).name == generated_file_name
-                    or case.attrib.get("classname", "").endswith(Path(generated_file_name).stem)
-                ))
-                or "smarttest_generated" in (case.attrib.get("classname", "") + "/" + case.attrib.get("file", ""))
-            ),
+            "generated": _is_generated_case(case, generated_file_name, detail),
             "detail": detail,
         })
     return failures
@@ -589,14 +727,11 @@ def _pytest_test_cases(report_path: Path, *, generated_file_name: str | None = N
             "name": name,
             "classname": case.attrib.get("classname", ""),
             "file": case.attrib.get("file", ""),
-            "status": status,
+            "status": "collection_error" if status == "failed" and phase == "collection" else status,
             "phase": phase if issue is not None else "call",
             "failure_category": _pytest_failure_category(message, phase) if issue is not None else None,
             "duration_seconds": round(duration, 4),
-            "generated": bool(generated_file_name and (
-                Path(case.attrib.get("file", "")).name == generated_file_name
-                or case.attrib.get("classname", "").endswith(Path(generated_file_name).stem)
-            )),
+            "generated": _is_generated_case(case, generated_file_name, message),
             "test_type": _test_case_type(case, generated_file_name, generated_test_types or {}),
             "message": message,
         })
@@ -605,7 +740,9 @@ def _pytest_test_cases(report_path: Path, *, generated_file_name: str | None = N
 
 def _pytest_failure_phase(detail: str, outcome: str, name: str = "") -> str:
     text = f"{name}\n{detail}".lower()
-    if "during collection" in text or "error collecting" in text or "import file mismatch" in text or "collection error" in text:
+    if ("during collection" in text or "error collecting" in text or "import file mismatch" in text
+            or "collection error" in text or "collection failure" in text
+            or "importerror while importing test module" in text):
         return "collection"
     if "during teardown" in text or "teardown" in text and outcome == "error":
         return "teardown"
@@ -634,15 +771,30 @@ def _pytest_failure_category(detail: str, phase: str) -> str:
 
 
 def _test_case_type(case: ET.Element, generated_file_name: str | None, test_types: dict[str, str]) -> str:
-    generated = bool(generated_file_name and (
-        Path(case.attrib.get("file", "")).name == generated_file_name
-        or case.attrib.get("classname", "").endswith(Path(generated_file_name).stem)
-    ))
-    if not generated:
+    if not _is_generated_case(case, generated_file_name):
         return "unclassified"
-    name = case.attrib.get("name", "").split("[", 1)[0]
+    raw_name = case.attrib.get("name", "").split("[", 1)[0]
+    normalized = raw_name.replace("::", ".").strip(".")
+    name = normalized.rsplit(".", 1)[-1]
     classname = case.attrib.get("classname", "").rsplit(".", 1)[-1]
-    return test_types.get(f"{classname}::{name}", test_types.get(name, "unclassified"))
+    module_stem = Path(generated_file_name).stem if generated_file_name else ""
+    if module_stem and normalized.startswith(module_stem + "."):
+        normalized = normalized[len(module_stem) + 1:]
+    if module_stem and normalized.startswith("tests.smarttest_generated."):
+        normalized = normalized.removeprefix("tests.smarttest_generated.")
+    qualified = f"{classname}::{name}" if classname else f"{normalized}::{name}"
+    if qualified in test_types:
+        return test_types[qualified]
+    if normalized in test_types:
+        return test_types[normalized]
+    exact = test_types.get(f"{classname}::{name}", test_types.get(name))
+    if exact:
+        return exact
+    # Collection errors are reported against a module, before pytest knows
+    # the individual function. Preserve the module's type when every test in
+    # this candidate has the same declared type; mixed candidates stay unknown.
+    candidate_types = set(test_types.values())
+    return next(iter(candidate_types)) if len(candidate_types) == 1 else "unclassified"
 
 
 def _pytest_metrics(report_path: Path, *, generated_file_name: str | None = None) -> dict[str, Any] | None:
@@ -655,25 +807,22 @@ def _pytest_metrics(report_path: Path, *, generated_file_name: str | None = None
         return None
     metrics: dict[str, Any] = {"collected": 0, "passed": 0, "failed": 0, "errors": 0, "collection_errors": 0, "skipped": 0,
                                "generated_passed": 0, "generated_failed": 0, "generated_skipped": 0,
+                               "generated_collection_errors": 0,
                                "generated_passed_tests": [], "generated_failed_tests": []}
     for case in root.iter("testcase"):
-        generated = (
-            (Path(case.attrib.get("file", "")).name == generated_file_name
-             or case.attrib.get("classname", "").endswith(Path(generated_file_name).stem))
-            if generated_file_name else
-            "smarttest_generated" in (case.attrib.get("classname", "") + "/" + case.attrib.get("file", ""))
-        )
         issue = next((child for child in case if child.tag in {"failure", "error", "skipped"}), None)
         case_detail = (case.attrib.get("name", "") + " " + (issue.attrib.get("message", "") if issue is not None else "") + " " + ((issue.text or "") if issue is not None else "")).lower()
+        generated = _is_generated_case(case, generated_file_name, case_detail)
         collection_error = issue is not None and issue.tag == "error" and (
             "collect" in case_detail or case.attrib.get("name", "").startswith(("tests.", "ERROR "))
+            or "smarttest_generated" in case_detail
         )
         if collection_error:
             metrics["errors"] += 1
             metrics["collection_errors"] += 1
             if generated:
-                metrics["generated_failed"] += 1
-                metrics["generated_failed_tests"].append(case.attrib.get("name", "collection_error"))
+                # This is a module collection failure, not an executed test failure.
+                metrics["generated_collection_errors"] += 1
             continue
         metrics["collected"] += 1
         if issue is None:

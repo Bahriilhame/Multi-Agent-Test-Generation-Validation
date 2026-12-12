@@ -106,11 +106,18 @@ def run_mutation_testing(
     baseline_clean: bool = True,
     compare_baseline: bool = False,
     seed: int = 0,
+    environment: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Mutate source copies and execute the same suite in the constrained Docker runner."""
     started = time.perf_counter()
     root = Path(project_root).resolve()
     output = Path(run_dir).resolve()
+    if environment is None:
+        # Resolve once for the entire mutation batch. The per-mutant Docker
+        # executions reuse this ephemeral mapping without checkpointing values.
+        from tools.project_intelligence import resolve_runner_environment
+
+        environment = resolve_runner_environment(root, output).get("values", {})
     if max_mutants < 1 or max_mutants > 100:
         raise ValueError("max_mutants must be between 1 and 100")
     if not baseline_clean:
@@ -160,6 +167,7 @@ def run_mutation_testing(
                 baseline_execution = run_in_docker(
                     project_copy, output / "mutants" / f"mutant-{index:03d}" / "baseline", "",
                     timeout_seconds=timeout_seconds, image=image,
+                    environment=environment,
                 )
                 baseline_invalid = (
                     baseline_execution.get("execution_status") in {"environment_error", "timeout", "runner_error", "collection_error", "no_tests_collected", "generation_error"}
@@ -179,6 +187,7 @@ def run_mutation_testing(
             execution = run_in_docker(
                 project_copy, output / "mutants" / f"mutant-{index:03d}" / "candidate", tests_source,
                 timeout_seconds=timeout_seconds, image=image,
+                environment=environment,
             )
             infra_error = (
                 execution.get("execution_status") in {"environment_error", "timeout", "runner_error", "collection_error", "no_tests_collected", "generation_error"}

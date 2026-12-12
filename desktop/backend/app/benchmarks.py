@@ -592,6 +592,20 @@ class BenchmarkService:
             if execution_paths:
                 execution_path = execution_paths[-1]
                 logs = execution_path.parent / "pytest-docker.txt"
+                candidate_durations = []
+                for path in execution_paths:
+                    value = self._json(path, {}) or {}
+                    duration = value.get("duration_seconds")
+                    if isinstance(duration, (int, float)) and duration >= 0:
+                        candidate_durations.append(float(duration))
+                baseline_execution = self._json(root / "baseline" / "logs" / "execution-result.json", {}) or {}
+                baseline_duration = baseline_execution.get("duration_seconds")
+                if isinstance(baseline_duration, (int, float)) and baseline_duration >= 0:
+                    candidate_durations.append(float(baseline_duration))
+                if candidate_durations:
+                    # Recompute the view from persisted Pytest artifacts without
+                    # editing the archived task result; mutant runs are reported separately.
+                    hydrated["docker_duration_seconds"] = round(sum(candidate_durations), 3)
             else:
                 execution_path = root / "baseline" / "logs" / "execution-result.json"
         else:

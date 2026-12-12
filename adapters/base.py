@@ -37,6 +37,7 @@ class ProjectInfo:
     unsupported_reason: str | None = None
     primary_language: str | None = None
     detected_test_tools: list[str] = field(default_factory=list)
+    documentation_files: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -109,8 +110,15 @@ def inspect_project(root: str | Path) -> ProjectInfo:
                 source_counts[lang] = source_counts.get(lang, 0) + 1
     language_counts = source_counts or counts
     languages = sorted(language_counts, key=lambda x: (-language_counts[x], x))
-    config_filenames = {"pyproject.toml", "pytest.ini", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "Pipfile.lock", "poetry.lock", "uv.lock", "pdm.lock", "pixi.lock", "environment.yml", "environment.yaml", "package.json", "pom.xml", "build.gradle", "build.gradle.kts", "jest.config.js", "vitest.config.ts", "tox.ini", "Makefile", "Dockerfile", "go.mod", "Cargo.toml", "Gemfile", "composer.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"}
-    configs = [p for p in files if p.name in config_filenames]
+    config_filenames = {"pyproject.toml", "pytest.ini", "setup.py", "setup.cfg", "Pipfile", "Pipfile.lock", "poetry.lock", "uv.lock", "pdm.lock", "pixi.lock", "environment.yml", "environment.yaml", "tox.ini", "Makefile", "pom.xml", "build.gradle", "build.gradle.kts", "go.mod", "Cargo.toml", "Gemfile", "composer.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", ".coveragerc", ".python-version", "runtime.txt", "Procfile"}
+    configs = [p for p in files if p.name in config_filenames
+               or p.name.startswith(("requirements", "Dockerfile", "docker-compose"))
+               or p.name in {"compose.yml", "compose.yaml"}
+               or (".github" in p.parts and "workflows" in p.parts and p.suffix.lower() in {".yml", ".yaml"})]
+    documentation_names = {"README", "CONTRIBUTING", "ARCHITECTURE", "DESIGN", "DEVELOPMENT", "AGENTS"}
+    documentation = [p for p in files if (p.stem.split(".")[0].upper() in documentation_names and p.suffix.lower() in {"", ".md", ".rst", ".txt"})
+                     or ("docs" in p.parts and p.suffix.lower() in {".md", ".rst", ".txt"})]
+    documentation.sort(key=lambda p: (0 if p.name.lower().startswith("readme") else 1, len(p.parts), p.as_posix().lower()))
     tests = [p for p in files if p.name.startswith(("test_",)) or ".test." in p.name or ".spec." in p.name or "tests" in p.parts or "test" in p.parts]
     sources = [p for p in files if p.suffix in ext_language and p not in tests]
     frameworks: set[str] = set()
@@ -135,6 +143,7 @@ def inspect_project(root: str | Path) -> ProjectInfo:
         else:
             managers.add("pip")
     if "package.json" in config_names: managers.add("npm")
+    if "Dockerfile" in config_names or any(p.name.startswith("Dockerfile") for p in configs): managers.add("Docker")
     if "pnpm-lock.yaml" in config_names: managers.add("pnpm")
     if "yarn.lock" in config_names: managers.add("Yarn")
     if "pom.xml" in config_names: managers.add("Maven")
@@ -185,4 +194,5 @@ def inspect_project(root: str | Path) -> ProjectInfo:
         unsupported_reason="No executable adapter is registered for the detected primary language.",
         primary_language=languages[0] if languages else None,
         detected_test_tools=sorted(test_tools),
+        documentation_files=rel(documentation[:80]),
     )

@@ -23,6 +23,7 @@ from agents.generic_pipeline import (
     _unimplemented_functions,
     _calls_unimplemented,
     _fallback_analysis_plan,
+    _ground_analysis_plan,
     _record_llm_call,
     _record_llm_completion,
     _repair_unambiguous_test_markers,
@@ -61,6 +62,8 @@ def test_langgraph_state_schema_preserves_cli_quality_and_execution_options():
         "mutation_testing", "max_mutants", "require_test_type_markers", "min_quality_score",
         "max_repair_attempts", "workflow_timeout_seconds", "max_llm_calls", "workflow_elapsed_seconds",
     }.issubset(TestingState.__annotations__)
+    assert "runner_environment" not in TestingState.__annotations__
+    assert {"unvalidated_candidate", "scenario_dispositions"}.issubset(TestingState.__annotations__)
 
 
 def test_generic_langgraph_workflow_resumes_after_sqlite_checkpoint(tmp_path, monkeypatch):
@@ -95,12 +98,11 @@ def test_generated_test_code_requires_assertive_pytest_function():
     assert "test_value" in _extract_code("```python\ndef test_value():\n    assert 2 == 2\n```")
     with pytest.raises(ValueError, match="no pytest"):
         _extract_code("def helper():\n    return 1")
-    filtered = _extract_code(
-        "def test_existing():\n    assert True\n\ndef test_new():\n    assert 1 + 1 == 2\n",
-        ["test_existing"],
-    )
-    assert "def test_existing" not in filtered
-    assert "def test_new" in filtered
+    with pytest.raises(ValueError, match="collide with existing project tests: test_existing"):
+        _extract_code(
+            "def test_existing():\n    assert True\n\ndef test_new():\n    assert 1 + 1 == 2\n",
+            ["test_existing"],
+        )
     auto_imported = _extract_code("def test_raises():\n    with pytest.raises(ValueError):\n        int('x')\n")
     assert auto_imported.startswith("import pytest\n")
 
@@ -134,6 +136,114 @@ def test_generated_import_validation_rejects_missing_symbols_from_project_module
     (tmp_path / "calculator.py").write_text("def average(values): return sum(values) / len(values)\n", encoding="utf-8")
     with pytest.raises(ValueError, match="imports reference missing project symbols.*add"):
         _extract_code("from calculator import add\ndef test_add(): assert add(1, 2) == 3", project_root=tmp_path)
+
+
+def test_generated_import_validation_repairs_candidate_only_alias_conflict_from_source_proof(tmp_path):
+    (tmp_path / "service.py").write_text("from jose import jwt\n\ndef encode(payload): return jwt.encode(payload, 'secret')\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text("[project]\ndependencies = ['python-jose>=3']\n", encoding="utf-8")
+    corrected = _extract_code("import jwt\ndef test_encode(): assert jwt.encode({}, 'secret')", project_root=tmp_path)
+    assert "from jose import jwt" in corrected
+    assert "\nimport jwt\n" not in f"\n{corrected}\n"
+
+
+def test_nested_candidate_import_conflict_is_detected_and_repaired_but_optional_import_is_preserved(tmp_path):
+    from agents.generic_pipeline import _generated_import_conflicts, _repair_candidate_import_conflicts
+
+    (tmp_path / "service.py").write_text("from jose import jwt\ndef encode(value): return jwt.encode(value, 'secret')\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text("[project]\ndependencies = ['python-jose>=3']\n", encoding="utf-8")
+    candidate = (
+        "def test_token():\n"
+        "    def helper():\n"
+        "        import jwt\n"
+        "        return jwt.encode({'sub': 'a'}, 'secret')\n"
+        "    assert helper()\n"
+        "\ndef test_optional():\n"
+        "    try:\n"
+        "        def optional_loader():\n"
+        "            import jwt\n"
+        "            return jwt\n"
+        "    except ImportError:\n"
+        "        optional_loader = None\n"
+    )
+    conflicts = _generated_import_conflicts(ast.parse(candidate), tmp_path)
+    assert len(conflicts) == 1 and "import jwt" in conflicts[0]
+    corrected = _repair_candidate_import_conflicts(candidate, tmp_path)
+    assert corrected and "from jose import jwt" in corrected
+    assert "            import jwt" in corrected  # Optional fallback is not rewritten.
+
+
+def test_pytest_failure_phase_uses_junit_outcome_when_import_occurs_in_test_call():
+    from sandbox.generic_runner import _missing_import_modules, _pytest_failure_phase
+
+    assert _pytest_failure_phase("No module named 'jwt'\n    import jwt\n> helper()", "failure", "test_token") == "call"
+    assert _pytest_failure_phase("ImportError while importing test module\nNo module named 'jwt'", "error", "test_candidate") == "collection"
+    assert _missing_import_modules("pytest output omitted the traceback", [{"detail": "ModuleNotFoundError: No module named 'jwt'"}], []) == ["jwt"]
+
+
+def test_collection_import_repair_is_deterministic_and_preserves_candidate_assertions(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "service.py").write_text("from jose import jwt\ndef encode(value): return jwt.encode(value, 'secret')\n", encoding="utf-8")
+    (project / "pyproject.toml").write_text("[project]\ndependencies = ['python-jose>=3']\n", encoding="utf-8")
+    candidate = "import jwt\ndef test_encode_token():\n    token = jwt.encode({'sub': 'a'}, 'secret')\n    assert token\n"
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm", lambda *_a, **_k: pytest.fail("No LLM is needed for an unambiguous import correction"))
+    result = generate_node({
+        "project_path": str(project), "run_dir": str(tmp_path / "run"), "iteration": 1,
+        "max_iterations": 2, "llm_calls": 3, "max_llm_calls": 8, "llm_timeout_seconds": 20,
+        "generated_tests": candidate, "execution_result": {"execution_status": "collection_error", "generated_import_defects": ["jwt"]},
+        "analysis_plan": {"test_plan": []}, "existing_test_names": [], "existing_fixture_names": [],
+    })
+    assert result["llm_calls"] == 3
+    assert "from jose import jwt" in result["generated_tests"]
+    assert "assert token" in result["generated_tests"]
+    assert result["generator_changes"]["mode"] == "FAILURE_REPAIR"
+    trace = result["agent_trace"]
+    assert "AST source-proven import repair" in trace["tools_used"]
+    assert "configured LLM test generation" not in trace["tools_used"]
+    assert result["llm_calls"] == 3
+
+
+def test_grounded_plan_uses_source_contract_and_real_database_fixture(tmp_path):
+    (tmp_path / "repository.py").write_text(
+        "from sqlalchemy import select\nfrom sqlalchemy.ext.asyncio import AsyncSession\n"
+        "class SqlRepository:\n"
+        "    def __init__(self, session: AsyncSession): self.session = session\n"
+        "    async def find_by_id(self, key: int):\n"
+        "        model = await self.session.get(Record, key)\n"
+        "        if model is None:\n            return None\n"
+        "        return model.to_entity()\n"
+        "    async def find_all(self, customer_id: int | None = None) -> list[Record]:\n"
+        "        query = select(Record)\n"
+        "        if customer_id is not None:\n            query = query.where(Record.customer_id == customer_id)\n"
+        "        return list((await self.session.scalars(query)).all())\n",
+        encoding="utf-8",
+    )
+    intelligence = {
+        "branches": [
+            {"target": "repository.py::SqlRepository.find_by_id", "condition": "model is None", "evidence": "model is None",
+             "then_outcome": {"kind": "return", "expression": "None", "evidence": "return None"}},
+            {"target": "repository.py::SqlRepository.find_all", "condition": "customer_id is not None", "evidence": "customer_id is not None",
+             "then_outcome": {"kind": "unknown", "expression": "", "evidence": "unknown"},
+             "source_excerpt": "if customer_id is not None:\n    query = query.where(Record.customer_id == customer_id)",
+             "function_signature": "find_all(self, customer_id: int | None = None) -> list[Record]"},
+        ],
+        "architecture": {"modules": [{"file": "repository.py", "imports": [{"module": "sqlalchemy"}], "declarations": [
+            {"qualified_name": "SqlRepository.__init__", "signature": "__init__(self, session: AsyncSession)"},
+        ]}]},
+        "fixtures": {"accessible_to_generated_suite": [{"name": "test_session", "resource_kinds": ["database"]}]},
+    }
+    plan = {"test_plan": [
+        {"target": "repository.py::SqlRepository.find_by_id", "evidence": "model is None", "test_type": "unit",
+         "expected_behavior": "uncertain", "oracle_confidence": "uncertain", "dependencies": []},
+        {"target": "repository.py::SqlRepository.find_all", "evidence": "customer_id is not None", "test_type": "unit",
+         "expected_behavior": "uncertain", "oracle_confidence": "uncertain", "dependencies": []},
+    ]}
+    grounded = _ground_analysis_plan(plan, tmp_path, intelligence)["test_plan"]
+    assert [item["oracle_confidence"] for item in grounded] == ["source_evaluated", "source_evaluated"]
+    assert all(item["test_type"] == "integration" for item in grounded)
+    assert all("test_session" in item["dependencies"] for item in grounded)
+    assert "returns None" in grounded[0]["expected_behavior"]
+    assert "predicate" in grounded[1]["expected_behavior"]
 
 
 def test_analyst_context_includes_safe_test_and_dependency_manifests(tmp_path):
@@ -197,6 +307,69 @@ def test_generated_suite_reuses_project_fixtures_instead_of_shadowing_them():
     )
     assert "def app" not in normalized
     assert "def test_page(app)" in normalized
+
+
+def test_generator_preserves_complete_plan_and_visible_fixture_evidence_at_prompt_tail(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    (project / "tests").mkdir(parents=True)
+    (project / "service.py").write_text("def token_value(): return 7\nasync def repository_value(session): return None\n", encoding="utf-8")
+    fixture_source = (
+        "import pytest\n"
+        "@pytest.fixture\n"
+        "async def test_session():\n    return 'isolated-session'\n\n"
+        "@pytest.fixture\n"
+        "async def async_client(test_session):\n    return test_session\n"
+    )
+    (project / "tests" / "conftest.py").write_text(fixture_source, encoding="utf-8")
+    plan = {"test_plan": [
+        {"scenario_id": "token-contract", "target": "service.py::token_value", "category": "branch",
+         "test_type": "unit", "priority": "high", "expected_behavior": "Return 7.",
+         "evidence": "service.py:1", "oracle_confidence": "source_evaluated", "inputs": "no special input"},
+        {"scenario_id": "repository-oracle-unclear", "target": "service.py::repository_value", "category": "branch",
+         "test_type": "unit", "priority": "medium", "expected_behavior": "The functional oracle is not statically established.",
+         "evidence": "service.py:2", "oracle_confidence": "uncertain", "inputs": "no safe input inferred"},
+        {"scenario_id": "repository-integration", "target": "service.py::repository_value", "category": "normal",
+         "test_type": "integration", "priority": "high", "expected_behavior": "Exercise the repository boundary with its visible async test fixtures.",
+         "evidence": "service.py:2", "oracle_confidence": "source_evaluated", "dependencies": ["test_session"]},
+    ]}
+    intelligence = {"architecture": {"modules": [{"file": "service.py", "declarations": [
+        {"name": "token_value", "qualified_name": "token_value"},
+        {"name": "repository_value", "qualified_name": "repository_value"},
+    ]}]}, "fixtures": {"accessible_to_generated_suite": [
+        {"name": "test_session", "path": "tests/conftest.py", "line": 3, "async": True, "scope": "function", "dependencies": []},
+        {"name": "async_client", "path": "tests/conftest.py", "line": 7, "async": True, "scope": "function", "dependencies": ["test_session"]},
+    ], "module_local_not_reusable": []}}
+    prompts = []
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm", lambda prompt, **_kwargs: prompts.append(prompt) or
+                        "import pytest\nfrom service import token_value, repository_value\n"
+                        "@pytest.mark.smarttest_unit\ndef test_token_value():\n    assert token_value() == 7\n\n"
+                        "@pytest.mark.smarttest_integration\n@pytest.mark.asyncio\n"
+                        "async def test_repository_value(async_client, test_session):\n"
+                        "    assert await repository_value(test_session) is None\n")
+    generated = generate_node({
+        "project_path": str(project), "run_dir": str(tmp_path / "run"), "iteration": 0,
+        "max_iterations": 1, "llm_calls": 0, "max_llm_calls": 8, "llm_timeout_seconds": 20,
+        "source_context": "source evidence " * 1600, "project_intelligence_context": "broad inventory " * 1400,
+        "project_intelligence": intelligence, "analysis_plan": plan, "existing_fixture_names": ["test_session", "async_client"],
+        "existing_tests_context": "", "existing_test_names": [], "uncovered_details": [], "require_test_type_markers": True,
+        "agent_profiles": {"generator": {"max_prompt_chars": 12_000}},
+    })
+    assert len(prompts) == 1
+    prompt = prompts[0]
+    assert len(prompt) <= 12_000
+    assert "token-contract" in prompt and "service.py::token_value" in prompt
+    assert "repository-oracle-unclear" in prompt and "service.py::repository_value" in prompt
+    assert "repository-integration" in prompt and '"test_type":"integration"' in prompt
+    assert "async_client" in prompt and "test_session" in prompt
+    assert "async def async_client(test_session)" in prompt
+    assert "Return 7." in prompt
+    assert generated["scenario_dispositions"][0]["status"] == "target_in_candidate_behavior_unverified"
+    assert generated["scenario_dispositions"][1]["status"] == "target_in_candidate_behavior_unverified"
+    assert generated["scenario_dispositions"][1]["oracle_confidence"] == "uncertain"
+    assert generated["scenario_dispositions"][2]["status"] == "target_in_candidate_behavior_unverified"
+    assert generated["generated_test_count"] == 2
+    assert set(generated["generator_changes"]["project_fixtures_reused"]) == {"async_client", "test_session"}
+    assert generated["generation_error"] is None
 
 
 def test_source_context_prioritizes_uncovered_module_over_alphabetical_prefix(tmp_path):
@@ -392,6 +565,59 @@ def test_critic_skips_semantic_call_when_every_generated_test_failed(tmp_path, m
     assert result["critic_result"]["generated_failed_tests"] == ["test_bad"]
 
 
+def test_critic_reports_environment_block_as_unevaluable_and_preserves_candidate(tmp_path, monkeypatch):
+    from agents.generic_pipeline import _candidate_fingerprint
+
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", lambda *_args, **_kwargs: pytest.fail("Critic LLM must not run without collection evidence"))
+    code = "def test_token_roundtrip():\n    assert 1 == 1\n"
+    failure = "pydantic_core.ValidationError: DATABASE_URL and SECRET_KEY are required"
+    reviewed = critic_node({
+        "run_dir": str(tmp_path), "iteration": 0, "generated_tests": code,
+        "coverage_before": 84.2, "branch_coverage_before": 50,
+        "coverage_after": 0, "branch_coverage_after": 0, "coverage_available": True,
+        "execution_result": {
+            "execution_status": "environment_error", "exit_code": 4, "collected": 0,
+            "collected_tests": 0, "passed": 0, "failed": 0, "errors": 0,
+            "generated_passed": 0, "generated_failed": 0, "runner_diagnostic": failure,
+            "environment_errors": [failure], "test_failures": [],
+        },
+        "llm_calls": 1, "max_llm_calls": 8,
+    })
+    result = reviewed["critic_result"]
+    assert result["assessment_status"] == "not_evaluated_no_valid_suite"
+    assert result["score"] is None and result["heuristic_score"] is None
+    assert result["semantic_score"] is None
+    assert result["coverage_status"] == "unavailable"
+    assert result["coverage_improved"] is None
+    assert result["coverage_comparison_interpretable"] is False
+    assert result["line_coverage"] is None and result["branch_coverage"] is None
+    assert result["generated_execution_pass_rate"] is None
+    assert reviewed["accepted"] is False and reviewed["critic_repair_targets"] == []
+    assert reviewed["actionable_generator_targets"] == []
+    assert reviewed["best_candidate"] is None
+    assert reviewed["unvalidated_candidate"]["generated_tests"] == code
+    blocker = next(item for item in reviewed["problem_ledger"] if item["category"] == "ENVIRONMENT_CONFIGURATION")
+    assert blocker["status"] == "BLOCKED" and blocker["owner"] == "executor"
+    assert _candidate_fingerprint(reviewed["unvalidated_candidate"]["generated_tests"]) == reviewed["unvalidated_candidate"]["candidate_fingerprint"]
+    assert generic_workflow._retry_or_finish({**reviewed, "execution_result": {
+        "execution_status": "environment_error", "exit_code": 4, "collected": 0,
+        "runner_diagnostic": failure,
+    }, "iteration": 0, "max_iterations": 3}) == "finalize"
+    finalized = finalize_node({
+        **reviewed, "run_id": "environment-blocked", "run_dir": str(tmp_path / "final"),
+        "execution_result": {
+            "execution_status": "environment_error", "exit_code": 4, "collected": 0, "collected_tests": 0,
+            "runner_diagnostic": failure, "environment_errors": [failure],
+        },
+        "baseline_results": {"exit_code": 0, "execution_status": "completed", "collected": 24},
+        "coverage_before": 84.2, "branch_coverage_before": 50, "coverage_available": True,
+        "iteration_history": reviewed["iteration_history"], "errors": [], "llm_calls": 1,
+    })["final_report"]
+    assert Path(finalized["unvalidated_generated_tests_file"]).read_text(encoding="utf-8") == code
+    assert finalized["coverage_after"] is None
+    assert finalized["error_attribution"]["category"] == "environment_configuration"
+
+
 def test_critic_daily_quota_suspends_workflow_instead_of_routing_repair(tmp_path, monkeypatch):
     from tools.llm_provider import LLMProviderRequestError
 
@@ -571,6 +797,24 @@ def test_create_title():
     assert "@pytest.mark.smarttest_unit\ndef test_create_title" in repaired
     assert "smarttest_integration" not in repaired
     assert 'service.create("valid")' in repaired
+
+
+def test_unambiguous_plan_corrects_a_wrong_existing_test_type_marker():
+    source = """import pytest
+from repository import SqlRepository
+
+@pytest.mark.smarttest_unit
+async def test_missing_row(test_session):
+    repo = SqlRepository(test_session)
+    assert await repo.find_by_id(404) is None
+"""
+    state = {"require_test_type_markers": True, "analysis_plan": {"test_plan": [
+        {"target": "repository.py::SqlRepository.find_by_id", "test_type": "integration"},
+    ]}}
+    repaired = _repair_unambiguous_test_markers(source, state)
+    assert repaired is not None
+    assert "@pytest.mark.smarttest_integration" in repaired
+    assert "@pytest.mark.smarttest_unit" not in repaired
 
 
 def test_junit_generated_results_keep_unit_or_integration_type(tmp_path):
@@ -796,6 +1040,22 @@ def test_failed_generated_test_remains_repairable_when_semantic_critic_is_uncert
     }) == "repair"
 
 
+def test_environment_labeled_generated_failure_routes_only_when_critic_has_exact_candidate_target(tmp_path):
+    from graph.generic_workflow import _retry_or_finish
+
+    state = {
+        "critic_repair_targets": ["test_bad"], "actionable_generator_targets": [],
+        "repair_attempt": 0, "max_repair_attempts": 2, "llm_calls": 1, "max_llm_calls": 8,
+        "iteration": 0, "max_iterations": 3, "run_dir": str(tmp_path),
+        "execution_result": {"execution_status": "environment_error", "environment_errors": [],
+                             "generated_failed_tests": ["test_bad"], "repairable_generated_failures": ["test_bad"]},
+    }
+    assert _retry_or_finish(state) == "repair"
+    assert _retry_or_finish({**state, "critic_repair_targets": []}) == "repair"
+    infra = {**state, "execution_result": {"execution_status": "environment_error", "environment_errors": ["Docker daemon unavailable"]}}
+    assert _retry_or_finish(infra) == "finalize"
+
+
 def test_generator_duplicate_guard_reuses_prior_result_before_docker(tmp_path):
     run_dir = tmp_path / "run"
     run_dir.mkdir()
@@ -863,7 +1123,7 @@ def test_invalid_generated_output_reaches_critic_instead_of_ending_workflow(tmp_
         **generated, "run_dir": str(tmp_path / "run"), "source_context": "def value(): return 1",
         "llm_calls": generated["llm_calls"], "max_llm_calls": 8, "max_iterations": 2,
     })
-    assert "repeated existing test functions" in reviewed["critic_feedback"]
+    assert "collide with existing project tests" in reviewed["critic_feedback"]
     assert reviewed["critic_result"]["accepted"] is False
     assert reviewed["critic_result"]["assessment_status"] == "not_evaluated_no_valid_suite"
     assert reviewed["best_candidate"] is None
@@ -1099,6 +1359,164 @@ def test_validation_classifies_environment_error_without_repairing_test_suite(tm
     assert result["execution_result"]["execution_status"] == "environment_error"
     assert result["execution_result"]["environment_errors"]
     assert result["execution_result"]["full_suite_repair"] is False
+
+
+def test_generated_import_collection_error_routes_to_targeted_generator_repair(tmp_path, monkeypatch):
+    detail = (
+        "collection failure\nImportError while importing test module '/app/tests/smarttest_generated/test_candidate.py'.\n"
+        "tests/smarttest_generated/test_candidate.py:2: in <module>\n    import jwt\nE ModuleNotFoundError: No module named 'jwt'"
+    )
+    failure = {"name": "tests.smarttest_generated.test_candidate", "classname": "", "file": "", "outcome": "error",
+               "phase": "collection", "category": "generated_test_import", "generated": True, "detail": detail}
+    monkeypatch.setattr("agents.generic_pipeline.run_in_docker", lambda *_args, **_kwargs: {
+        "exit_code": 2, "timed_out": False, "execution_status": "collection_error", "collected": 0,
+        "passed": 0, "failed": 0, "errors": 1, "generated_passed": 0, "generated_failed": 0,
+        "generated_import_defects": ["jwt"], "infrastructure_missing_dependencies": [],
+        "project_test_files_detected": 24, "generated_test_file_name": "test_candidate.py",
+        "test_failures": [failure], "test_cases": [{"name": "tests.smarttest_generated.test_candidate", "status": "collection_error", "generated": True}],
+        "output": detail, "coverage": None,
+    })
+    execution = execute_node({
+        "project_path": str(tmp_path), "run_dir": str(tmp_path / "run"), "iteration": 0,
+        "generated_tests": "import jwt\ndef test_token(): assert jwt.encode({}, 'secret')\n", "timeout_seconds": 20,
+    })["execution_result"]
+    assert execution["execution_status"] == "collection_error"
+    assert execution["generated_failed"] == 0
+    assert execution["environment_errors"] == []
+    assert execution["repairable_generated_collection"] is True
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", lambda *_a, **_k: pytest.fail("Critic must use collection evidence, not an LLM"))
+    reviewed = critic_node({"run_dir": str(tmp_path / "run"), "iteration": 0,
+                            "generated_tests": "import jwt\ndef test_token(): assert jwt.encode({}, 'secret')\n",
+                            "execution_result": execution, "coverage_available": False, "min_quality_score": 70,
+                            "llm_calls": 0, "max_llm_calls": 8})
+    task = next(item for item in reviewed["problem_ledger"] if item["category"] == "GENERATED_IMPORT_ERROR")
+    assert task["owner"] == "generator"
+    assert task["status"] != "BLOCKED"
+    assert "__generated_suite__" in reviewed["actionable_generator_targets"]
+
+
+def test_nested_generated_import_call_failure_is_not_misclassified_as_environment(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "service.py").write_text("from jose import jwt\ndef encode(value): return jwt.encode(value, 'secret')\n", encoding="utf-8")
+    (project / "pyproject.toml").write_text("[project]\ndependencies = ['python-jose>=3']\n", encoding="utf-8")
+    detail = "ModuleNotFoundError: No module named 'jwt'\n    async def helper():\n        import jwt\n>       return jwt.encode({}, 'secret')"
+    failure = {"name": "test_token", "classname": "tests.smarttest_generated.test_candidate", "outcome": "failure",
+               "phase": "collection", "category": "dependency", "generated": True, "detail": detail}
+    monkeypatch.setattr("agents.generic_pipeline.run_in_docker", lambda *_args, **_kwargs: {
+        "exit_code": 1, "execution_status": "completed_with_failures", "collected": 28, "passed": 26,
+        "failed": 2, "errors": 0, "generated_passed": 1, "generated_failed": 1,
+        "generated_passed_tests": ["test_good"], "generated_failed_tests": ["test_token"],
+        "generated_import_defects": [], "infrastructure_missing_dependencies": [],
+        "missing_dependencies": ["jwt"], "generated_test_file_name": "test_candidate.py",
+        "test_failures": [failure], "output": detail, "coverage": {"totals": {"percent_covered": 80.0}},
+    })
+    executed = execute_node({
+        "project_path": str(project), "run_dir": str(tmp_path / "run"), "iteration": 0,
+        "generated_tests": "def test_token():\n    async def helper():\n        import jwt\n        return jwt.encode({}, 'secret')\n    assert True\n",
+        "timeout_seconds": 20,
+    })
+    result = executed["execution_result"]
+    assert result["execution_status"] == "completed_with_failures"
+    assert result["environment_errors"] == []
+    assert result["generated_import_defects"] == ["jwt"]
+    assert result["generated_import_defect_tests"] == ["test_token"]
+    assert result["generated_failed_tests"] == ["test_token"]
+    assert result["repairable_generated_failures"] == ["test_token"]
+    assert executed["coverage_after_available"] is True
+
+
+def test_repair_keeps_passing_tests_and_source_backed_import_fix_while_targeting_other_failure(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "service.py").write_text("from jose import jwt\ndef encode(value): return jwt.encode(value, 'secret')\n", encoding="utf-8")
+    (project / "pyproject.toml").write_text("[project]\ndependencies = ['python-jose>=3']\n", encoding="utf-8")
+    previous = (
+        "import jwt\n"
+        "def test_jwt_decode_token_raises_when_no_user_id():\n    assert jwt.encode({}, 'secret')\n"
+        "def test_good_one():\n    assert 1 + 1 == 2\n"
+        "def test_good_two():\n    assert 2 + 2 == 4\n"
+        "def test_order_repository_find_all_filters_by_customer_id():\n    assert False\n"
+    )
+    prompts = []
+    def llm(prompt, **_kwargs):
+        prompts.append(prompt)
+        return "def test_order_repository_find_all_filters_by_customer_id():\n    assert 5 - 2 == 3\n"
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm", llm)
+    result = generate_node({
+        "project_path": str(project), "run_dir": str(tmp_path / "run"), "iteration": 1,
+        "max_iterations": 2, "llm_calls": 3, "max_llm_calls": 8, "llm_timeout_seconds": 20,
+        "generated_tests": previous,
+        "execution_result": {"execution_status": "completed_with_failures", "generated_import_defects": ["jwt"],
+                             "generated_import_defect_tests": ["test_jwt_decode_token_raises_when_no_user_id"],
+                             "generated_failed_tests": ["test_jwt_decode_token_raises_when_no_user_id", "test_order_repository_find_all_filters_by_customer_id"],
+                             "generated_passed_tests": ["test_good_one", "test_good_two"], "failure_details": "IntegrityError: NOT NULL created_at"},
+        "critic_repair_targets": ["test_jwt_decode_token_raises_when_no_user_id", "test_order_repository_find_all_filters_by_customer_id"],
+        "analysis_plan": {"test_plan": []}, "existing_test_names": [], "existing_fixture_names": [],
+    })
+    code = result["generated_tests"]
+    assert "from jose import jwt" in code
+    assert "def test_good_one" in code and "def test_good_two" in code
+    assert "assert 5 - 2 == 3" in code
+    assert "\nimport jwt\n" not in f"\n{code}\n"
+    assert len(prompts) == 1 and "test_order_repository_find_all_filters_by_customer_id" in prompts[0]
+
+
+def test_candidate_execution_reconstructs_environment_in_runner_not_langgraph_state(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr("agents.generic_pipeline.run_in_docker", lambda *args, **kwargs: calls.append((args, kwargs)) or {
+        "exit_code": 4, "timed_out": False, "collected": 0, "passed": 0, "failed": 0, "errors": 0,
+        "generated_passed": 0, "generated_failed": 0, "environment_errors": ["DATABASE_URL missing"],
+        "test_failures": [], "output": "DATABASE_URL missing", "coverage": None,
+    })
+    state = {
+        "project_path": str(tmp_path), "run_dir": str(tmp_path / "run"), "iteration": 0,
+        "generated_tests": "def test_value(): assert True\n", "timeout_seconds": 20,
+    }
+    assert "runner_environment" not in state
+    execute_node(state)
+    assert len(calls) == 1
+    assert "environment" not in calls[0][1]
+
+
+def test_validation_preserves_runner_pydantic_environment_classification(tmp_path, monkeypatch):
+    monkeypatch.setattr("agents.generic_pipeline.run_in_docker", lambda *_args, **_kwargs: {
+        "exit_code": 4, "timed_out": False, "collected": 0, "passed": 0, "failed": 0, "errors": 1,
+        "generated_passed": 0, "generated_failed": 0, "test_failures": [],
+        "output": "pydantic_core.ValidationError: DATABASE_URL Field required",
+        "runner_diagnostic": "pydantic_core.ValidationError: DATABASE_URL Field required",
+        "runner_failure_category": "environment_configuration",
+        "runner_failure_phase": "project_settings_initialization", "coverage": None,
+    })
+    result = execute_node({
+        "project_path": str(tmp_path), "run_dir": str(tmp_path / "run"), "iteration": 0,
+        "generated_tests": "def test_example(): assert True\n", "timeout_seconds": 20,
+    })["execution_result"]
+    assert result["execution_status"] == "environment_error"
+    assert result["runner_failure_category"] == "environment_configuration"
+    assert result["runner_failure_phase"] == "project_settings_initialization"
+
+
+def test_validation_trace_separates_pytest_and_mutation_durations(tmp_path, monkeypatch):
+    monkeypatch.setattr("agents.generic_pipeline.run_in_docker", lambda *_args, **_kwargs: {
+        "exit_code": 0, "timed_out": False, "collected": 1, "passed": 1, "failed": 0, "errors": 0,
+        "generated_passed": 1, "generated_failed": 0, "generated_passed_tests": ["test_example"],
+        "generated_failed_tests": [], "execution_status": "passed", "duration_seconds": 12.3,
+        "test_failures": [], "output": "1 passed", "coverage": {"totals": {
+            "percent_statements_covered": 100, "percent_branches_covered": 100, "percent_covered": 100,
+            "num_statements": 1, "num_branches": 0, "missing_lines": 0, "missing_branches": 0,
+        }, "files": {}},
+    })
+    monkeypatch.setattr("experiments.generic_mutation.run_mutation_testing", lambda *_args, **_kwargs: {
+        "status": "completed", "mutants_generated": 1, "mutants_executed": 1, "killed": 1,
+        "survived": 0, "mutation_score": 100, "duration_seconds": 94.8, "mutants": [],
+    })
+    result = execute_node({"project_path": str(tmp_path), "run_dir": str(tmp_path / "run"), "iteration": 0,
+                           "generated_tests": "def test_example():\n    assert True\n", "timeout_seconds": 20,
+                           "mutation_testing": True, "baseline_results": {"exit_code": 0}})
+    summary = result["agent_trace"]["output_summary"]
+    assert summary["execution_duration_seconds"] == 12.3
+    assert summary["mutation_duration_seconds"] == 94.8
 
 
 def test_validation_does_not_repair_or_mutate_after_pytest_runner_failure(tmp_path, monkeypatch):
@@ -1342,6 +1760,18 @@ def test_full_coverage_does_not_imply_tests_are_accepted(tmp_path):
     assert result["final_report"]["iterations"] == 0
 
 
+def test_final_report_prefers_recorded_baseline_stop_reason_when_no_iteration_ran(tmp_path):
+    (tmp_path / "stop_reason.json").write_text(json.dumps({"reason": "collection_error", "iteration": 0}), encoding="utf-8")
+    result = finalize_node({
+        "run_dir": str(tmp_path), "baseline_results": {"execution_status": "collection_error", "collected": 0,
+                                                         "project_test_files_detected": 9, "exit_code": 4},
+        "iteration": 0, "iteration_history": [], "llm_calls": 0,
+    })["final_report"]
+    assert result["iterations"] == 0
+    assert result["stop_reason"] == "collection_error"
+    assert result["error_attribution"]["phase"] == "baseline"
+
+
 def test_final_report_uses_explicit_timeout_and_error_statuses(tmp_path):
     timed_out = finalize_node({
         "run_dir": str(tmp_path / "timeout"),
@@ -1416,6 +1846,30 @@ def test_analysis_stops_early_when_runner_image_lacks_project_dependencies(tmp_p
     assert built["image"] == "smarttest-project:test"
 
 
+def test_safe_analysis_failure_preserves_baseline_and_inspection_evidence(tmp_path, monkeypatch):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "app.py").write_text("def run(): return 1\n", encoding="utf-8")
+    (tmp_path / "tests" / "conftest.py").write_text("import httpx\n", encoding="utf-8")
+    info = ProjectInfo(root=str(tmp_path), name="blocked", languages=["Python"], primary_language="Python",
+                       source_files=["src/app.py"], supported=True, adapter="python")
+    monkeypatch.setattr("agents.generic_pipeline.detect_project", lambda _root: info)
+    monkeypatch.setattr("agents.generic_pipeline.ensure_runner_image", lambda: None)
+    monkeypatch.setattr("agents.generic_pipeline.build_project_image", lambda *_args, **_kwargs: ("smarttest-project:test", ["httpx"]))
+    baseline = {"exit_code": 4, "collected": 0, "passed": 0, "failed": 0, "errors": 0,
+                "project_test_files_detected": 1, "missing_dependencies": ["httpx"],
+                "execution_status": "environment_error", "runner_diagnostic": "No module named 'httpx'",
+                "output": "ImportError: httpx", "coverage": None, "test_failures": []}
+    monkeypatch.setattr("agents.generic_pipeline.run_in_docker", lambda *_args, **_kwargs: baseline)
+    safe_analyze = generic_workflow._safe(analyze_node)
+    result = safe_analyze({"project_path": str(tmp_path), "run_dir": str(tmp_path / "run"), "docker_image": "auto"})
+    assert result["run_blocker"]["category"] == "missing_project_dependency"
+    assert result["baseline_results"]["execution_status"] == "environment_error"
+    assert result["baseline_results"]["project_test_files_detected"] == 1
+    assert result["project_intelligence"]["baseline_evidence"]["execution_status"] == "environment_error"
+    assert [item.replace("\\", "/") for item in result["project_structure"]["test_files"]] == ["tests/conftest.py"]
+
+
 def test_project_image_auto_installs_declared_and_detected_dependencies(tmp_path, monkeypatch):
     project = tmp_path / "project"
     project.mkdir()
@@ -1443,6 +1897,40 @@ def test_project_image_auto_installs_declared_and_detected_dependencies(tmp_path
     assert "--target=/opt/project-dependencies" in dockerfile
     assert "PYTHONPATH=/opt/project-dependencies:/app" in dockerfile
     assert "COPY --chown=tester:tester" in dockerfile
+    assert len(calls) == 2
+
+
+def test_project_image_includes_test_only_imports_and_declared_test_groups(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    (project / "src" / "shop").mkdir(parents=True)
+    (project / "tests").mkdir()
+    (project / "src" / "shop" / "service.py").write_text("def value(): return 1\n", encoding="utf-8")
+    (project / "tests" / "conftest.py").write_text(
+        "from httpx import AsyncClient\nimport pytest_asyncio\n", encoding="utf-8")
+    (project / "tests" / "test_service.py").write_text(
+        "from shop.service import value\nimport httpx\ndef test_value(): assert value() == 1\n", encoding="utf-8")
+    (project / "pyproject.toml").write_text(
+        '[project]\nname="shop"\n[project.optional-dependencies]\ntest=["httpx>=0.27"]\ncloud=["boto3>=1.30"]\n'
+        '[dependency-groups]\ntest=[{include-group="async-support"}]\n'
+        'async-support=["pytest-asyncio>=0.23"]\n', encoding="utf-8")
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        if command[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(command, 1, "", "not found")
+        if command[:2] == ["docker", "build"]:
+            return subprocess.CompletedProcess(command, 0, "built", "")
+        raise AssertionError(command)
+
+    monkeypatch.setattr("sandbox.dependency_image.subprocess.run", fake_run)
+    image, inferred = build_project_image(project, tmp_path / "run")
+    requirements = (tmp_path / "run" / "runtime" / "image-build" / "requirements-auto.txt").read_text(encoding="utf-8")
+    assert image.startswith("smarttest-project:")
+    assert "httpx>=0.27" in requirements and "pytest-asyncio>=0.23" in requirements
+    assert "boto3" not in requirements
+    assert "httpx" in inferred and "pytest_asyncio" in inferred
+    assert "shop" not in requirements and "tests" not in requirements
     assert len(calls) == 2
 
 
@@ -1481,6 +1969,21 @@ def test_project_python_pin_must_satisfy_declared_requires_python(tmp_path):
 def test_broad_python_requirement_prefers_current_runner_minor(tmp_path):
     (tmp_path / "pyproject.toml").write_text('[project]\nrequires-python = ">=3.11"\n', encoding="utf-8")
     assert dependency_image._python_version(tmp_path) == "3.12"
+
+
+def test_dockerfile_python_base_is_used_as_version_evidence_without_building_it(tmp_path):
+    (tmp_path / "Dockerfile").write_text("FROM python:3.11-slim\nRUN echo project setup is never executed\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text('[project]\nrequires-python = ">=3.10,<3.12"\n', encoding="utf-8")
+    assert dependency_image._python_version(tmp_path) == "3.11"
+
+
+def test_ci_python_matrix_is_used_as_compatible_runner_evidence(tmp_path):
+    workflow = tmp_path / ".github" / "workflows"
+    workflow.mkdir(parents=True)
+    (workflow / "tests.yml").write_text(
+        "strategy:\n  matrix:\n    python-version: ['3.10', '3.11']\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text('[project]\nrequires-python = ">=3.10,<3.12"\n', encoding="utf-8")
+    assert dependency_image._python_version(tmp_path) == "3.11"
 
 
 def test_project_image_reuses_local_runner_only_when_python_minor_matches(tmp_path, monkeypatch):
@@ -1527,6 +2030,117 @@ def test_analysis_passes_existing_test_names_and_relevant_test_source(tmp_path, 
     assert "add(1, 2)" in result["existing_tests_context"]
 
 
+def test_analysis_inspects_project_before_image_preparation_and_reuses_context(tmp_path, monkeypatch):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "service.py").write_text("def value(flag):\n    if flag: return 1\n    return 0\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_service.py").write_text("def test_value(): pass\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text("# Service\nThe service validates a request before storing it.\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text('[project]\nname="sample"\n', encoding="utf-8")
+    info = ProjectInfo(
+        root=str(tmp_path), name="sample", languages=["Python"], primary_language="Python",
+        source_files=["src/service.py"], config_files=["pyproject.toml"],
+        documentation_files=["README.md"], supported=True, adapter="python",
+    )
+    monkeypatch.setattr("agents.generic_pipeline.detect_project", lambda _root: info)
+    monkeypatch.setattr("agents.generic_pipeline.ensure_runner_image", lambda: None)
+    build_observations = []
+
+    def build(_root, run_dir, **kwargs):
+        preflight_path = Path(run_dir) / "project_intelligence.pre_environment.json"
+        preflight = json.loads(preflight_path.read_text(encoding="utf-8"))
+        build_observations.append((preflight, kwargs.get("project_intelligence")))
+        return "smarttest-project:preflight", []
+
+    monkeypatch.setattr("agents.generic_pipeline.build_project_image", build)
+    monkeypatch.setattr("agents.generic_pipeline.run_in_docker", lambda *_args, **_kwargs: {
+        "exit_code": 0, "collected": 1, "passed": 1, "failed": 0, "errors": 0,
+        "missing_dependencies": [], "coverage": {"totals": {"num_statements": 2}, "files": {}},
+        "execution_status": "completed", "test_failures": [],
+    })
+    result = analyze_node({"project_path": str(tmp_path), "run_dir": str(tmp_path / "run"), "docker_image": "auto"})
+    assert len(build_observations) == 1
+    preflight, passed_model = build_observations[0]
+    assert "README.md" in [doc["path"] for doc in preflight["project_context"]["documentation"]]
+    assert passed_model["project"] == "sample"
+    assert result["project_intelligence"]["baseline_evidence"]["collected"] == 1
+    assert result["project_intelligence"]["baseline_evidence"]["execution_status"] == "completed"
+    events = [json.loads(line) for line in (tmp_path / "run" / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [event["status"] for event in events if event["node"] == "project_discovery"] == ["started", "completed"]
+    assert next(event for event in events if event["node"] == "environment_preflight" and event["status"] == "completed")["duration_seconds"] >= 0
+
+
+def test_analysis_resolves_required_settings_from_test_fixtures_before_baseline(tmp_path, monkeypatch):
+    (tmp_path / "app").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "app" / "config.py").write_text(
+        "from pydantic_settings import BaseSettings\nclass Settings(BaseSettings):\n    DATABASE_URL: str\n    SECRET_KEY: str\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app" / "service.py").write_text("def value(): return 1\n", encoding="utf-8")
+    (tmp_path / "tests" / "conftest.py").write_text(
+        "TEST_DATABASE_URL = 'sqlite+aiosqlite:///:memory:'\nimport pytest\n@pytest.fixture\ndef db(): return create_async_engine(TEST_DATABASE_URL)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "test_service.py").write_text("def test_value(): assert True\n", encoding="utf-8")
+    monkeypatch.setattr("agents.generic_pipeline.ensure_runner_image", lambda: None)
+    monkeypatch.setattr("agents.generic_pipeline.build_project_image", lambda *_args, **_kwargs: ("smarttest-project:test", []))
+    observed = []
+    monkeypatch.setattr("agents.generic_pipeline.run_in_docker", lambda *_args, **kwargs: observed.append(kwargs.get("environment")) or {
+        "exit_code": 0, "collected": 1, "passed": 1, "failed": 0, "errors": 0, "missing_dependencies": [],
+        "coverage": {"totals": {}, "files": {}}, "execution_status": "completed", "test_failures": [],
+    })
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", lambda *_args, **_kwargs: pytest.fail("preflight must not call an LLM when static evidence suffices"))
+    result = analyze_node({"project_path": str(tmp_path), "run_dir": str(tmp_path / "run"), "docker_image": "auto"})
+    assert observed == [{"DATABASE_URL": "sqlite+aiosqlite:///:memory:", "SECRET_KEY": "smarttest-test-only-secret-key-not-for-production"}]
+    assert result["environment_plan"]["status"] == "ready"
+    assert "DATABASE_URL" in json.loads((tmp_path / "run" / "environment_preparation.json").read_text(encoding="utf-8"))["resolved_variable_names"]
+    assert result["project_intelligence"]["baseline_evidence"]["execution_status"] == "completed"
+
+
+def test_analysis_blocks_unknown_required_configuration_before_build_or_pytest(tmp_path, monkeypatch):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "config.py").write_text(
+        "from pydantic_settings import BaseSettings\nclass Settings(BaseSettings):\n    PAYMENT_API_KEY: str\n",
+        encoding="utf-8",
+    )
+    (tmp_path / ".env.example").write_text("PAYMENT_API_KEY=do-not-use\n", encoding="utf-8")
+    monkeypatch.setattr("agents.generic_pipeline.ensure_runner_image", lambda: pytest.fail("must block before image prep"))
+    monkeypatch.setattr("agents.generic_pipeline.build_project_image", lambda *_args, **_kwargs: pytest.fail("must block before build"))
+    monkeypatch.setattr("agents.generic_pipeline.run_in_docker", lambda *_args, **_kwargs: pytest.fail("must block before baseline"))
+    with pytest.raises(RuntimeError, match="could not be resolved safely") as caught:
+        analyze_node({"project_path": str(tmp_path), "run_dir": str(tmp_path / "run"), "docker_image": "auto"})
+    assert caught.value.category == "environment_configuration"
+    assert caught.value.state_update["baseline_results"]["execution_status"] == "environment_error"
+    assert "do-not-use" not in (tmp_path / "run" / "environment_preparation.json").read_text(encoding="utf-8")
+
+
+def test_existing_analyst_may_select_only_an_observed_test_fixture_for_ambiguous_settings(tmp_path, monkeypatch):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "config.py").write_text(
+        "from pydantic_settings import BaseSettings\nclass Settings(BaseSettings):\n    DATABASE_URL: str\n", encoding="utf-8")
+    (tmp_path / "tests" / "conftest.py").write_text(
+        "TEST_DATABASE_URL = 'sqlite+aiosqlite:///:first:'\nTEST_DB_URL = 'sqlite+aiosqlite:///:second:'\n"
+        "import pytest\n@pytest.fixture\ndef db_one(): return create_async_engine(TEST_DATABASE_URL)\n"
+        "@pytest.fixture\ndef db_two(): return create_async_engine(TEST_DB_URL)\n", encoding="utf-8")
+    observed = []
+    monkeypatch.setattr("agents.generic_pipeline.ensure_runner_image", lambda: None)
+    monkeypatch.setattr("agents.generic_pipeline.build_project_image", lambda *_args, **_kwargs: ("smarttest-project:test", []))
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", lambda *_args, **_kwargs: '{"mappings":[{"environment_name":"DATABASE_URL","test_setting":"TEST_DB_URL"}]}')
+    monkeypatch.setattr("agents.generic_pipeline.run_in_docker", lambda *_args, **kwargs: observed.append(kwargs.get("environment")) or {
+        "exit_code": 0, "collected": 1, "passed": 1, "failed": 0, "errors": 0, "missing_dependencies": [],
+        "coverage": {"totals": {}, "files": {}}, "execution_status": "completed", "test_failures": [],
+    })
+    result = analyze_node({"project_path": str(tmp_path), "run_dir": str(tmp_path / "run"), "docker_image": "auto",
+                           "agent_profiles": {"analyst": {"max_output_tokens": 200}}})
+    assert observed == [{"DATABASE_URL": "sqlite+aiosqlite:///:second:"}]
+    assert result["environment_plan"]["analyst_interpretation"]["approved_mappings"] == {"DATABASE_URL": "TEST_DB_URL"}
+    assert result["llm_calls"] == 1
+    prompt = (tmp_path / "run" / "prompts" / "analyst_environment_preflight.txt").read_text(encoding="utf-8")
+    assert "sqlite+aiosqlite:///:second:" not in prompt
+
+
 def test_analysis_rebuilds_image_for_missing_dynamic_import(tmp_path, monkeypatch):
     info = ProjectInfo(root=str(tmp_path), name="dynamic", languages=["Python"], source_files=[], supported=True, adapter="python")
     monkeypatch.setattr("agents.generic_pipeline.detect_project", lambda _root: info)
@@ -1551,6 +2165,26 @@ def test_analysis_rebuilds_image_for_missing_dynamic_import(tmp_path, monkeypatc
     assert build_calls == [None, ["flask_sqlalchemy"]]
     assert run_calls == ["smarttest-project:run1", "smarttest-project:run2"]
     assert result["docker_image"] == "smarttest-project:run2"
+
+
+def test_dependency_image_applies_only_unambiguous_direct_versions_from_uv_lock(tmp_path):
+    (tmp_path / "uv.lock").write_text(
+        'version = 1\n[[package]]\nname = "fastapi"\nversion = "0.115.0"\n'
+        '[[package]]\nname = "pytest"\nversion = "8.3.3"\n'
+        '[[package]]\nname = "ambiguous"\nversion = "1.0"\n'
+        '[[package]]\nname = "ambiguous"\nversion = "2.0"\n', encoding="utf-8")
+    resolved = dependency_image._pin_from_supported_lockfile(tmp_path, ["fastapi>=0.1", "pytest", "ambiguous>=1", "custom @ https://example.invalid/pkg.whl"])
+    assert resolved == ["fastapi==0.115.0", "pytest==8.3.3", "ambiguous>=1", "custom @ https://example.invalid/pkg.whl"]
+
+
+def test_async_sqlite_test_fixture_adds_its_driver_to_the_prepared_image(tmp_path):
+    intelligence = {"architecture": {"modules": []}, "dependencies": {"runtime_import_roots": [], "test_import_roots": []},
+                    "environment_preparation": {"configuration_candidates": [
+                        {"test_setting": "TEST_DATABASE_URL", "source": "tests/conftest.py", "scheme": "sqlite+aiosqlite", "test_only": True}
+                    ]}}
+    requirements, inferred = dependency_image._project_dependencies(tmp_path, project_intelligence=intelligence)
+    assert "aiosqlite" in requirements
+    assert "aiosqlite" in inferred
 
 
 def test_generated_test_code_rejects_process_and_network_imports():
@@ -2069,6 +2703,93 @@ def test_low_critic_score_conflicting_with_passed_branch_proof_requires_review_n
     assert review["critic_repair_targets"] == []
 
 
+def test_humaneval127_unsupported_closed_interval_claim_stays_uncertain_without_repair(tmp_path, monkeypatch):
+    source = '''def intersection(interval1, interval2):
+    """Example: intersection((1, 3), (2, 4)) is (2, 3), whose length is 1, not prime."""
+    l = max(interval1[0], interval2[0])
+    r = min(interval1[1], interval2[1])
+    length = r - l
+    if length > 0 and is_prime(length):
+        return "YES"
+    return "NO"
+'''
+    tests = '''def test_intersection_prime_length_yes():
+    assert intersection((0, 5), (3, 5)) == "YES"
+def test_intersection_nonprime_length_no():
+    assert intersection((1, 7), (3, 7)) == "NO"
+def test_intersection_no_overlap_returns_no():
+    assert intersection((1, 2), (3, 4)) == "NO"
+    assert intersection((5, 5), (5, 5)) == "NO"
+def test_intersection_is_prime_edge_cases():
+    assert intersection((0, 1), (2, 3)) == "NO"
+    assert intersection((0, 2), (1, 2)) == "NO"
+    assert intersection((0, 3), (1, 3)) == "YES"
+'''
+    response = {
+        "dimensions": {"contract": 4, "assertions": 6, "edge_cases": 5, "independence": 20},
+        "dimension_justifications": {
+            "contract": "Generated tests miss the closed-interval length definition, leaving contract partially unchecked.",
+            "assertions": "Tests assert correct outputs for several scenarios but omit the off-by-one case.",
+            "edge_cases": "Edge-case test covers negative bounds but not the minimal overlapping interval where start equals end.",
+            "independence": "All tests are independent and do not share mutable state.",
+        },
+        "issues": [{"test_name": "source", "severity": "major", "category": "source_defect",
+                    "evidence": "length = r - l", "reason": "Off-by-one error for closed intervals, length should be r - l + 1.",
+                    "suggestion": "Change to length = r - l + 1."}],
+        "summary": "The passing suite misses the closed-interval definition.",
+        "feedback_for_generator": [], "feedback_for_analyst": [], "next_iteration_strategy": "Review the contract.",
+    }
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", lambda *_a, **_k: json.dumps(response))
+    execution = {"execution_status": "passed", "exit_code": 0, "collected_tests": 5, "passed_tests": 5,
+                 "failed_tests": 0, "generated_passed": 4, "generated_failed": 0,
+                 "generated_passed_tests": ["test_intersection_prime_length_yes", "test_intersection_nonprime_length_no",
+                                             "test_intersection_no_overlap_returns_no", "test_intersection_is_prime_edge_cases"],
+                 "generated_failed_tests": [],
+                 "coverage": {"totals": {"percent_statements_covered": 93.75, "percent_branches_covered": 80,
+                                           "percent_covered": 88.46, "num_statements": 16, "num_branches": 10,
+                                           "missing_lines": 1, "missing_branches": 2}}}
+    result = critic_node({"run_dir": str(tmp_path), "iteration": 0, "generated_tests": tests,
+                          "source_context": source, "task_context": "The supplied example defines intersection length as r-l.",
+                          "execution_result": execution, "baseline_results": {"exit_code": 0},
+                          "coverage_before": 75, "coverage_after": 93.75,
+                          "branch_coverage_before": 50, "branch_coverage_after": 80,
+                          "coverage_available": True, "llm_calls": 0, "max_llm_calls": 8})
+    critic = result["critic_result"]
+    assert critic["semantic_score"] == 40
+    assert critic["score"] == 85
+    assert critic["semantic_unsupported_issues"][0]["test_name"] == "source"
+    assert critic["issues"] == []
+    assert critic["assessment_status"] == "uncertain" and critic["accepted"] is False
+    assert result["critic_repair_targets"] == []
+
+
+def test_critic_repair_attempt_preserves_each_prompt_and_raw_response(tmp_path, monkeypatch):
+    responses = [
+        {"summary": "first assessment", "dimensions": {"contract": 25, "assertions": 25, "edge_cases": 25, "independence": 25}},
+        {"summary": "second assessment", "dimensions": {"contract": 25, "assertions": 25, "edge_cases": 25, "independence": 25}},
+    ]
+    for response in responses:
+        response["dimension_justifications"] = {name: "The supplied test proves this dimension." for name in ("contract", "assertions", "edge_cases", "independence")}
+        response.update({"issues": [], "feedback_for_generator": [], "feedback_for_analyst": [],
+                         "next_iteration_strategy": "No repair needed."})
+    raw_responses = [json.dumps(response) for response in responses]
+    monkeypatch.setattr("agents.generic_pipeline.ask_llm_json", lambda *_a, **_k: raw_responses.pop(0))
+    base = {"run_dir": str(tmp_path), "iteration": 0, "generated_tests": "def test_value():\n    assert value() == 1\n",
+            "source_context": "def value():\n    return 1\n", "task_context": "value returns 1",
+            "execution_result": {"execution_status": "passed", "exit_code": 0, "generated_passed": 1,
+                                 "generated_failed": 0, "generated_passed_tests": ["test_value"]},
+            "coverage_available": False, "llm_calls": 0, "max_llm_calls": 8}
+    critic_node(base | {"repair_attempt": 0})
+    critic_node(base | {"repair_attempt": 1})
+    first_prompt = tmp_path / "prompts" / "critic_iteration-0.txt"
+    second_prompt = tmp_path / "prompts" / "critic_iteration-0_repair-1.txt"
+    first_response = tmp_path / "critic_response_iteration-0.txt"
+    second_response = tmp_path / "critic_response_iteration-0_repair-1.txt"
+    assert first_prompt.is_file() and second_prompt.is_file()
+    assert first_response.read_text(encoding="utf-8") == json.dumps(responses[0])
+    assert second_response.read_text(encoding="utf-8") == json.dumps(responses[1])
+
+
 def test_historical_python_functions_false_branch_critic_requires_review_not_rejection(tmp_path, monkeypatch):
     source = ("def clamp(value, lower, upper):\n"
               "    if lower > upper:\n        raise ValueError('lower must not exceed upper')\n"
@@ -2485,6 +3206,11 @@ def test_docker_runner_stages_tests_and_enforces_container_policy(tmp_path, monk
             return subprocess.CompletedProcess(command, 0, "", "")
         assert command[:3] == ["docker", "run", "-d"]
         lifecycle["started"] = True
+        env_file_path = Path(command[command.index("--env-file") + 1])
+        assert env_file_path.is_file()
+        assert "DATABASE_URL=sqlite+aiosqlite:///:memory:" in env_file_path.read_text(encoding="utf-8")
+        assert "SECRET_KEY=synthetic-test-value" in env_file_path.read_text(encoding="utf-8")
+        assert "synthetic-test-value" not in " ".join(command)
         bind = next(value for value in command if value.startswith("type=bind,source="))
         mounted = Path(bind.split("source=", 1)[1].split(",target=", 1)[0])
         assert (mounted / "pytest.ini").is_file()
@@ -2494,6 +3220,10 @@ def test_docker_runner_stages_tests_and_enforces_container_policy(tmp_path, monk
     staging_root = tmp_path / "short-docker-temp"
     monkeypatch.setenv("SMARTTEST_DOCKER_STAGING_DIR", str(staging_root))
     monkeypatch.setattr("sandbox.generic_runner.subprocess.run", fake_run)
+    monkeypatch.setattr("tools.project_intelligence.resolve_runner_environment", lambda *_args: {
+        "values": {"DATABASE_URL": "sqlite+aiosqlite:///:memory:", "SECRET_KEY": "synthetic-test-value"},
+        "status": "ready", "blockers": [],
+    })
     run_dir = tmp_path / "run"
     result = run_in_docker(
         project, run_dir,
@@ -2531,6 +3261,9 @@ def test_docker_runner_stages_tests_and_enforces_container_policy(tmp_path, monk
     assert calls[config_index][4:6] == ["sh", "-c"]
     assert "/app/smarttest_generated/test_generated.py" not in docker_run
     assert result["exit_code"] == 0
+    assert result["runner_environment_names"] == ["DATABASE_URL", "SECRET_KEY"]
+    assert result["runner_environment_values_persisted"] is False
+    assert result["runner_environment_status"] == "ready"
     assert result["container_policy"]["network"] == "none"
     assert "--tmpfs" in docker_run
     assert "/tmp/test-results:rw,noexec,nosuid,size=256m,mode=1777" in docker_run
@@ -2680,6 +3413,14 @@ def test_baseline_with_no_existing_tests_may_still_reach_agent_planning():
     assert generic_workflow._after(blocked) == "finalize"
 
 
+def test_missing_pydantic_settings_are_classified_as_environment_configuration():
+    from sandbox.generic_runner import _pydantic_settings_configuration_error
+
+    message = "pydantic_core._pydantic_core.ValidationError: 2 validation errors for Settings\nDATABASE_URL Field required\nSECRET_KEY Field required"
+    assert _pydantic_settings_configuration_error(message, 0)
+    assert not _pydantic_settings_configuration_error(message, 1)
+
+
 def test_project_test_detection_respects_custom_pytest_file_patterns(tmp_path):
     from sandbox.generic_runner import _project_test_file_count
 
@@ -2722,7 +3463,7 @@ def test_generic_mutation_testing_uses_isolated_source_copies_and_reports_surviv
     executions = []
 
     def fake_docker(mutant_project, run_dir, tests_source, **kwargs):
-        executions.append((Path(mutant_project), (Path(mutant_project) / "tests" / "conftest.py").is_file()))
+        executions.append((Path(mutant_project), (Path(mutant_project) / "tests" / "conftest.py").is_file(), kwargs.get("environment")))
         mutated = (Path(mutant_project) / "src" / "calculator.py").read_text(encoding="utf-8")
         killed = "a - b" in mutated or "a + 1" in mutated
         return {"exit_code": 1 if killed else 0, "timed_out": False, "collected": 1,
@@ -2732,13 +3473,15 @@ def test_generic_mutation_testing_uses_isolated_source_copies_and_reports_surviv
     monkeypatch.setattr("sandbox.generic_runner.run_in_docker", fake_docker)
     # generic_mutation imports the function directly, so patch its local binding.
     monkeypatch.setattr("experiments.generic_mutation.run_in_docker", fake_docker)
-    result = run_mutation_testing(project, "def test_add(): assert True", tmp_path / "run", image="test", max_mutants=5)
+    result = run_mutation_testing(project, "def test_add(): assert True", tmp_path / "run", image="test", max_mutants=5,
+                                 environment={"DATABASE_URL": "sqlite:///:memory:"})
     assert result["status"] == "completed"
     assert result["mutants_generated"] >= 1
     assert result["mutation_score"] is not None
     assert original.read_text(encoding="utf-8") == "def add(a, b):\n    return a + b\n"
-    assert all(path != project for path, _ in executions)
-    assert all(has_fixture_file for _, has_fixture_file in executions)
+    assert all(path != project for path, _has_fixture_file, _environment in executions)
+    assert all(has_fixture_file for _path, has_fixture_file, _environment in executions)
+    assert all(environment == {"DATABASE_URL": "sqlite:///:memory:"} for _path, _has_fixture_file, environment in executions)
     assert (tmp_path / "run" / "mutation_report.md").is_file()
 
 
@@ -2803,6 +3546,30 @@ def test_junit_metrics_use_candidate_file_identity_not_project_folder_name(tmp_p
     assert metrics["passed"] == 2
     assert metrics["generated_passed"] == 1
     assert metrics["generated_passed_tests"] == ["test_candidate"]
+
+
+def test_junit_collection_error_uses_candidate_test_module_identity_without_classname_or_file(tmp_path):
+    report = tmp_path / "pytest.xml"
+    report.write_text(
+        """<testsuite errors="1"><testcase name="tests.smarttest_generated.test_smarttest_ai_2514ac49aa">
+        <error message="collection failure">ImportError while importing test module '/app/tests/smarttest_generated/test_smarttest_ai_2514ac49aa.py'.
+        tests/smarttest_generated/test_smarttest_ai_2514ac49aa.py:2: in &lt;module&gt;
+            import jwt
+        E ModuleNotFoundError: No module named 'jwt'</error></testcase></testsuite>""", encoding="utf-8")
+    failures = _pytest_test_failures(report, generated_file_name="test_smarttest_ai_2514ac49aa.py")
+    assert failures[0]["generated"] is True
+    assert failures[0]["phase"] == "collection"
+    assert failures[0]["name"] == "tests.smarttest_generated.test_smarttest_ai_2514ac49aa"
+    cases = _pytest_test_cases(report, generated_file_name="test_smarttest_ai_2514ac49aa.py", generated_test_types={"test_smarttest_ai_2514ac49aa": "integration"})
+    assert cases[0]["status"] == "collection_error"
+    assert cases[0]["generated"] is True
+    assert cases[0]["test_type"] == "integration"
+    from sandbox.generic_runner import _pytest_metrics
+    metrics = _pytest_metrics(report, generated_file_name="test_smarttest_ai_2514ac49aa.py")
+    assert metrics["collected"] == 0
+    assert metrics["generated_collection_errors"] == 1
+    assert metrics["generated_failed"] == 0
+    assert metrics["errors"] == 1
 
 
 def test_docker_runner_timeout_is_reported_and_container_is_cleaned(tmp_path, monkeypatch):

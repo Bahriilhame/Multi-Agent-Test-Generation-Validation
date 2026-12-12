@@ -110,6 +110,58 @@ def validate_candidate_with_fake_docker(service, monkeypatch):
     return service.validate_candidate("run-1")
 
 
+def test_blocked_historical_run_recovers_all_generated_proposals_with_archived_evidence(tmp_path):
+    service, project, run_dir = make_service(tmp_path)
+    generated = run_dir / "generated_tests"
+    (generated / "test_generated_best.py").unlink()
+    (generated / "test_generated_unvalidated.py").write_text(
+        "import pytest\n"
+        "@pytest.mark.smarttest_unit\ndef test_unit_pass():\n    assert 2 + 2 == 4\n"
+        "@pytest.mark.smarttest_integration\ndef test_integration_pass():\n    assert 3 * 3 == 9\n"
+        "@pytest.mark.smarttest_integration\ndef test_integration_bad_one():\n    assert False\n"
+        "@pytest.mark.smarttest_integration\ndef test_integration_bad_two():\n    assert 1 == 0\n",
+        encoding="utf-8",
+    )
+    report = {
+        "status": "ERROR", "outcome": "technical_block", "final_test_suite": None,
+        "execution": {
+            "execution_status": "completed_with_failures", "collected": 28, "passed": 26, "failed": 2,
+            "generated_test_types": {"test_unit_pass": "unit", "test_integration_pass": "integration",
+                                      "test_integration_bad_one": "integration", "test_integration_bad_two": "integration"},
+            "test_cases": [
+                {"name": "test_unit_pass", "status": "passed", "generated": True, "test_type": "unit"},
+                {"name": "test_integration_pass", "status": "passed", "generated": True, "test_type": "integration"},
+            ],
+            "test_failures": [
+                {"name": "test_integration_bad_one", "outcome": "failure", "phase": "call", "category": "test_or_project_behavior", "generated": True, "detail": "AssertionError: expected true"},
+                {"name": "test_integration_bad_two", "outcome": "failure", "phase": "call", "category": "test_or_project_behavior", "generated": True, "detail": "AssertionError: expected one"},
+            ],
+            "coverage": {"totals": {"percent_covered": 83.63, "percent_branches_covered": 55.55}},
+        },
+    }
+    (run_dir / "report.json").write_text(json.dumps(report), encoding="utf-8")
+    with service.store.connect() as db:
+        db.execute("DELETE FROM proposals WHERE run_id='run-1'")
+        db.execute("UPDATE runs SET status='failed' WHERE id='run-1'")
+
+    # A fresh service object emulates Desktop/backend restart. Proposal recovery
+    # is lazy, only if no review state exists, and is stored for later sessions.
+    reopened = SmartTestService(service.repo_root, service.data_dir)
+    recovered = reopened.get_run("run-1")
+    proposals = recovered["proposals"]
+    assert len(proposals) == 4
+    by_name = {item["name"]: item for item in proposals}
+    assert by_name["test_unit_pass"]["test_type"] == "unit"
+    assert by_name["test_integration_bad_one"]["decision"] == "pending"
+    assert by_name["test_integration_bad_one"]["execution_evidence"][0]["detail"] == "AssertionError: expected true"
+    assert by_name["test_unit_pass"]["candidate_versions"][0]["origin"] == "AI Generated"
+    assert "def test_unit_pass" in by_name["test_unit_pass"]["proposed_code"]
+    assert by_name["test_integration_bad_one"]["execution_evidence"][0]["phase"] == "call"
+    assert by_name["test_integration_bad_one"]["execution_evidence"][0]["phase_source"] == "derived_from_junit_failure_outcome"
+    assert recovered["report"]["outcome"] == "technical_block"  # Historic report remains unchanged.
+    assert len(reopened.proposals("run-1")) == 4
+
+
 def test_mixed_preview_revalidates_and_applies_passing_ai_test_with_real_docker(tmp_path, monkeypatch):
     """An individually green AI v0 test stays reviewable when another proposal fails."""
     service, project, _ = make_service(tmp_path)
@@ -633,6 +685,76 @@ def test_edit_and_reset_are_available_through_desktop_api(tmp_path, monkeypatch)
     assert reset.json()["manual_edit"] is False
     assert reset.json()["code_revision"] == 2
     assert [event["action"] for event in service.get_run("run-1")["audit"]][-2:] == ["proposal_edit_saved", "proposal_reset"]
+
+
+def test_workspace_files_are_editable_and_saves_mark_prior_run_evidence_stale(tmp_path, monkeypatch):
+    service, project, _ = make_service(tmp_path)
+    source = project / "tests" / "test_current.py"
+    with service.store.connect() as db:
+        row = db.execute("SELECT payload FROM proposals WHERE run_id=? AND test_id=?", ("run-1", "test_added")).fetchone()
+        proposal = json.loads(row[0])
+        proposal["critic_validation"] = {"accepted": True, "revision": 0,
+                                          "fingerprint": __import__("hashlib").sha256(proposal["proposed_code"].encode()).hexdigest()}
+        db.execute("UPDATE proposals SET payload=? WHERE run_id=? AND test_id=?", (json.dumps(proposal), "run-1", "test_added"))
+    monkeypatch.setattr("desktop.backend.app.main.service", service)
+    client = TestClient(app)
+    opened = client.get("/api/file", params={"project": str(project), "path": "tests/test_current.py"})
+    assert opened.status_code == 200
+    original_bytes = source.read_bytes()
+    assert opened.json()["content"].encode("utf-8") == original_bytes
+    changed = opened.json()["content"] + "\n# user-owned local edit\n"
+    saved = client.put("/api/file", json={"project": str(project), "path": "tests/test_current.py",
+        "content": changed, "expected_fingerprint": opened.json()["fingerprint"]})
+    assert saved.status_code == 200
+    assert source.read_bytes() == changed.encode("utf-8")
+    run = service.get_run("run-1")
+    assert run["source_stale"] is True
+    assert run["candidate_validation"] is None
+    stale_proposal = next(item for item in run["proposals"] if item["id"] == "test_added")
+    assert stale_proposal["critic_validation"]["accepted"] is True  # archived proof is preserved
+    assert stale_proposal["workspace_validation_stale"] is True
+    assert run["audit"][-1]["action"] == "workspace_file_saved"
+    assert "remote" not in json.dumps(run["audit"][-1]["payload"]).lower()
+    with pytest.raises(HTTPException, match="projet a changé"):
+        service.validate_candidate("run-1")
+
+
+def test_workspace_file_save_rejects_active_runs_stale_fingerprints_and_protected_artifacts(tmp_path):
+    service, project, _ = make_service(tmp_path)
+    source = project / "tests" / "test_current.py"
+    current = source.read_bytes()
+    expected = __import__("hashlib").sha256(current).hexdigest()
+    with service.store.connect() as db:
+        db.execute("UPDATE runs SET status='running' WHERE id='run-1'")
+    service.run_cancellations["run-1"] = threading.Event()
+    with pytest.raises(HTTPException) as active:
+        service.save_workspace_file(str(project), "tests/test_current.py", "# blocked", expected)
+    assert active.value.status_code == 409
+    with service.store.connect() as db:
+        db.execute("UPDATE runs SET status='completed' WHERE id='run-1'")
+    source.write_text(source.read_text(encoding="utf-8") + "\n# outside edit\n", encoding="utf-8")
+    with pytest.raises(HTTPException) as conflict:
+        service.save_workspace_file(str(project), "tests/test_current.py", "# stale overwrite", expected)
+    assert conflict.value.status_code == 409
+    with pytest.raises(HTTPException) as artifact:
+        service.save_workspace_file(str(project), "experiments/report.json", "{}", None)
+    assert artifact.value.status_code == 400
+    with pytest.raises(HTTPException) as git:
+        service.save_workspace_file(str(project), ".git/config", "", expected)
+    assert git.value.status_code == 400
+
+
+def test_workspace_user_can_edit_applied_generated_test_file(tmp_path):
+    service, project, _ = make_service(tmp_path)
+    generated_dir = project / "tests" / "smarttest_generated"
+    generated_dir.mkdir()
+    generated_test = generated_dir / "test_applied.py"
+    generated_test.write_text("def test_applied():\n    assert True\n", encoding="utf-8")
+    expected = __import__("hashlib").sha256(generated_test.read_bytes()).hexdigest()
+    saved = service.save_workspace_file(str(project), "tests/smarttest_generated/test_applied.py",
+                                        "def test_applied():\n    assert 2 + 2 == 4\n", expected)
+    assert saved["changed"] is True
+    assert "assert 2 + 2 == 4" in generated_test.read_text(encoding="utf-8")
 
 
 def test_failed_or_unapproved_generated_test_cannot_be_accepted(tmp_path):

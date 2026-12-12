@@ -161,8 +161,8 @@ class ExecutionResult(_AllowExtra):
     coverage: dict[str, Any] | None = None
 
 class CriticAssessment(_AllowExtra):
-    score: float
-    heuristic_score: float
+    score: float | None = None
+    heuristic_score: float | None = None
     semantic_score: float | None = None
     accepted: bool = False
     test_functions: int = Field(default=0, ge=0)

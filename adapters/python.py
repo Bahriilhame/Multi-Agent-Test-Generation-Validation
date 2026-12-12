@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+import configparser
+import fnmatch
+import os
+import tomllib
 from pathlib import Path
 from typing import Any
 
-from adapters.base import ProjectAdapter, ProjectInfo, inspect_project
+from adapters.base import IGNORED_DIRS, ProjectAdapter, ProjectInfo, inspect_project
 
 
 class PythonAdapter(ProjectAdapter):
@@ -33,12 +37,44 @@ class PythonAdapter(ProjectAdapter):
         # Include every conftest.py, including the repository root and nested
         # test packages. Root conftest fixtures are visible to the generated
         # suite even though older discovery omitted them from the agent context.
-        return sorted(
-            p for p in root.rglob("*.py")
-            if p.is_file()
-            and (p.name.startswith("test_") or p.parent.name == "tests" or p.name == "conftest.py")
-            and not {".venv", "venv", "__pycache__", "site-packages", "node_modules"}.intersection(p.parts)
-        )
+        patterns = ["test_*.py", "*_test.py"]
+        pyproject = root / "pyproject.toml"
+        if pyproject.is_file():
+            try:
+                options = tomllib.loads(pyproject.read_text(encoding="utf-8", errors="replace")).get("tool", {}).get("pytest", {}).get("ini_options", {})
+                configured = options.get("python_files")
+                if isinstance(configured, str):
+                    patterns = configured.split()
+                elif isinstance(configured, list) and configured:
+                    patterns = [str(item) for item in configured]
+            except (OSError, tomllib.TOMLDecodeError):
+                pass
+        for config_name in ("pytest.ini", "tox.ini", "setup.cfg"):
+            config_path = root / config_name
+            if not config_path.is_file():
+                continue
+            parser = configparser.ConfigParser()
+            try:
+                parser.read_string(config_path.read_text(encoding="utf-8", errors="replace"))
+                for section in ("pytest", "tool:pytest"):
+                    configured = parser.get(section, "python_files", fallback="")
+                    if configured.strip():
+                        patterns = configured.split()
+                        break
+            except (OSError, configparser.Error):
+                pass
+        found = []
+        for current, directories, filenames in os.walk(root):
+            directories[:] = sorted(name for name in directories if name not in IGNORED_DIRS)
+            base = Path(current)
+            for filename in filenames:
+                if not filename.endswith(".py"):
+                    continue
+                path = base / filename
+                relative_parts = path.relative_to(root).parts
+                if filename == "conftest.py" or any(fnmatch.fnmatch(filename, pattern) for pattern in patterns):
+                    found.append(path)
+        return sorted(found)
 
     def generate_test_context(self, root: Path, info: ProjectInfo, limit: int = 16_000) -> str:
         chunks, used = [], 0

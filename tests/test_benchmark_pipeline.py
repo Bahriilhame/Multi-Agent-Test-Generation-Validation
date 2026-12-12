@@ -66,6 +66,18 @@ def test_mutation_metrics_expose_denominators_and_no_incremental_rate_when_empty
     assert result["baseline_already_killed"] == 3
 
 
+def test_multiagent_docker_duration_includes_each_candidate_attempt_once(tmp_path):
+    first = tmp_path / "iteration-0" / "logs" / "execution-result.json"
+    repaired = tmp_path / "iteration-0-repair-1" / "logs" / "execution-result.json"
+    mutation_run = tmp_path / "iteration-0" / "mutation" / "mutants" / "M001" / "candidate" / "logs" / "execution-result.json"
+    for path, duration in ((first, 14.457), (repaired, 14.684), (mutation_run, 50.0)):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"duration_seconds": duration}), encoding="utf-8")
+    total = benchmark_pipeline._multiagent_docker_duration(
+        tmp_path, {"duration_seconds": 14.684}, {"duration_seconds": 13.081})
+    assert total == 42.222  # baseline plus both regular pytest attempts; mutant containers stay in mutation duration
+
+
 def test_direct_syntax_error_keeps_generation_call_and_raw_response(tmp_path, monkeypatch):
     from tools import agent_runtime
     monkeypatch.setattr(agent_runtime, "agent_profile", lambda *_: {

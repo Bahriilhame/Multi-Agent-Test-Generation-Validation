@@ -95,7 +95,10 @@ def _safe(node):
                           if category == "provider_quota_exhausted" and quota_kind == "TPD" else None)
             if suspension:
                 event["provider_suspension"] = suspension
-            return {"run_error": message, "run_blocker": blocker, "provider_suspension": suspension,
+            state_update = getattr(error, "state_update", {})
+            if not isinstance(state_update, dict):
+                state_update = {}
+            return {**state_update, "run_error": message, "run_blocker": blocker, "provider_suspension": suspension,
                     "errors": [*state.get("errors", []), message], "stage": "error"}
     return wrapped
 
@@ -147,8 +150,15 @@ def _retry_or_finish(state):
         return "finalize"
     execution = state.get("execution_result") or {}
     if execution.get("execution_status") in {"environment_error", "timeout", "runner_error"}:
-        _record_stop_reason(state, execution.get("execution_status"), "Pytest did not produce reliable behavioral evidence because the Docker runner or environment failed.")
-        return "finalize"
+        repairable = set(execution.get("repairable_generated_failures", []))
+        candidate_only_blocker = (
+            bool(repairable)
+            and not execution.get("environment_errors")
+            and execution.get("runner_failure_category") not in {"environment_configuration", "docker_bind_mount_io"}
+        )
+        if not candidate_only_blocker:
+            _record_stop_reason(state, execution.get("execution_status"), "Pytest did not produce reliable behavioral evidence because the Docker runner or environment failed.")
+            return "finalize"
     if (execution.get("execution_status") == "collection_error"
             and not execution.get("repairable_generated_collection")):
         _record_stop_reason(state, "collection_error", "Pytest collection failed without a confirmed error isolated to the generated module; no LLM repair is justified.")
@@ -161,13 +171,16 @@ def _retry_or_finish(state):
         state.get("actionable_generator_targets")
         or state.get("critic_repair_targets")
         or state.get("mutation_repair_targets")
+        or (state.get("execution_result") or {}).get("repairable_generated_failures")
         or (state.get("execution_result") or {}).get("generation_errors")
         or state.get("regression_detection_missing")
     )
     if has_generator_work:
         result = state.get("execution_result") or {}
         unrepairable = set(result.get("unrepairable_generated_tests", []))
-        actionable = set(state.get("actionable_generator_targets", [])) | set(state.get("critic_repair_targets", []))
+        actionable = (set(state.get("actionable_generator_targets", []))
+                      | set(state.get("critic_repair_targets", []))
+                      | set(result.get("repairable_generated_failures", [])))
         generated_failed = set(result.get("generated_failed_tests", []))
         if generated_failed and generated_failed.issubset(unrepairable) and not result.get("generation_errors") and result.get("execution_status") != "collection_error":
             has_generator_work = False

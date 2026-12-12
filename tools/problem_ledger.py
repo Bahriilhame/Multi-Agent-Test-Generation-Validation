@@ -100,19 +100,26 @@ def build_problem_ledger(
         repeats_baseline = generated and bool(signature) and signature in baseline_signatures
         if repeats_baseline:
             baseline_reproductions.add(test_name)
-        category = "SOURCE_DEFECT" if source_placeholder else "BASELINE_SIGNATURE_MATCH" if repeats_baseline else classify_problem(detail)
+        category = (
+            "SOURCE_DEFECT" if source_placeholder else
+            "BASELINE_SIGNATURE_MATCH" if repeats_baseline else
+            "GENERATED_IMPORT_ERROR" if generated and finding.get("phase") == "collection" and classify_problem(detail) == "IMPORT_ERROR" else
+            classify_problem(detail)
+        )
         owner = "critic" if source_placeholder or not generated else "generator"
         action = (
             "Record the explicit source placeholder; preserve the real failing test and do not rewrite its oracle or production code."
             if source_placeholder else
             "The exception signature also appears in the baseline; compare traceback source frames and the test oracle before deciding whether this is a test or project defect, then repair only when evidence supports it."
             if repeats_baseline else
+            "Repair the generated module import from source-backed imports/manifests; do not add or install an undeclared dependency. Re-run collection before scoring."
+            if generated and finding.get("phase") == "collection" and classify_problem(detail) == "IMPORT_ERROR" else
             "Repair only this generated test using the exact traceback and project test conventions, then rerun it."
             if generated else
             "Diagnose as a pre-existing suite/environment/source issue; never edit existing tests or project source."
         )
         add(category, owner, test_name, suite, signature or detail, detail, action,
-            priority="critical" if category in {"SOURCE_DEFECT", "ENVIRONMENT_ERROR", "TEST_COLLECTION_ERROR"} else "high")
+            priority="critical" if category in {"SOURCE_DEFECT", "ENVIRONMENT_ERROR", "TEST_COLLECTION_ERROR", "GENERATED_IMPORT_ERROR"} else "high")
 
     for error in execution.get("generation_errors", []):
         category = classify_problem(str(error))

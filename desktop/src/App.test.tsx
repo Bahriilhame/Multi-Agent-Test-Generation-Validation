@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import App from './App';
+import { comparableInstanceIds } from './components/BenchmarksView';
 
 vi.mock('@monaco-editor/react', () => ({
   DiffEditor: (props: any) => <div data-testid="diff-editor" data-readonly={String(Boolean(props.options?.readOnly))}>{props.modified}</div>,
-  Editor: (props: any) => <div data-testid="editor">{props.value}</div>,
+  Editor: (props: any) => <textarea data-testid="editor" value={props.value} readOnly={Boolean(props.options?.readOnly)} onChange={event => props.onChange?.(event.target.value)} />,
 }));
 
 const proposal = { id: 'test_new', name: 'test_new', status: 'new', decision: 'pending', target: 'tests/test_smarttest_generated.py', filename: 'generated.py', original_code: '', proposed_code: 'def test_new():\n    assert 1 + 1 == 2', imports: [], fixtures: [] };
@@ -29,6 +30,17 @@ describe('SmartTest-AI Desktop shell', () => {
     }));
   });
   afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+
+  it('compares incremental mutation only across generated-test strategies', () => {
+    const validRows = [
+      { benchmark: 'humaneval', id: 'HumanEval/127', strategy: 'direct' },
+      { benchmark: 'humaneval', id: 'HumanEval/127', strategy: 'multiagent' },
+    ];
+    expect(comparableInstanceIds(validRows, 'mutation_incremental', ['reference', 'direct', 'multiagent']))
+      .toEqual(new Set(['humaneval/HumanEval/127']));
+    expect(comparableInstanceIds(validRows, 'mutation_global', ['reference', 'direct', 'multiagent']))
+      .toEqual(new Set());
+  });
 
   it('loads the dashboard with the local workflow configuration', async () => {
     render(<App/>);
@@ -236,6 +248,48 @@ describe('SmartTest-AI Desktop shell', () => {
     expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/projects/clone'), expect.objectContaining({ method: 'POST', body: JSON.stringify({ url: 'https://github.com/owner/repo' }) }));
   });
 
+  it('edits and saves a local project file through the workspace API without a remote Git operation', async () => {
+    const original = 'def calculate(value): return value + 1\n';
+    const fingerprint = 'a'.repeat(64);
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/health')) return Response.json({ status: 'ok', repo_root: 'C:\\repo' });
+      if (url.endsWith('/runs') && init?.method !== 'POST') return Response.json([]);
+      if (url.includes('/files?')) return Response.json([{ name: 'service.py', path: 'service.py', directory: false, size: original.length }]);
+      if (url.includes('/file?')) return Response.json({ path: 'service.py', content: original, fingerprint });
+      if (url.endsWith('/file') && init?.method === 'PUT') return Response.json({ path: 'service.py', fingerprint: 'b'.repeat(64), changed: true, source_stale_runs: [] });
+      return Response.json({ status: 'ok' });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<App/>);
+    fireEvent.click(await screen.findByRole('button', { name: 'Workspace explorer' }));
+    fireEvent.click(await screen.findByRole('button', { name: /service.py/ }));
+    const editor = await screen.findByTestId('editor');
+    expect(editor).not.toHaveAttribute('readonly');
+    fireEvent.change(editor, { target: { value: 'def calculate(value): return value + 2\n' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Enregistrer le fichier' }));
+    await screen.findByText(/Modifications enregistrées dans service.py/);
+    const save = fetchMock.mock.calls.find(([url, init]) => String(url).endsWith('/file') && init?.method === 'PUT');
+    expect(JSON.parse(String(save?.[1]?.body))).toEqual({ project: 'C:\\repo', path: 'service.py', content: 'def calculate(value): return value + 2\n', expected_fingerprint: fingerprint });
+    expect(fetchMock.mock.calls.some(([url]) => /git|push|remote/i.test(String(url)))).toBe(false);
+  });
+
+  it('marks validations from a changed project as historical in Test Review', async () => {
+    const stale = { ...run, source_stale: true, candidate_validation: null };
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/health')) return Response.json({ status: 'ok', repo_root: 'C:\\repo' });
+      if (url.endsWith('/runs') && init?.method !== 'POST') return Response.json([]);
+      if (url.endsWith('/runs') && init?.method === 'POST') return Response.json({ run_id: 'run-abc' });
+      if (url.endsWith('/runs/run-abc')) return Response.json(stale);
+      if (url.endsWith('/runs/run-abc/execution-results')) return Response.json([]);
+      return Response.json({ status: 'ok' });
+    }));
+    render(<App/>);
+    fireEvent.click(await screen.findByRole('button', { name: /Lancer le workflow/i }));
+    expect(await screen.findByText(/Le projet local a changé depuis ce run/)).toBeInTheDocument();
+  });
+
   it('shows persisted pytest failures, durations, coverage and proposal actions', async () => {
     render(<App/>);
     fireEvent.click(await screen.findByRole('button', { name: /Lancer le workflow/i }));
@@ -244,7 +298,7 @@ describe('SmartTest-AI Desktop shell', () => {
     expect(await screen.findByRole('heading', { name: /Test Execution Results/ })).toBeInTheDocument();
     expect(screen.getAllByText('test_new').length).toBeGreaterThan(0);
     expect(screen.getByText('AssertionError: expected true')).toBeInTheDocument();
-    expect(screen.getByText('67.5%')).toBeInTheDocument();
+    expect(screen.getByText(/Combinée 67\.5%/)).toBeInTheDocument();
     expect(screen.getAllByRole('button', { name: 'Accept' }).length).toBeGreaterThan(0);
     expect(screen.getAllByRole('button', { name: 'Accept' }).every(button => (button as HTMLButtonElement).disabled)).toBe(true);
     expect(screen.getAllByRole('button', { name: 'Reject' }).length).toBeGreaterThan(0);
@@ -364,6 +418,39 @@ describe('SmartTest-AI Desktop shell', () => {
     expect((fetch as any).mock.calls.some(([url, init]: [string, RequestInit]) => String(url).includes('/proposals/failed/decision') && String(init?.body).includes('accepted'))).toBe(false);
     fireEvent.click(screen.getByRole('button', { name: 'Tout refuser' }));
     await waitFor(() => expect((fetch as any).mock.calls.filter(([url, init]: [string, RequestInit]) => String(url).includes('/decision') && String(init?.body).includes('rejected')).length).toBe(4));
+  });
+
+  it('keeps every generated proposal reviewable after a blocked mixed-result run', async () => {
+    const names = ['test_unit_pass', 'test_integration_pass', 'test_bad_import', 'test_bad_fixture'];
+    const proposals = names.map((name, index) => ({
+      ...proposal, id: name, name, test_type: index === 0 ? 'unit' : 'integration', origin: 'SmartTest-AI agents',
+      proposed_code: `def ${name}():\n    assert ${index + 1} == ${index + 1}`,
+      ai_generated_code: `def ${name}():\n    assert ${index + 1} == ${index + 1}`,
+      candidate_versions: [{ revision: 0, origin: 'AI Generated', code: `def ${name}():\n    assert ${index + 1} == ${index + 1}` }],
+      execution_evidence: index > 1 ? [{ name, outcome: 'failure', phase: 'call', category: index === 2 ? 'generated_test_import' : 'test_or_project_behavior', detail: `traceback-${name}` }] : [],
+    }));
+    const blocked = { ...run, status: 'completed', report: { status: 'ERROR', outcome: 'technical_block', stop_reason: 'environment_error', execution: { execution_status: 'completed_with_failures', collected: 28, passed: 26, failed: 2, test_cases: [] } }, proposals };
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/health')) return Response.json({ status: 'ok', repo_root: 'C:\\repo' });
+      if (url.endsWith('/runs')) return Response.json([{ id: 'run-abc', project: run.project, status: 'completed', created_at: '2026-12-02T10:00:00Z' }]);
+      if (url.endsWith('/runs/run-abc')) return Response.json(blocked);
+      if (url.endsWith('/runs/run-abc/execution-results')) return Response.json([]);
+      return Response.json({ status: 'ok' });
+    }));
+    render(<App/>);
+    fireEvent.click(await screen.findByRole('button', { name: 'History' }));
+    fireEvent.click((await screen.findByText('run-abc', { selector: 'code' })).closest('button')!);
+    fireEvent.click(screen.getAllByRole('button', { name: 'Test Review' })[0]);
+    for (const name of names) expect(await screen.findByText(name)).toBeInTheDocument();
+    const row = screen.getByText('test_bad_import').closest('button')!;
+    fireEvent.click(row);
+    expect(screen.getByRole('button', { name: 'Edit Test' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Refuser' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Accepter' })).toBeDisabled();
+    fireEvent.click(screen.getByText(/Versions et preuves de test_bad_import/));
+    expect(screen.getByText('traceback-test_bad_import')).toBeInTheDocument();
+    expect(screen.getByText(/AI Generated · v0/)).toBeInTheDocument();
   });
 
   it('blocks accepting a passing preview when the selected run failed Critic validation', async () => {

@@ -78,6 +78,8 @@ class TestingState(TypedDict, total=False):
     coverage_status: str
     coverage_goal_met: bool
     best_candidate: dict[str, Any]
+    unvalidated_candidate: dict[str, Any]
+    scenario_dispositions: list[dict[str, Any]]
     candidate_fingerprints: list[str]
     stagnated: bool
     # Structured agent collaboration state for the generic workflow.

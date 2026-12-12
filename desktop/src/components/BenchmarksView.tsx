@@ -142,10 +142,13 @@ function AgentEvents({ events, jobStatus }: { events: any[]; jobStatus?: string 
     const rows = events.filter(event => event.event_class === 'agent' && String(event.node || '').toLowerCase() === agent);
     const calls = rows.filter(event => event.event === 'llm_call');
     const latest = [...rows].reverse().find(event => !['retry_wait','waiting_provider'].includes(event.status)) || rows.at(-1);
-    const duration = (agent === 'executor' ? rows : calls).reduce((sum, event) => sum + Number(event.duration_seconds || 0), 0);
+    const hasSeparatedExecutionTime = agent === 'executor' && rows.some(event => typeof event.output_summary?.execution_duration_seconds === 'number');
+    const duration = (agent === 'executor' ? rows : calls).reduce((sum, event) => sum + Number(
+      hasSeparatedExecutionTime ? event.output_summary?.execution_duration_seconds || 0 : event.duration_seconds || 0), 0);
+    const mutationDuration = agent === 'executor' ? rows.reduce((sum, event) => sum + Number(event.output_summary?.mutation_duration_seconds || 0), 0) : 0;
     const tokens = calls.reduce((sum, event) => sum + Number(event.tokens || 0), 0);
     const state = latest?.status || (jobStatus && !running ? 'non sollicité' : 'aucun événement sauvegardé');
-    return <details key={agent}><summary>{labels[agent]} · {state}{!running && jobStatus ? ' · expérience finalisée' : ''} · {duration ? `${duration.toFixed(2)}s` : 'durée n/a'} · {calls.length} appel(s) · {calls.length ? `${tokens} tokens` : 'tokens n/a'}</summary>{rows.map((event, index) => <p key={`${event.artifact}-${event.call_index ?? ''}-${event.timestamp}-${index}`}>{event.timestamp || 'horodatage absent'} · {event.status || event.event} · {event.provider || ''}/{event.model || ''} · entrée {event.prompt_tokens ?? 'n/a'} tokens ({event.prompt_chars ?? 'n/a'} caractères), sortie {event.output_tokens ?? 'n/a'} tokens ({event.response_chars ?? 'n/a'} caractères) · budget demandé/effectif {event.requested_output_tokens ?? 'n/a'}/{event.effective_output_tokens ?? 'n/a'} · tentatives {event.provider_attempts ?? 'n/a'}, retries {event.provider_retries ?? 0} · attentes {event.provider_retry_wait_seconds ?? 0}s / quota préventif {event.quota_wait_seconds ?? 0}s · {event.error || event.detail || event.finish_reason || ''}</p>)}</details>;
+    return <details key={agent}><summary>{labels[agent]} · {state}{!running && jobStatus ? ' · expérience finalisée' : ''} · {duration ? `${duration.toFixed(2)}s` : 'durée n/a'}{hasSeparatedExecutionTime ? ' Pytest' : ''}{mutationDuration ? ` · mutation ${mutationDuration.toFixed(2)}s` : ''} · {calls.length} appel(s) · {calls.length ? `${tokens} tokens` : 'tokens n/a'}</summary>{rows.map((event, index) => <p key={`${event.artifact}-${event.call_index ?? ''}-${event.timestamp}-${index}`}>{event.timestamp || 'horodatage absent'} · {event.status || event.event} · {event.provider || ''}/{event.model || ''} · entrée {event.prompt_tokens ?? 'n/a'} tokens ({event.prompt_chars ?? 'n/a'} caractères), sortie {event.output_tokens ?? 'n/a'} tokens ({event.response_chars ?? 'n/a'} caractères) · budget demandé/effectif {event.requested_output_tokens ?? 'n/a'}/{event.effective_output_tokens ?? 'n/a'} · tentatives {event.provider_attempts ?? 'n/a'}, retries {event.provider_retries ?? 0} · attentes {event.provider_retry_wait_seconds ?? 0}s / quota préventif {event.quota_wait_seconds ?? 0}s · {event.error || event.detail || event.finish_reason || ''}</p>)}</details>;
   })}</div>;
 }
 function CoverageComparison({ rows }: { rows: any[] }) {
@@ -176,11 +179,26 @@ function CoverageComparison({ rows }: { rows: any[] }) {
   ];
   return <div className="coverage-comparison"><b>Comparaison par mesure · seules les mêmes instances valides entrent dans chaque moyenne</b><small>Les échecs et les valeurs indisponibles restent visibles dans le tableau; un verdict incertain n’a pas de score sémantique/global comparable.</small><div className="benchmark-metric-grid">{metrics.map(([label,key,unit]) => {
     const valid = normalized.filter(row => typeof row[key] === 'number' && Number.isFinite(row[key]));
-    const ids = new Set(valid.map(row => `${row.benchmark}/${row.id}`));
-    const comparable = new Set([...ids].filter(id => strategies.every(strategy => valid.some(row => `${row.benchmark}/${row.id}` === id && row.strategy === strategy))));
+    const comparable = comparableInstanceIds(valid, key, strategies);
     return <section key={key}><b>{label}</b>{strategies.map(strategy => { const values = valid.filter(row => comparable.has(`${row.benchmark}/${row.id}`) && row.strategy === strategy).map(row => row[key] as number); const mean = values.length ? values.reduce((a,b) => a+b,0)/values.length : null; return <div key={strategy}><span>{strategy}</span>{unit === '%' && <i><em style={{width:`${Math.max(0,Math.min(100,Number(mean||0)))}%`}}/></i>}<small>{mean == null ? '—' : `${mean.toFixed(1)}${unit}`} · n={values.length}</small></div>; })}<small>Échecs enregistrés : {rows.filter(row => row[key] == null && ['error','failed','ERROR','TIMEOUT'].includes(String(row.status).toLowerCase())).length}</small></section>;
   })}</div></div>;
 }
+
+export function comparableInstanceIds(
+  validRows: Array<{ benchmark: string; id: string; strategy: string }>,
+  metric: string,
+  strategies: string[],
+): Set<string> {
+  // Incremental mutation measures the added value of generated suites, so the
+  // reference strategy has no applicable value and must not remove paired rows.
+  const applicableStrategies = metric === 'mutation_incremental'
+    ? strategies.filter(strategy => strategy !== 'reference')
+    : strategies;
+  const ids = new Set(validRows.map(row => `${row.benchmark}/${row.id}`));
+  return new Set([...ids].filter(id => applicableStrategies.every(strategy =>
+    validRows.some(row => `${row.benchmark}/${row.id}` === id && row.strategy === strategy))));
+}
+
 function ComparisonTable({ rows, reviews, reviewing, onReevaluate }: { rows: any[]; reviews: any[]; reviewing: string; onReevaluate: (row: any) => void }) {
   return <div className="benchmark-table-wrap"><table className="benchmark-table"><thead><tr>
     <th>Instance</th><th>Stratégie</th><th>Workflow opérationnel</th><th>Verdict Critique commun</th>

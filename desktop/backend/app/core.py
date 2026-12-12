@@ -22,6 +22,7 @@ from typing import Any
 
 from fastapi import HTTPException
 import httpx
+from adapters import detect_project
 from tools.agent_contracts import extract_test_types
 
 
@@ -59,6 +60,27 @@ def now() -> str:
 
 def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+_PROJECT_FINGERPRINT_IGNORED_DIRS = {
+    ".git", ".venv", "venv", "env", "__pycache__", ".pytest_cache", ".mypy_cache",
+    ".ruff_cache", "node_modules", "site-packages", "build", "dist", ".tox",
+}
+
+
+def project_fingerprint(project: Path) -> str:
+    """Match the CLI checkpoint fingerprint over detected source, tests and configs."""
+    hasher = hashlib.sha256()
+    inspected = detect_project(project).to_dict()
+    paths = sorted(set(inspected.get("source_files", []) + inspected.get("test_files", []) + inspected.get("config_files", [])))
+    for relative in paths:
+        path = project / relative
+        if path.is_file() and not path.is_symlink():
+            hasher.update(relative.encode("utf-8"))
+            hasher.update(b"\0")
+            hasher.update(path.read_bytes())
+            hasher.update(b"\0")
+    return hasher.hexdigest()
 
 
 def safe_path(root: Path, value: str, *, must_exist: bool = False) -> Path:
@@ -299,6 +321,28 @@ class SmartTestService:
             raise HTTPException(400, "Choose an existing project folder under your home directory or repository")
         return self.validate_compatible_project(path)
 
+    def _has_live_project_run(self, project: Path) -> bool:
+        """Use backend-owned live workers, not stale SQLite status rows, as the lock source."""
+        with self.store.connect() as db:
+            rows = db.execute(
+                "SELECT id FROM runs WHERE project=? AND status IN ('pending','queued','running')",
+                (str(project),),
+            ).fetchall()
+        active_ids = set(self.run_cancellations)
+        for row in rows:
+            run_id = row["id"]
+            if run_id not in active_ids:
+                continue
+            process = self.processes.get(run_id)
+            if process is None:
+                return True  # queued worker, before its CLI process is registered
+            try:
+                if process.poll() is None:
+                    return True
+            except Exception:
+                return True  # conservatively treat an uninspectable live handle as active
+        return False
+
     def clone_github(self, url: str) -> dict[str, str]:
         match = re.fullmatch(r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?", url.strip(), re.IGNORECASE)
         if not match or match.group(1) in {".", ".."} or match.group(2) in {".", ".."}:
@@ -377,16 +421,20 @@ class SmartTestService:
         settings = payload.get("llm_settings") or self.get_llm_settings()
         effective_profiles = self._effective_agent_profiles(settings, profiles)
         try:
-            with self.store.connect() as db:
-                db.execute("INSERT INTO runs(id,project,status,created_at) VALUES(?,?,?,?)", (run_id, str(project), "queued", now()))
-            self.run_cancellations[run_id] = threading.Event()
-            self.store.audit(run_id, "run_started", {
-                "provider": settings.get("provider"), "model": payload.get("model") or settings.get("model"),
-                "requested_global_max_output_tokens": settings.get("max_output_tokens"),
-                "agent_profiles_requested": profiles, "agent_profiles_effective": effective_profiles,
-                "timeout_seconds": settings.get("timeout_seconds"),
-                "started_at": now(),
-            })
+            with self.lock:
+                if self._has_live_project_run(project):
+                    raise HTTPException(409, "Ce projet est déjà en cours d'exécution et ne peut pas être modifié.")
+                with self.store.connect() as db:
+                    source_fingerprint = project_fingerprint(project)
+                    db.execute("INSERT INTO runs(id,project,status,created_at) VALUES(?,?,?,?)", (run_id, str(project), "queued", now()))
+                self.run_cancellations[run_id] = threading.Event()
+                self.store.audit(run_id, "run_started", {
+                    "provider": settings.get("provider"), "model": payload.get("model") or settings.get("model"),
+                    "requested_global_max_output_tokens": settings.get("max_output_tokens"),
+                    "agent_profiles_requested": profiles, "agent_profiles_effective": effective_profiles,
+                    "timeout_seconds": settings.get("timeout_seconds"), "project_fingerprint": source_fingerprint,
+                    "started_at": now(),
+                })
             thread = threading.Thread(target=self._run_pipeline, args=(run_id, project, payload), daemon=True)
             thread.start()
         except Exception:
@@ -598,12 +646,24 @@ class SmartTestService:
             self.llm_workload_lock.release()
 
     def _load_proposals(self, run_id: str, project: Path, run_dir: Path):
-        candidates = [run_dir / "generated_tests" / "test_generated_best.py", run_dir / "generated_tests" / "test_generated_final.py"]
+        generated_dir = run_dir / "generated_tests"
+        report = self.read_json(run_dir / "report.json", {})
+        candidates = [generated_dir / name for name in (
+            "test_generated_best.py", "test_generated_final.py",
+            "test_generated_unvalidated.py", "test_generated.py",
+        )]
+        iteration_candidates = sorted(
+            generated_dir.glob("test_generated_iteration-*.py"),
+            key=lambda path: [int(value) if value.isdigit() else value for value in re.split(r"(\d+)", path.name)],
+            reverse=True,
+        )
+        candidates.extend(iteration_candidates)
+        report_candidate = report.get("final_test_suite") if isinstance(report, dict) else None
+        if report_candidate:
+            reported = Path(report_candidate)
+            candidates.insert(0, reported if reported.is_absolute() else run_dir / reported)
         candidate = next((path for path in candidates if path.is_file()), None)
-        if not candidate:
-            report = self.read_json(run_dir / "report.json", {})
-            candidate = Path(report.get("final_test_suite") or "")
-        if not candidate or not candidate.is_file():
+        if candidate is None:
             return
         proposed_source = candidate.read_text(encoding="utf-8")
         proposed = parse_tests(proposed_source, candidate.name)
@@ -670,10 +730,137 @@ class SmartTestService:
         result["ledger"] = self.read_json(run_dir / "problem_ledger.json", []) if run_dir else []
         result["critic_responses"] = [p.read_text(encoding="utf-8", errors="replace") for p in sorted(run_dir.glob("critic_response_iteration-*.txt"))] if run_dir else []
         result["proposals"] = self.proposals(run_id)
+        # Older/blocked runs may have archived generated suites but no proposal
+        # rows because the final best/final alias was never written. Recover
+        # only when the database has no review state; never overwrite human
+        # decisions or edits already persisted for this run.
+        if not result["proposals"] and run_dir and run_dir.is_dir():
+            project_path = Path(result["project"]).resolve()
+            self._load_proposals(run_id, project_path, run_dir)
+            result["proposals"] = self.proposals(run_id)
+        report_execution = (result.get("report") or {}).get("execution") or {}
+        for proposal in result["proposals"]:
+            proposal["execution_evidence"] = self._proposal_execution_evidence(proposal, report_execution)
+            versions = [{"revision": 0, "origin": "AI Generated", "code": proposal.get("ai_generated_code") or proposal.get("proposed_code", "")}]
+            for entry in proposal.get("edit_history", []):
+                if isinstance(entry, dict):
+                    versions.append({"revision": entry.get("revision"), "origin": "Previous version", "code": entry.get("code", "")})
+            if int(proposal.get("code_revision", 0)) > 0:
+                versions.append({"revision": proposal.get("code_revision"), "origin": "Human Modified" if proposal.get("manual_edit") else "Current version", "code": proposal.get("proposed_code", "")})
+            proposal["candidate_versions"] = versions
         result["candidate_validation"] = self._latest_candidate_validation(run_id, result["proposals"])
+        launch = result.get("launch_configuration") or {}
+        baseline_fingerprint = launch.get("project_fingerprint") or (result.get("report") or {}).get("project_fingerprint_sha256")
+        project = Path(result["project"]).resolve()
+        active_status = result.get("status") in {"pending", "queued", "running"}
+        workspace_edit_recorded = any(event.get("action") == "workspace_file_saved" for event in result.get("audit", []))
+        if baseline_fingerprint and not active_status and project.is_dir():
+            result["current_project_fingerprint"] = project_fingerprint(project)
+            result["source_stale"] = workspace_edit_recorded or result["current_project_fingerprint"] != baseline_fingerprint
+        else:
+            result["current_project_fingerprint"] = baseline_fingerprint
+            result["source_stale"] = workspace_edit_recorded
+        if result["source_stale"]:
+            # Keep archived evidence intact, but never present it as current HITL proof.
+            result["candidate_validation"] = None
+            for proposal in result["proposals"]:
+                proposal["workspace_validation_stale"] = True
+        else:
+            for proposal in result["proposals"]:
+                proposal["workspace_validation_stale"] = False
         result["human_review_events"] = self._revalidation_events(result["audit"])
         result["logs"] = (self.data_dir / "logs" / f"{run_id}.log").read_text(encoding="utf-8", errors="replace")[-60000:] if (self.data_dir / "logs" / f"{run_id}.log").is_file() else ""
         return result
+
+    @staticmethod
+    def _proposal_execution_evidence(proposal: dict[str, Any], execution: dict[str, Any]) -> list[dict[str, Any]]:
+        """Attach immutable report evidence to a proposal for historical review."""
+        name = str(proposal.get("name", ""))
+        evidence: list[dict[str, Any]] = []
+        for case in execution.get("test_cases", []) or []:
+            case_name = str(case.get("name", "")).split("[", 1)[0].split("::")[-1]
+            if case_name == name and case.get("generated", True):
+                evidence.append({key: case.get(key) for key in (
+                    "name", "status", "phase", "failure_category", "test_type",
+                    "duration_seconds", "message", "file", "generated",
+                ) if case.get(key) is not None})
+        for failure in execution.get("test_failures", []) or []:
+            if str(failure.get("name", "")).split("[", 1)[0].split("::")[-1] == name:
+                phase = failure.get("phase")
+                phase_source = "archived_junit_classification"
+                if failure.get("outcome") == "failure":
+                    # Pytest/JUnit reports call-phase assertion/runtime failures
+                    # as failures; preserve the archived field separately.
+                    phase_source = "derived_from_junit_failure_outcome"
+                    if phase == "collection":
+                        phase = "call"
+                record = {key: failure.get(key) for key in (
+                    "name", "outcome", "category", "detail", "file", "generated",
+                ) if failure.get(key) is not None}
+                record["phase"] = phase
+                record["phase_source"] = phase_source
+                if not any(item.get("name") == record.get("name") and item.get("message") == record.get("detail") for item in evidence):
+                    evidence.append(record)
+        return evidence
+
+    def save_workspace_file(self, project_value: str, relative: str, content: str,
+                            expected_fingerprint: str | None) -> dict[str, Any]:
+        """Save an explicit user edit inside the local workspace with optimistic concurrency."""
+        project = self.authorize_project(project_value)
+        relative = relative.replace("\\", "/")
+        parts = Path(relative).parts
+        # Candidate/run artifacts live under experiments and are never edited
+        # through the project workspace endpoint. A project's own
+        # tests/smarttest_generated directory, however, is ordinary user-owned
+        # source after Apply and must remain editable like any other test.
+        blocked = _PROJECT_FINGERPRINT_IGNORED_DIRS | {"experiments"}
+        if not parts or any(part in {"", ".", ".."} or part.lower() in blocked for part in parts):
+            raise HTTPException(400, "Ce chemin est protégé ou hors des fichiers du projet éditables.")
+        file_path = safe_path(project, relative, must_exist=False)
+        if not file_path.is_file() or file_path.is_symlink():
+            raise HTTPException(404, "Le fichier doit exister et être un fichier normal du projet.")
+        if file_path.stat().st_size > 2_000_000 or len(content.encode("utf-8")) > 2_000_000:
+            raise HTTPException(413, "Les fichiers de plus de 2 MB ne sont pas éditables dans Monaco.")
+        suffix = file_path.suffix.lower()
+        editable_suffixes = {".py", ".pyi", ".toml", ".ini", ".cfg", ".conf", ".yaml", ".yml", ".json", ".md", ".rst", ".txt", ".lock", ".sh", ".bat", ".ps1", ".sql", ".xml", ".env", ".example", ".properties", ".js", ".jsx", ".ts", ".tsx", ".css", ".html"}
+        editable_names = {"makefile", "dockerfile", "procfile", ".env", ".gitignore", ".dockerignore", ".python-version"}
+        if suffix not in editable_suffixes and file_path.name.lower() not in editable_names and not file_path.name.lower().startswith(".env."):
+            raise HTTPException(415, "Type de fichier non textuel ou non pris en charge par l'éditeur.")
+        with self.lock:
+            if self._has_live_project_run(project):
+                raise HTTPException(409, "Modification bloquée pendant un workflow actif; annulez-le ou attendez sa fin.")
+            current = file_path.read_bytes()
+            current_fingerprint = digest(current)
+            if expected_fingerprint != current_fingerprint:
+                raise HTTPException(409, "Le fichier a changé depuis son ouverture. Rechargez-le avant d'enregistrer pour éviter d'écraser des modifications concurrentes.")
+            updated = content.encode("utf-8")
+            if updated == current:
+                return {"path": relative, "fingerprint": current_fingerprint, "changed": False, "source_stale_runs": []}
+            temp_path = file_path.with_name(file_path.name + ".smarttest-save-" + uuid.uuid4().hex)
+            try:
+                temp_path.write_bytes(updated)
+                os.replace(temp_path, file_path)
+            finally:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            new_fingerprint = digest(updated)
+            stale_run_ids = []
+            with self.store.connect() as db:
+                rows = db.execute("SELECT id FROM runs WHERE project=?", (str(project),)).fetchall()
+            for row in rows:
+                stale_run_ids.append(row["id"])
+                self.store.audit(row["id"], "workspace_file_saved", {
+                    "path": relative, "previous_fingerprint": current_fingerprint,
+                    "new_fingerprint": new_fingerprint, "invalidates": ["baseline", "candidate", "individual_validation", "checkpoint"],
+                })
+        return {"path": relative, "fingerprint": new_fingerprint, "changed": True, "source_stale_runs": stale_run_ids}
+
+    @staticmethod
+    def _require_current_workspace(run: dict[str, Any]) -> None:
+        if run.get("source_stale"):
+            raise HTTPException(409, "Le projet a changé depuis ce run; ses preuves et sa baseline sont historiques. Lancez un nouveau workflow avant d'accepter ou d'appliquer des tests.")
 
     @staticmethod
     def read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -733,6 +920,7 @@ class SmartTestService:
 
     def revalidate_proposal(self, run_id: str, test_id: str, retry_unavailable: bool = False) -> dict[str, Any]:
         run = self.get_run(run_id)
+        self._require_current_workspace(run)
         proposal = next((item for item in run["proposals"] if item["id"] == test_id), None)
         if not proposal: raise HTTPException(404, "Test proposal not found")
         if proposal.get("status") == "applied": raise HTTPException(409, "This test was already applied; start a new review run to change it.")
@@ -847,6 +1035,7 @@ class SmartTestService:
     def validate_candidate(self, run_id: str, timeout: int = 180) -> dict[str, Any]:
         """Execute the exact currently accepted proposal set together and save its versioned decision evidence."""
         run = self.get_run(run_id)
+        self._require_current_workspace(run)
         accepted = [item for item in run["proposals"] if item.get("decision") == "accepted" and item.get("status") not in {"unchanged", "applied", "deleted"}]
         if not accepted:
             raise HTTPException(409, "Accept at least one test proposal before validating the candidate set.")
@@ -1190,6 +1379,7 @@ class SmartTestService:
     def _require_passing_validation(self, run_id: str, proposal: dict[str, Any], code: str | None) -> None:
         """Require current per-test semantic and Docker evidence, regardless of other test outcomes."""
         run = self.get_run(run_id)
+        self._require_current_workspace(run)
         name = proposal.get("name") or proposal.get("id", "").split("::")[-1]
         modified = bool(proposal.get("manual_edit") or proposal.get("proposed_code") != proposal.get("ai_generated_code", proposal.get("proposed_code")))
         fingerprint = digest(proposal["proposed_code"].encode("utf-8"))
@@ -1223,6 +1413,7 @@ class SmartTestService:
 
     def _apply_locked(self, run_id: str) -> dict[str, Any]:
         run = self.get_run(run_id)
+        self._require_current_workspace(run)
         if run["status"] not in {"completed", "failed"}:
             raise HTTPException(409, "Wait for the pipeline to finish before applying tests")
         project = self.authorize_project(run["project"])
@@ -1334,9 +1525,12 @@ class SmartTestService:
         verification_id = None
         try:
             from sandbox.generic_runner import run_in_docker
+            from tools.project_intelligence import resolve_runner_environment
             image = (run.get("report", {}).get("configuration") or {}).get("docker_image") or "smarttest-runner:latest"
             verification_result = run_in_docker(project, self.data_dir / "apply-verification" / run_id / uuid.uuid4().hex,
-                                                "", timeout_seconds=180, image=image)
+                                                "", timeout_seconds=180, image=image,
+                                                environment=resolve_runner_environment(project, run.get("run_dir")).get("values", {}),
+                                                project_intelligence=self.read_json(Path(run["run_dir"]) / "project_intelligence.json", {}))
         except Exception as exc:
             verification_result = {"exit_code": None, "execution_status": "runner_error", "output": f"Post-Apply Docker verification failed: {type(exc).__name__}: {exc}", "test_cases": [], "coverage": None}
         verification_result["source"] = "apply_verification"
@@ -1473,6 +1667,7 @@ class SmartTestService:
 
     def preview(self, run_id: str, test_ids: list[str] | None = None, timeout: int = 120, code: str | None = None) -> dict[str, Any]:
         from sandbox.generic_runner import run_in_docker
+        from tools.project_intelligence import resolve_runner_environment
         run = self.get_run(run_id)
         project = self.authorize_project(run["project"])
         selected = [p for p in run["proposals"] if p.get("status") != "unchanged" and ((not test_ids and p["decision"] != "rejected") or (test_ids and p["id"] in test_ids))]
@@ -1496,7 +1691,9 @@ class SmartTestService:
         report = run.get("report", {})
         image = (report.get("configuration") or {}).get("docker_image") or "smarttest-runner:latest"
         result = run_in_docker(project, self.data_dir / "previews" / run_id / uuid.uuid4().hex, candidate,
-                               timeout_seconds=max(1, min(1800, int(timeout))), image=image)
+                               timeout_seconds=max(1, min(1800, int(timeout))), image=image,
+                               environment=resolve_runner_environment(project, run.get("run_dir")).get("values", {}),
+                               project_intelligence=self.read_json(Path(run["run_dir"]) / "project_intelligence.json", {}))
         proposal_ids = [p["id"] for p in selected]
         result["preview_code_fingerprints"] = {
             item["id"]: digest(selected_code.get(item["id"], item["proposed_code"]).encode("utf-8"))

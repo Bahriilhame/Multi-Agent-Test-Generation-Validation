@@ -36,6 +36,8 @@ desktop/dist/
 desktop/release/
 desktop/.vite/
 desktop/public/vs/
+experiments/benchmark-pipeline/
+**/mutants/
 
 
 docs/
