@@ -79,7 +79,7 @@ def _compact_static_inventory(source: str) -> list[dict[str, str]]:
             if declarations:
                 inventory.append({"module": filename, "imports": imports[:24], "declarations": declarations[:24]})
         return inventory
-    except Exception:
+    except (OSError, UnicodeError, SyntaxError, ValueError):
         return []
 
 

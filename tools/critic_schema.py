@@ -58,11 +58,11 @@ def validate_critic_response(raw: str, tests_source: str, execution: dict[str, A
         if text[start + end:].strip():
             raise ValueError("Critic response contains text outside its JSON object.")
     if not isinstance(report, dict):
-        raise ValueError("Critic response must be one JSON object.")
+        raise ValueError("Critic response must be one JSON object.")  # noqa: TRY004 - keep malformed model output in the Critic repair path.
     reported_score = report.get("score")  # Accepted only for replaying historical artifacts.
     dimensions = report.get("dimensions")
     if not isinstance(dimensions, dict):
-        raise ValueError("Critic dimensions are missing/invalid.")
+        raise ValueError("Critic dimensions are missing/invalid.")  # noqa: TRY004 - Critic schema failures use the existing ValueError recovery contract.
     for key in DIMENSIONS:
         value = dimensions.get(key)
         if not isinstance(value, (int, float)) or not 0 <= value <= 25:
@@ -73,17 +73,17 @@ def validate_critic_response(raw: str, tests_source: str, execution: dict[str, A
     score_consistent = reported_score is None or abs(float(reported_score) - expected_score) <= 0.5
     justifications = report.get("dimension_justifications", {})
     if not isinstance(justifications, dict):
-        raise ValueError("Critic dimension_justifications must be an object.")
+        raise ValueError("Critic dimension_justifications must be an object.")  # noqa: TRY004 - Critic schema failures use the existing ValueError recovery contract.
     if justifications and any(not isinstance(justifications.get(key), str) or not justifications[key].strip() for key in DIMENSIONS):
         raise ValueError("Critic must justify each score dimension with concise text.")
     score_rationale_conflicts = []
     for key in DIMENSIONS:
         rationale = str(justifications.get(key, ""))
         value = float(dimensions[key])
-        if value <= 5 and re.search(r"\b(?:fully|substantially|adequate|sufficient|correct(?:ly)?|independent|no (?:gap|issue|defect|problem|incorrect assertions)|all .*covered|passes?|logic is sound|according to (?:the )?spec|function is pure)\b", rationale, re.I):
+        if value <= 5 and re.search(r"\b(?:fully|substantially|adequate|sufficient|correct(?:ly)?|independent|no (?:gap|issue|defect|problem|incorrect assertions)|all .*covered|passes?|logic is sound|according to (?:the )?spec|function is pure)\b", rationale, re.IGNORECASE):
             score_rationale_conflicts.append({"dimension": key, "score": value, "justification": rationale,
                                               "reason": "Low dimension conflicts with positive wording in its justification."})
-        elif value >= 20 and re.search(r"\b(?:missing|lacks?|does not|doesn't|not covered|insufficient|uncertain|unknown|defect|failure|incorrect)\b", rationale, re.I):
+        elif value >= 20 and re.search(r"\b(?:missing|lacks?|does not|doesn't|not covered|insufficient|uncertain|unknown|defect|failure|incorrect)\b", rationale, re.IGNORECASE):
             score_rationale_conflicts.append({"dimension": key, "score": value, "justification": rationale,
                                               "reason": "High dimension conflicts with a stated gap or defect in its justification."})
     tree = ast.parse(tests_source)
@@ -98,7 +98,7 @@ def validate_critic_response(raw: str, tests_source: str, execution: dict[str, A
     grounded, unsupported, refuted, uncertain = [], [], [], []
     source = source_context or (execution or {}).get("source_context", "") or (execution or {}).get("source", "")
     source_callable_names: set[str] = set()
-    source_snippets = re.findall(r"```(?:python|py)?\s*\n(.*?)```", source, re.S | re.I) or [source]
+    source_snippets = re.findall(r"```(?:python|py)?\s*\n(.*?)```", source, re.DOTALL | re.IGNORECASE) or [source]
     for snippet in source_snippets:
         try:
             source_tree = ast.parse(snippet)
@@ -126,13 +126,13 @@ def validate_critic_response(raw: str, tests_source: str, execution: dict[str, A
         return len(fragment) >= 12 and fragment in normalized_context
 
     def explicit_integer_contract() -> bool:
-        contract = "\n".join((source, contract_context, tests_source))
+        contract = f"{source}\n{contract_context}\n{tests_source}"
         return bool(
-            re.search(r"->\s*int\b|\breturn(?:s)?\s+(?:an?\s+)?integer\b|\bmust\s+be\s+an?\s+int(?:eger)?\b|\bexpected\s+type\s*[:=]?\s*int\b|\bisinstance\([^\n,]+,\s*int\)", contract, re.I)
+            re.search(r"->\s*int\b|\breturn(?:s)?\s+(?:an?\s+)?integer\b|\bmust\s+be\s+an?\s+int(?:eger)?\b|\bexpected\s+type\s*[:=]?\s*int\b|\bisinstance\([^\n,]+,\s*int\)", contract, re.IGNORECASE)
         )
 
     def inferred_output_type_claim(claim: str) -> bool:
-        type_claim = bool(re.search(r"\b(?:integer|int(?:eger)?\s+return|return(?:s)?\s+an?\s+int|must\s+be\s+an?\s+int)\b", claim, re.I))
+        type_claim = bool(re.search(r"\b(?:integer|int(?:eger)?\s+return|return(?:s)?\s+an?\s+int|must\s+be\s+an?\s+int)\b", claim, re.IGNORECASE))
         return type_claim and not explicit_integer_contract()
 
     def proven_raise_for_test(node: ast.AST | None, expected_exception: str) -> str | None:
@@ -143,7 +143,7 @@ def validate_critic_response(raw: str, tests_source: str, execution: dict[str, A
         """
         if node is None or not source:
             return None
-        snippets = re.findall(r"```(?:python|py)?\s*\n(.*?)```", source, re.S | re.I) or [source]
+        snippets = re.findall(r"```(?:python|py)?\s*\n(.*?)```", source, re.DOTALL | re.IGNORECASE) or [source]
         functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
         for snippet in snippets:
             try:
@@ -190,7 +190,7 @@ def validate_critic_response(raw: str, tests_source: str, execution: dict[str, A
                         if not (isinstance(condition, ast.Compare) and len(condition.ops) == 1 and len(condition.comparators) == 1):
                             continue
                         left_node, right_node = condition.left, condition.comparators[0]
-                        def literal_value(value):
+                        def literal_value(value, bindings=bindings):
                             if isinstance(value, ast.Constant): return value.value
                             if isinstance(value, ast.Name): return bindings.get(value.id)
                             return None
@@ -237,7 +237,7 @@ def validate_critic_response(raw: str, tests_source: str, execution: dict[str, A
         method_name = call.func.attr if isinstance(call.func, ast.Attribute) else call.func.id if isinstance(call.func, ast.Name) else ""
         if not method_name:
             return None
-        snippets = re.findall(r"```(?:python|py)?\s*\n(.*?)```", source, re.S | re.I)
+        snippets = re.findall(r"```(?:python|py)?\s*\n(.*?)```", source, re.DOTALL | re.IGNORECASE)
         snippets = snippets or [source]
         function = None
         for snippet in snippets:
@@ -283,8 +283,8 @@ def validate_critic_response(raw: str, tests_source: str, execution: dict[str, A
         if not node:
             return None
         suggestion = str(issue.get("suggestion", ""))
-        expected_match = re.search(r"\b(?:should return|expected(?: value)?(?: is| to be)?|return)\s+(-?\d+(?:\.\d+)?)", str(issue.get("reason", "")) + " " + suggestion, re.I)
-        if not expected_match or not re.search(r"\b(?:incorrect|wrong|mismatch|change|correct|fix)\b", str(issue.get("reason", "")) + " " + suggestion, re.I):
+        expected_match = re.search(r"\b(?:should return|expected(?: value)?(?: is| to be)?|return)\s+(-?\d+(?:\.\d+)?)", str(issue.get("reason", "")) + " " + suggestion, re.IGNORECASE)
+        if not expected_match or not re.search(r"\b(?:incorrect|wrong|mismatch|change|correct|fix)\b", str(issue.get("reason", "")) + " " + suggestion, re.IGNORECASE):
             return None
         proposed = float(expected_match.group(1))
         for assertion in (item for item in ast.walk(node) if isinstance(item, ast.Assert)):
@@ -293,9 +293,10 @@ def validate_critic_response(raw: str, tests_source: str, execution: dict[str, A
                 continue
             # Exact oracle equality with literal arithmetic, e.g. -10 / -2 == 5.
             left, right = arithmetic_result(comparison.left), arithmetic_result(comparison.comparators[0])
-            if left is not None and right is not None and math.isclose(float(left), float(right), rel_tol=1e-12, abs_tol=1e-12):
-                if not math.isclose(float(right), proposed, rel_tol=1e-12, abs_tol=1e-12):
-                    return "The proposed expected value contradicts the assertion's independently evaluable literal oracle."
+            if (left is not None and right is not None
+                    and math.isclose(float(left), float(right), rel_tol=1e-12, abs_tol=1e-12)
+                    and not math.isclose(float(right), proposed, rel_tol=1e-12, abs_tol=1e-12)):
+                return "The proposed expected value contradicts the assertion's independently evaluable literal oracle."
             for call in (item for item in ast.walk(comparison.left) if isinstance(item, ast.Call)):
                 method = call.func.attr if isinstance(call.func, ast.Attribute) else call.func.id if isinstance(call.func, ast.Name) else ""
                 if method in {"divide", "div", "division"} and len(call.args) == 2:
@@ -345,7 +346,7 @@ def validate_critic_response(raw: str, tests_source: str, execution: dict[str, A
                 valid_shape = False
                 uncertain.append({**issue, "category": "contract_uncertainty", "confidence": "low",
                                   "validation": "No explicit integer-output contract was found in source, task context, or tests; output type cannot be inferred from implementation syntax."})
-            if not contradiction and re.search(r"(?:does not|doesn't|fails? to) raise", claim_text, re.I):
+            if not contradiction and re.search(r"(?:does not|doesn't|fails? to) raise", claim_text, re.IGNORECASE):
                 exception_names = set(re.findall(r"\b([A-Z][A-Za-z0-9_]*(?:Error|Exception))\b", claim_text))
                 contradiction = next((proof for exception_name in exception_names
                                       if (proof := proven_raise_for_test(node, exception_name))), None)
@@ -353,7 +354,7 @@ def validate_critic_response(raw: str, tests_source: str, execution: dict[str, A
             # an invalid-input branch even though its exact call is wrapped in
             # pytest.raises and source evaluation proves the direct raise path.
             # Require both source-backed branch proof and per-test pass evidence.
-            if not contradiction and re.search(r"(?:does not|doesn't|fails? to)\s+(?:cover|exercise|test)\b", claim_text, re.I):
+            if not contradiction and re.search(r"(?:does not|doesn't|fails? to)\s+(?:cover|exercise|test)\b", claim_text, re.IGNORECASE):
                 checked_exceptions = {
                     ast.unparse(call.args[0])
                     for call in (ast.walk(node) if node else [])
@@ -362,14 +363,14 @@ def validate_critic_response(raw: str, tests_source: str, execution: dict[str, A
                 }
                 contradiction = next((proof for exception_name in checked_exceptions
                                       if (proof := proven_raise_for_test(node, exception_name))), None)
-            if not contradiction and node and issue["test_name"] in set((execution or {}).get("generated_passed_tests", [])):
-                if re.search(r"(?:test|assertion)\s+(?:failed|fails|does not pass|did not pass)", claim_text, re.I):
-                    contradiction = "The supplied JUnit evidence lists this named generated test as passed; the Critic claims it failed."
+            if (not contradiction and node and issue["test_name"] in set((execution or {}).get("generated_passed_tests", []))
+                    and re.search(r"(?:test|assertion)\s+(?:failed|fails|does not pass|did not pass)", claim_text, re.IGNORECASE)):
+                contradiction = "The supplied JUnit evidence lists this named generated test as passed; the Critic claims it failed."
             if contradiction:
                 valid_shape = False
                 refuted.append({**issue, "validation": contradiction, "confidence": "deterministically_refuted"})
             claim = (issue.get("reason", "") + " " + issue.get("suggestion", "")).lower()
-            missing_zero_claim = bool(re.search(r"(?:does not|doesn't|not|missing|lacks?|add|cover).{0,70}(?:division by zero|zero denominator|denominator (?:is|equals) zero)", claim, re.I))
+            missing_zero_claim = bool(re.search(r"(?:does not|doesn't|not|missing|lacks?|add|cover).{0,70}(?:division by zero|zero denominator|denominator (?:is|equals) zero)", claim, re.IGNORECASE))
             if missing_zero_claim and "exception message" not in claim:
                 zero_check_exists = any(
                     isinstance(statement, (ast.With, ast.AsyncWith))
@@ -413,12 +414,12 @@ def validate_critic_response(raw: str, tests_source: str, execution: dict[str, A
             ):
                 valid_shape = False
                 refuted.append({**issue, "validation": "The suggested assertion repeats the existing assertion and therefore does not correct it.", "confidence": "deterministically_refuted"})
-            expected_claim = bool(re.search(r"\b(?:wrong|incorrect|mismatch)\b.{0,80}\bexpected\b|\bexpected\b.{0,80}\b(?:wrong|incorrect|mismatch)\b", issue.get("reason", ""), re.I))
+            expected_claim = bool(re.search(r"\b(?:wrong|incorrect|mismatch)\b.{0,80}\bexpected\b|\bexpected\b.{0,80}\b(?:wrong|incorrect|mismatch)\b", issue.get("reason", ""), re.IGNORECASE))
             expected_value_supported = False
             if expected_claim:
                 proposed_match = re.search(r"\bassert\s+[^\n]*?==\s*(-?\d+(?:\.\d+)?)", recommendation)
                 if not proposed_match:
-                    proposed_match = re.search(r"\b(?:change|set|correct|replace)\b.{0,80}\bexpected(?:\s+value)?\b.{0,40}?\bto\s+(-?\d+(?:\.\d+)?)", recommendation, re.I)
+                    proposed_match = re.search(r"\b(?:change|set|correct|replace)\b.{0,80}\bexpected(?:\s+value)?\b.{0,40}?\bto\s+(-?\d+(?:\.\d+)?)", recommendation, re.IGNORECASE)
                 proposed_value = float(proposed_match.group(1)) if proposed_match else None
                 if proposed_value is not None and node:
                     for assertion in (item for item in ast.walk(node) if isinstance(item, ast.Assert) and isinstance(item.test, ast.Compare)):
@@ -430,7 +431,7 @@ def validate_critic_response(raw: str, tests_source: str, execution: dict[str, A
                             source_value = source_call_result(call)
                             if source_value is not None and math.isclose(float(source_value), proposed_value, rel_tol=1e-12, abs_tol=1e-12) and expected_now is not None and not math.isclose(float(source_value), float(expected_now), rel_tol=1e-12, abs_tol=1e-12):
                                 expected_value_supported = True
-                suggested = re.search(r"\b(?:change|set|correct|replace)\b.{0,80}\bexpected(?:\s+value)?\b.{0,40}?\bto\s+(-?\d+(?:\.\d+)?|True|False|None)\b", recommendation, re.I)
+                suggested = re.search(r"\b(?:change|set|correct|replace)\b.{0,80}\bexpected(?:\s+value)?\b.{0,40}?\bto\s+(-?\d+(?:\.\d+)?|True|False|None)\b", recommendation, re.IGNORECASE)
                 if suggested and node:
                     suggestion_value = suggested.group(1)
                     asserted_literals = set()
@@ -502,7 +503,7 @@ def deterministic_independence_score(tests_source: str, fixture_context: str = "
     """Score only independence properties that can be established statically."""
     try:
         tests_tree = ast.parse(tests_source)
-        fixture_snippets = re.findall(r"```(?:python|py)?\s*\n(.*?)```", fixture_context, re.S | re.I) if fixture_context else []
+        fixture_snippets = re.findall(r"```(?:python|py)?\s*\n(.*?)```", fixture_context, re.DOTALL | re.IGNORECASE) if fixture_context else []
         fixture_tree = ast.Module(body=[], type_ignores=[])
         for snippet in fixture_snippets or ([fixture_context] if fixture_context else []):
             try:

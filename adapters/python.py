@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import json
 import configparser
 import fnmatch
+import json
 import os
 import tomllib
 from pathlib import Path
@@ -71,7 +71,6 @@ class PythonAdapter(ProjectAdapter):
                 if not filename.endswith(".py"):
                     continue
                 path = base / filename
-                relative_parts = path.relative_to(root).parts
                 if filename == "conftest.py" or any(fnmatch.fnmatch(filename, pattern) for pattern in patterns):
                     found.append(path)
         return sorted(found)

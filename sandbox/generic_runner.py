@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import ast
 import copy
-import json
 import fnmatch
+import json
 import os
 import re
 import shlex
@@ -14,14 +14,20 @@ import subprocess
 import sys
 import tempfile
 import time
-import xml.etree.ElementTree as ET
 import uuid
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
 from adapters.base import IGNORED_DIRS
+from sandbox.dependency_image import (
+    BASE_MODULES,
+    IMPORT_TO_DISTRIBUTION,
+    DependencyImageBuildError,
+    _docker_build,
+    _project_dependencies,
+)
 from tools.agent_contracts import extract_test_types
-from sandbox.dependency_image import BASE_MODULES, IMPORT_TO_DISTRIBUTION, DependencyImageBuildError, _docker_build, _project_dependencies
 
 EXCLUDED_FILES = {".env", ".env.local", ".env.production", "secrets.json", "id_rsa", ".npmrc", ".pypirc", "credentials", "credentials.json"}
 
@@ -216,7 +222,7 @@ def run_in_docker(
     pytest_args = [
         "python", "-m", "pytest", "/app", "-v", "-p", "no:cacheprovider",
         "-o", "markers=smarttest_unit: SmartTest-AI unit test\n    smarttest_integration: SmartTest-AI integration test",
-        f"--junitxml=/tmp/test-results/pytest.xml",
+        "--junitxml=/tmp/test-results/pytest.xml",
         "--cov=/app", "--cov-config=/app/.smarttest-coverage.ini", "--cov-branch", "--cov-report=json:/tmp/test-results/coverage.json",
         "--cov-report=term-missing",
     ]
@@ -251,7 +257,8 @@ def run_in_docker(
     container_name = command[command.index("--name") + 1]
     def docker_command(*args, **kwargs):
         try:
-            return subprocess.run(*args, **kwargs)
+            kwargs.setdefault("check", False)
+            return subprocess.run(*args, **kwargs)  # noqa: PLW1510 - explicit check=False is set above while honoring caller overrides.
         except OSError:
             return None
 

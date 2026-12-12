@@ -7,8 +7,8 @@ or a test file alone never implies that SmartTest-AI can execute it.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Iterable
 
 from adapters.base import ProjectAdapter, ProjectInfo, inspect_project
 

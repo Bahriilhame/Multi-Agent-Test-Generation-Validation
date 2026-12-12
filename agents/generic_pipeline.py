@@ -16,7 +16,12 @@ from pathlib import Path
 from typing import Any
 
 from adapters import available_adapters, detect_project, get_adapter
-from sandbox.dependency_image import IMPORT_TO_DISTRIBUTION, _project_dependencies, _uses_compatible_local_runner, build_project_image
+from sandbox.dependency_image import (
+    IMPORT_TO_DISTRIBUTION,
+    _project_dependencies,
+    _uses_compatible_local_runner,
+    build_project_image,
+)
 from sandbox.generic_runner import (
     ensure_runner_image,
     run_in_docker,
@@ -31,6 +36,7 @@ from tools.agent_contracts import (
     validate_generated_test_types,
     validate_project_analysis,
 )
+from tools.agent_runtime import agent_profile, configure_prompt
 from tools.critic_schema import (
     critic_response_json_schema,
     deterministic_independence_score,
@@ -39,14 +45,13 @@ from tools.critic_schema import (
 from tools.llm_client import ask_llm
 from tools.llm_usage import begin_capture, end_capture
 from tools.ollama_json import ask_llm_json
-from tools.agent_runtime import agent_profile, configure_prompt
 from tools.problem_ledger import build_problem_ledger
 from tools.project_intelligence import (
+    _pytest_function_patterns,
     build_project_intelligence,
     compact_project_intelligence,
     enrich_project_intelligence,
     resolve_test_environment,
-    _pytest_function_patterns,
 )
 from tools.prompt_templates import (
     build_analyst_prompt,
@@ -86,7 +91,7 @@ def _record_phase(state: dict[str, Any], node: str, status: str, detail: str | N
 
 def _provider_status_callback(state: dict[str, Any], role: str):
     def record(payload: dict[str, Any]) -> None:
-        delay = float(payload.get("delay_seconds", 0))
+        _delay = float(payload.get("delay_seconds", 0))
         detail = str(payload.get("detail") or payload.get("kind") or "provider retry")
         status = "waiting_provider" if payload.get("kind") == "quota_preflight" else "retry_wait"
         _record_phase(state, role, status, detail)
@@ -241,7 +246,7 @@ def _ground_analysis_plan(plan: dict[str, Any], root: Path, intelligence: dict[s
                     )
                     scenario["oracle_confidence"] = "source_evaluated"
                     scenario["oracle_evidence"] = excerpt.splitlines()[-1].strip()
-        file_name, _, qualified = target.partition("::")
+        file_name, _, _qualified = target.partition("::")
         module = modules.get(file_name, {})
         imports = {str(item.get("module", "")).lstrip(".").split(".", 1)[0]
                    for item in module.get("imports", []) if item.get("module")}
@@ -348,7 +353,7 @@ def _decode_json_object(raw: str) -> dict[str, Any]:
     except json.JSONDecodeError as error:
         raise ValueError(f"Response root JSON object is incomplete or invalid: {error.msg}.") from error
     if not isinstance(value, dict):
-        raise ValueError("Response root JSON value is not an object.")
+        raise ValueError("Response root JSON value is not an object.")  # noqa: TRY004 - keep malformed LLM JSON in the existing parse-repair flow.
     return value
 
 
@@ -589,7 +594,7 @@ def analyze_node(state: dict[str, Any]) -> dict[str, Any]:
             }
             environment_llm_calls = 1
             _record_phase(state, "analyst", "completed", f"{len(mappings)} correspondance(s) validée(s) contre les fixtures SQLite du projet")
-        except Exception as error:  # LLM is optional; unresolved settings remain a clear preflight blocker.
+        except Exception as error:  # noqa: BLE001 - provider and response errors are recorded as an optional-preflight result.
             environment_plan["analyst_interpretation"] = {"used": True, "status": "unavailable_or_invalid",
                                                            "error": f"{type(error).__name__}: {error}"[:500]}
             _record_phase(state, "analyst", "failed", f"Interprétation indisponible · {type(error).__name__}: {error}")
@@ -828,13 +833,9 @@ def _fallback_analysis_plan(state: dict[str, Any]) -> dict[str, Any]:
         then_lines = list(branch.get("then_lines", []))
         else_lines = list(branch.get("else_lines", []))
         branch_line = branch.get("line")
-        if branch_line is not None and then_lines and (branch_line, then_lines[0]) in arcs:
+        if branch_line is not None and then_lines and (branch_line, then_lines[0]) in arcs or then_lines and all(line in executed for line in then_lines):
             true_lines = []
-        elif then_lines and all(line in executed for line in then_lines):
-            true_lines = []
-        if branch_line is not None and else_lines and (branch_line, else_lines[0]) in arcs:
-            false_lines = []
-        elif else_lines and all(line in executed for line in else_lines):
+        if branch_line is not None and else_lines and (branch_line, else_lines[0]) in arcs or else_lines and all(line in executed for line in else_lines):
             false_lines = []
         uncovered = true_lines or false_lines
         if not branch.get("uncovered_true_lines") and not branch.get("uncovered_false_lines"):
@@ -1084,7 +1085,7 @@ def plan_node(state: dict[str, Any]) -> dict[str, Any]:
             _require_actionable_analyst_plan(plan, deterministic_plan, state.get("project_intelligence"), source_context)
         except Exception as first_error:  # deterministic plan avoids a costly second round trip by default.
             if os.getenv("SMARTTEST_ANALYST_JSON_REPAIR", "0").lower() not in {"1", "true", "yes"}:
-                raise first_error
+                raise
             max_calls = int(state.get("max_llm_calls", max(8, int(state.get("max_iterations", 2)) * 8)))
             if int(state.get("llm_calls", 0)) + llm_calls >= max_calls:
                 raise
@@ -1518,7 +1519,7 @@ def _build_existing_test_context(
 def _generator_failure_context(state: dict[str, Any], exclude_tests: set[str] | None = None) -> str:
     """Forward generated-suite failures; keep baseline/source failures diagnostic-only."""
     execution = state.get("execution_result") or {}
-    _, baseline_reproductions = build_problem_ledger(
+    _, _baseline_reproductions = build_problem_ledger(
         execution=execution, baseline=state.get("baseline_results") or {},
         previous=state.get("problem_ledger", []), iteration=int(state.get("iteration", 0)),
     )
@@ -1625,10 +1626,10 @@ def _merge_retry_tests(
                     existing_class.body.append(child)
                     current_method_names.add(child.name)
                     previous_test_names.add(child.name)
-                elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    if child.name not in current_method_names:
-                        existing_class.body.append(child)
-                        current_method_names.add(child.name)
+                elif (isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                      and child.name not in current_method_names):
+                    existing_class.body.append(child)
+                    current_method_names.add(child.name)
             continue
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
             if node.name in previous_test_names or node.name in (existing_test_names or []):
@@ -1883,7 +1884,7 @@ def _generated_import_conflicts(tree: ast.Module, project_root: Path) -> list[st
             providers = source_bindings.get(bound, set())
             if (providers and candidate_root not in declared_roots
                     and all(provider_root != candidate_root for provider_root, _provider in providers)):
-                source_provider = sorted(provider for _root, provider in providers)[0]
+                source_provider = min(provider for _root, provider in providers)
                 conflicts.append(
                     f"`import {alias.name}` is unsupported by the project manifest and conflicts with source binding `{bound}` from `{source_provider}`; use the source-backed import or another declared API"
                 )
@@ -2322,7 +2323,6 @@ def _scenario_dispositions(source: str, plan: dict[str, Any]) -> list[dict[str, 
         return [{"scenario_id": str(item.get("scenario_id", item.get("target", "unknown"))),
                  "status": "blocked_invalid_candidate", "reason": "Candidate did not parse; no target mapping is valid."}
                 for item in plan.get("test_plan", [])]
-    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
     outcomes: list[dict[str, str]] = []
     test_nodes = [node for node in _pytest_test_nodes(tree)]
     for scenario in plan.get("test_plan", []):
@@ -2361,7 +2361,7 @@ def _scenario_dispositions(source: str, plan: dict[str, Any]) -> list[dict[str, 
         sid = str(scenario.get("scenario_id", target or "unknown"))
         uncertain = str(scenario.get("oracle_confidence", "")).lower() == "uncertain" or bool(
             re.search(r"oracle.{0,50}(?:uncertain|not proven|not established|not proved)|(?:uncertain|not proven|not established|not proved).{0,50}oracle",
-                      str(scenario.get("expected_behavior", "")), re.I)
+                      str(scenario.get("expected_behavior", "")), re.IGNORECASE)
         )
         if included:
             status = "target_in_candidate_behavior_unverified"
@@ -2416,7 +2416,7 @@ def _generator_priority_evidence(state: dict[str, Any]) -> str:
             fixture_path = (root / relative).resolve()
             fixture_path.relative_to(root.resolve())
             lines = fixture_path.read_text(encoding="utf-8", errors="replace").splitlines()
-            line = max(1, int(item.get("line", 1)))
+            _line = max(1, int(item.get("line", 1)))
             tree = ast.parse("\n".join(lines), filename=relative)
             node = next((entry for entry in ast.walk(tree) if isinstance(entry, (ast.FunctionDef, ast.AsyncFunctionDef))
                          and entry.name == name), None)
@@ -2691,7 +2691,7 @@ def execute_node(state: dict[str, Any]) -> dict[str, Any]:
     missing_roots = {
         match.group(1).split(".", 1)[0]
         for failure in failures
-        if (match := re.search(r"No module named ['\"]([^'\"]+)['\"]", failure.get("detail", ""), re.I))
+        if (match := re.search(r"No module named ['\"]([^'\"]+)['\"]", failure.get("detail", ""), re.IGNORECASE))
     }
     confirmed_candidate_imports = conflict_roots.intersection(missing_roots)
     if confirmed_candidate_imports:
@@ -2703,14 +2703,14 @@ def execute_node(state: dict[str, Any]) -> dict[str, Any]:
         result["generated_import_defect_tests"] = sorted({
             failure.get("name") for failure in failures
             if failure.get("name") and any(
-                re.search(rf"No module named ['\"]{re.escape(root)}(?:\.[^'\"]*)?['\"]", failure.get("detail", ""), re.I)
+                re.search(rf"No module named ['\"]{re.escape(root)}(?:\.[^'\"]*)?['\"]", failure.get("detail", ""), re.IGNORECASE)
                 for root in confirmed_candidate_imports
             )
         })
         for failure in failures:
             detail = failure.get("detail", "")
             if failure.get("generated") and any(
-                re.search(rf"No module named ['\"]{re.escape(root)}(?:\.[^'\"]*)?['\"]", detail, re.I)
+                re.search(rf"No module named ['\"]{re.escape(root)}(?:\.[^'\"]*)?['\"]", detail, re.IGNORECASE)
                 for root in confirmed_candidate_imports
             ):
                 failure["phase"] = "call" if failure.get("outcome") == "failure" else failure.get("phase")
@@ -2769,7 +2769,7 @@ def execute_node(state: dict[str, Any]) -> dict[str, Any]:
             tested_symbols = sorted({
                 call.func.attr if isinstance(call.func, ast.Attribute) else call.func.id
                 for call in ast.walk(source_test) if isinstance(call, ast.Call)
-                and (isinstance(call.func, ast.Attribute) or isinstance(call.func, ast.Name))
+                and isinstance(call.func, (ast.Attribute, ast.Name))
             } - {"assert", "raises", "fixture"})[:12]
         source_stub_calls = _calls_unimplemented(source_test, unimplemented, test_tree) if source_test else []
         if source_stub_calls:
@@ -2856,7 +2856,7 @@ def execute_node(state: dict[str, Any]) -> dict[str, Any]:
                 baseline_clean=int((state.get("baseline_results") or {}).get("exit_code", 1)) == 0,
                 compare_baseline=bool(state.get("mutation_compare_baseline", False)),
             )
-        except Exception as mutation_error:  # Mutation is diagnostic; preserve ordinary test execution.
+        except Exception as mutation_error:  # noqa: BLE001 - mutation is auxiliary; preserve ordinary test execution on any tool failure.
             mutation_results = {"status": "error", "reason": f"{type(mutation_error).__name__}: {mutation_error}", "mutants": []}
     updated_uncovered = _uncovered_from_coverage(coverage) if coverage.get("totals") else state.get("uncovered_details", [])
     trace = AgentTrace(
@@ -2942,11 +2942,11 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
     code = state.get("generated_tests", "")
     tree = ast.parse(code)
     tests = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test_")]
-    classified_test_types = extract_test_types(code)
+    _classified_test_types = extract_test_types(code)
     test_type_error = None
     if state.get("require_test_type_markers"):
         try:
-            classified_test_types = validate_generated_test_types(code)
+            validate_generated_test_types(code)
         except ValueError as error:
             test_type_error = str(error)
     assertions = sum(1 for test in tests for n in ast.walk(test) if isinstance(n, ast.Assert) or isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in {"raises", "approx", "warns"})
@@ -3086,7 +3086,7 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
             "intelligence": 650, "history": 350,
         }.items()},
     )
-    critic_prompt, critic_prompt_meta = configure_prompt(
+    critic_prompt, _critic_prompt_meta = configure_prompt(
         critic_prompt, "critic", critic_profile | {"max_prompt_chars": min(int(critic_profile["max_prompt_chars"]), 9_000)}
     )
     mutation_result = state.get("mutation_results") or {}
@@ -3201,7 +3201,7 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
                 parsed_critic = validate_critic_response(raw, code, execution_evidence,
                     source_context=state.get("source_context", ""), contract_context=state.get("task_context", ""))
             else:
-                raise first_validation_error
+                raise
         measured_independence = deterministic_independence_score(code, state.get("existing_tests_context", ""))
         if measured_independence is not None:
             original_independence = parsed_critic["dimensions"]["independence"]
@@ -3542,7 +3542,7 @@ def critic_node(state: dict[str, Any]) -> dict[str, Any]:
         effective_next_strategy = "No repair routed: the Critic recommendations were contradicted by source or test evidence."
     else:
         effective_next_strategy = "No targeted repair is supported by the current evidence."
-    result = validate_critic_assessment({"score": score, "assessment_status": "uncertain" if critic_uncertain else "evaluated" if candidate_evaluated else "not_evaluated_no_valid_suite", "heuristic_score": heuristic_score, "raw_heuristic_score": raw_heuristic_score, "semantic_score": semantic_score, "semantic_minimum_score": semantic_threshold, "critic_reported_score": parsed_critic.get("reported_score"), "semantic_score_consistent": parsed_critic.get("score_consistent"), "semantic_score_rationale_consistent": parsed_critic.get("score_rationale_consistent"), "semantic_score_rationale_conflicts": parsed_critic.get("score_rationale_conflicts", []), "semantic_dimensions": semantic_dimensions, "semantic_dimension_justifications": semantic_dimension_justifications, "semantic_independence_validation": parsed_critic.get("independence_validation"), "semantic_unsupported_issues": semantic_unsupported, "semantic_refuted_issues": parsed_critic.get("refuted_issues", []), "regression_confirmed_critic_conflicts": regression_critic_conflicts, "semantic_uncertain_issues": parsed_critic.get("uncertain_issues", []), "critic_evidence_conflict": {"requires_human_review": critic_score_conflict or score_contract_invalid, "unresolved_claims": unresolved_critical_claims, "score_rationale_conflicts": parsed_critic.get("score_rationale_conflicts", [])}, "critic_schema_error": critic_schema_error, "critic_retry_error": critic_retry_error, "accepted": accepted, "test_functions": len(tests), "assertions": assertions, **assertion_metrics, "generated_tests_passed": generated_passed, "generated_tests_failed": generated_failed, "generated_passed_tests": execution.get("generated_passed_tests", []), "generated_failed_tests": execution.get("generated_failed_tests", []), "execution_pass_rate": round(100 * executed_ratio, 2) if candidate_evaluated else None, "generated_execution_pass_rate": generated_execution_rate, "line_coverage": _line_coverage(((execution.get("coverage") or {}).get("totals") or {})) if candidate_evaluated else None, "combined_coverage": ((execution.get("coverage") or {}).get("totals") or {}).get("percent_covered") if candidate_evaluated else None, "branch_coverage": ((execution.get("coverage") or {}).get("totals") or {}).get("percent_branches_covered") if candidate_evaluated else None, "mutation_status": (state.get("mutation_results") or {}).get("status", "not_run"), "mutation_score": (state.get("mutation_results") or {}).get("mutation_score"), "mutation_killed": (state.get("mutation_results") or {}).get("killed"), "mutation_survived": (state.get("mutation_results") or {}).get("survived"), "coverage_status": coverage_status, "coverage_goal_met": coverage_goal_met, "coverage_improved": coverage_improved, "coverage_comparison_interpretable": candidate_evaluated and not bool(regression_evidence), "regression_target_met": regression_target_met, "feedback": feedback, "feedback_for_generator": effective_generator_feedback, "feedback_for_analyst": effective_analyst_feedback, "next_iteration_strategy": effective_next_strategy, "issues": parsed_critic.get("issues", []), "method": semantic_method, "duration_seconds": critic_duration})
+    result = validate_critic_assessment({"score": score, "assessment_status": "uncertain" if critic_uncertain else "evaluated" if candidate_evaluated else "not_evaluated_no_valid_suite", "heuristic_score": heuristic_score, "raw_heuristic_score": raw_heuristic_score, "semantic_score": semantic_score, "semantic_minimum_score": semantic_threshold, "critic_reported_score": parsed_critic.get("reported_score"), "semantic_score_consistent": parsed_critic.get("score_consistent"), "semantic_score_rationale_consistent": parsed_critic.get("score_rationale_consistent"), "semantic_score_rationale_conflicts": parsed_critic.get("score_rationale_conflicts", []), "semantic_dimensions": semantic_dimensions, "semantic_dimension_justifications": semantic_dimension_justifications, "semantic_independence_validation": parsed_critic.get("independence_validation"), "semantic_unsupported_issues": semantic_unsupported, "semantic_refuted_issues": parsed_critic.get("refuted_issues", []), "regression_confirmed_critic_conflicts": regression_critic_conflicts, "semantic_uncertain_issues": parsed_critic.get("uncertain_issues", []), "critic_evidence_conflict": {"requires_human_review": critic_score_conflict or score_contract_invalid, "unresolved_claims": unresolved_critical_claims, "score_rationale_conflicts": parsed_critic.get("score_rationale_conflicts", [])}, "critic_schema_error": critic_schema_error, "critic_retry_error": critic_retry_error, "accepted": accepted, "test_functions": len(tests), "assertions": assertions, **assertion_metrics, "generated_tests_passed": generated_passed, "generated_tests_failed": generated_failed, "generated_passed_tests": execution.get("generated_passed_tests", []), "generated_failed_tests": execution.get("generated_failed_tests", []), "execution_pass_rate": round(100 * executed_ratio, 2) if candidate_evaluated else None, "generated_execution_pass_rate": generated_execution_rate, "line_coverage": _line_coverage((execution.get("coverage") or {}).get("totals") or {}) if candidate_evaluated else None, "combined_coverage": ((execution.get("coverage") or {}).get("totals") or {}).get("percent_covered") if candidate_evaluated else None, "branch_coverage": ((execution.get("coverage") or {}).get("totals") or {}).get("percent_branches_covered") if candidate_evaluated else None, "mutation_status": (state.get("mutation_results") or {}).get("status", "not_run"), "mutation_score": (state.get("mutation_results") or {}).get("mutation_score"), "mutation_killed": (state.get("mutation_results") or {}).get("killed"), "mutation_survived": (state.get("mutation_results") or {}).get("survived"), "coverage_status": coverage_status, "coverage_goal_met": coverage_goal_met, "coverage_improved": coverage_improved, "coverage_comparison_interpretable": candidate_evaluated and not bool(regression_evidence), "regression_target_met": regression_target_met, "feedback": feedback, "feedback_for_generator": effective_generator_feedback, "feedback_for_analyst": effective_analyst_feedback, "next_iteration_strategy": effective_next_strategy, "issues": parsed_critic.get("issues", []), "method": semantic_method, "duration_seconds": critic_duration})
     candidate = {
         "iteration": int(state.get("iteration", 0)) + 1,
         "generated_tests": code,
@@ -3685,9 +3685,7 @@ def finalize_node(state: dict[str, Any]) -> dict[str, Any]:
         status = "PROVIDER_SUSPENDED"
     elif global_timeout_hit or execution_timed_out:
         status = "TIMEOUT"
-    elif state.get("run_error"):
-        status = "ERROR"
-    elif evidence_blocked:
+    elif state.get("run_error") or evidence_blocked:
         status = "ERROR"
     elif execution and (
         execution.get("exit_code") != 0
@@ -3716,9 +3714,7 @@ def finalize_node(state: dict[str, Any]) -> dict[str, Any]:
         run_outcome = "provider_quota_suspended"
     elif global_timeout_hit or execution_timed_out:
         run_outcome = "resource_limit"
-    elif state.get("run_error"):
-        run_outcome = "technical_block"
-    elif evidence_blocked:
+    elif state.get("run_error") or evidence_blocked:
         run_outcome = "technical_block"
     elif not accepted and used_llm_calls >= llm_budget:
         run_outcome = "resource_limit"

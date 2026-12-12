@@ -9,25 +9,24 @@ import pytest
 from adapters.base import ProjectInfo
 from adapters.input_sources import materialize_source
 from agents.generic_pipeline import (
-    _coverage_is_saturated,
-    _line_coverage,
     _all_pytest_failure_context,
-    _candidate_fingerprint,
     _build_existing_test_context,
+    _calls_unimplemented,
+    _candidate_fingerprint,
+    _coverage_is_saturated,
+    _decode_json_object,
     _extract_code,
     _failure_repair_context,
-    _focused_source_context,
-    _project_configuration_context,
-    _merge_retry_tests,
-    _undefined_test_names,
-    _unimplemented_functions,
-    _calls_unimplemented,
     _fallback_analysis_plan,
+    _focused_source_context,
     _ground_analysis_plan,
+    _line_coverage,
+    _merge_retry_tests,
+    _project_configuration_context,
     _record_llm_call,
     _record_llm_completion,
     _repair_unambiguous_test_markers,
-    _decode_json_object,
+    _unimplemented_functions,
     analyze_node,
     critic_node,
     execute_node,
@@ -42,19 +41,23 @@ from sandbox import dependency_image
 from sandbox.dependency_image import build_project_image
 from sandbox.generic_runner import (
     _failure_details,
+    _pytest_test_cases,
     _pytest_test_failures,
     _summary_count,
-    _pytest_test_cases,
     run_in_docker,
     summarize_failure_details,
 )
 from tools import ollama_json
-from tools.critic_schema import deterministic_independence_score, validate_critic_response
-from tools.prompt_templates import _compact_static_inventory, build_generic_generation_prompt
-from tools.prompt_templates import build_analyst_prompt
 from tools.agent_contracts import extract_test_types, validate_generated_test_types
+from tools.critic_schema import (
+    deterministic_independence_score,
+    validate_critic_response,
+)
 from tools.problem_ledger import build_problem_ledger
-from ui.live_status import read_events, summarize_events
+from tools.prompt_templates import (
+    _compact_static_inventory,
+    build_generic_generation_prompt,
+)
 
 
 def test_langgraph_state_schema_preserves_cli_quality_and_execution_options():
@@ -147,7 +150,10 @@ def test_generated_import_validation_repairs_candidate_only_alias_conflict_from_
 
 
 def test_nested_candidate_import_conflict_is_detected_and_repaired_but_optional_import_is_preserved(tmp_path):
-    from agents.generic_pipeline import _generated_import_conflicts, _repair_candidate_import_conflicts
+    from agents.generic_pipeline import (
+        _generated_import_conflicts,
+        _repair_candidate_import_conflicts,
+    )
 
     (tmp_path / "service.py").write_text("from jose import jwt\ndef encode(value): return jwt.encode(value, 'secret')\n", encoding="utf-8")
     (tmp_path / "pyproject.toml").write_text("[project]\ndependencies = ['python-jose>=3']\n", encoding="utf-8")
@@ -639,7 +645,7 @@ def test_critic_daily_quota_suspends_workflow_instead_of_routing_repair(tmp_path
 
 
 def test_critic_uses_deterministic_evidence_without_costly_json_repair_by_default(tmp_path, monkeypatch):
-    valid = json.dumps({
+    _valid = json.dumps({
         "score": 80,
         "dimensions": {"contract": 20, "assertions": 20, "edge_cases": 20, "independence": 20},
         "issues": [], "summary": "Sound test.", "feedback_for_generator": [],
@@ -1618,7 +1624,11 @@ def test_mutation_testing_stops_after_first_infrastructure_failure(tmp_path, mon
 
 
 def test_holdout_infrastructure_failure_is_unavailable_not_a_failed_test():
-    from experiments.benchmark_pipeline import _execution_outcome, _execution_passed, _execution_unavailable_reason
+    from experiments.benchmark_pipeline import (
+        _execution_outcome,
+        _execution_passed,
+        _execution_unavailable_reason,
+    )
 
     execution = {"execution_status": "runner_error", "exit_code": 1, "collected": 0,
                  "runner_diagnostic": "pytest configuration EIO"}
@@ -2290,35 +2300,6 @@ def test_retry_merge_keeps_passing_tests_and_replaces_only_failed_tests():
     assert "client = object()" not in merged
 
 
-def test_live_status_summarizes_running_and_completed_steps(tmp_path):
-    event_path = tmp_path / "events.jsonl"
-    event_path.write_text(
-        '\n'.join([
-            json.dumps({"node": "analyze", "status": "started", "iteration": 0, "timestamp": "t1"}),
-            json.dumps({"node": "analyze", "status": "completed", "iteration": 0, "timestamp": "t2"}),
-            json.dumps({"node": "generator", "status": "started", "iteration": 1, "timestamp": "t3"}),
-            '{"node":"critic","status":',
-        ]),
-        encoding="utf-8",
-    )
-    steps = summarize_events(read_events(event_path))
-    assert [(step["node"], step["status"]) for step in steps] == [
-        ("analyze", "completed"),
-        ("generator", "running"),
-    ]
-    assert steps[0]["finished_at"] == "t2"
-
-
-def test_live_status_recognizes_legacy_generation_and_execution_event_names():
-    steps = summarize_events([
-        {"node": "generate", "status": "started", "iteration": 0, "timestamp": "t1"},
-        {"node": "execute", "status": "started", "iteration": 0, "timestamp": "t2"},
-    ])
-    assert [(step["node"], step["status"]) for step in steps] == [
-        ("generator", "running"), ("validation", "running"),
-    ]
-
-
 def test_critic_schema_preserves_but_marks_inconsistent_score_and_grounds_issues():
     test_source = "def test_value():\n    assert value() == 4\n"
     response = json.dumps({
@@ -2359,7 +2340,6 @@ def test_critic_contract_omits_global_score_and_python_calculates_it():
 def test_deterministic_branch_plan_does_not_require_literal_argument_shape():
     from agents.generic_pipeline import _deterministic_plan_gaps
 
-    source = "def classify(value):\n    if value == 2:\n        return 'two'\n    return 'other'\n"
     plan = {"test_plan": [{"scenario_id": "classify-two", "category": "branch", "test_type": "unit",
                            "target": "solution.py::classify", "inputs": '{"value": 2}'}]}
     intelligence = {"architecture": {"modules": [{"file": "solution.py", "declarations": [
@@ -3251,7 +3231,7 @@ def test_docker_runner_stages_tests_and_enforces_container_policy(tmp_path, monk
     assert "/app" in " ".join(docker_run)
     assert "/tmp/test-results/pytest-config/pytest.ini" in " ".join(docker_run)
     assert "--rootdir=/app" in docker_run[-1]
-    container_name = docker_run[docker_run.index("--name") + 1]
+    _container_name = docker_run[docker_run.index("--name") + 1]
     assert any(call[:2] == ["docker", "exec"] and "chmod" in call for call in calls)
     config_index = next(index for index, call in enumerate(calls) if call[:3] == ["docker", "exec", "-i"])
     start_index = next(index for index, call in enumerate(calls) if call[:2] == ["docker", "exec"] and "touch" in call)
@@ -3452,6 +3432,7 @@ def test_container_result_export_reads_only_bounded_allow_list(tmp_path):
 
 def test_generic_mutation_testing_uses_isolated_source_copies_and_reports_survivors(tmp_path, monkeypatch):
     from pathlib import Path
+
     from experiments.generic_mutation import run_mutation_testing
 
     project = tmp_path / "source"

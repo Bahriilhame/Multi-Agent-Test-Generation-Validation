@@ -6,6 +6,37 @@ htmlcov/
 .env
 *.pyc
 .mutmut-cache/
+.ruff_cache/
+*.tsbuildinfo
+*.tmp
+*.temp
+*.log
+.codex-presentation-build/
+.smarttest-ai/
+artifacts/
+deliverables/
+reports/
+experiments/audit-smoke*/
+experiments/baselines/
+experiments/benchmark-pipeline/
+experiments/checkout/
+experiments/controlled_projects/
+experiments/generic-smoke/
+experiments/humaneval/
+experiments/mbpp/
+experiments/projects/
+experiments/reports/
+experiments/runner-images/
+experiments/swebench/
+experiments/swebench-tests/
+experiments/swebench-official/
+experiments/ui_logs/
+experiments/uploads/
+experiments/validation/
+experiments/validation-final/
+experiments/comparison.csv
+experiments/comparison.md
+sandbox/runtime/
 
 # Runtime outputs are generated locally; commit curated reports separately if needed.
 experiments/*/*/runtime/

@@ -1,9 +1,4 @@
 
-# Tests et couverture
-pytest
-pytest-cov
-coverage
-
 # IA agentique
 langgraph
 langgraph-checkpoint-sqlite
@@ -15,6 +10,3 @@ keyring>=25,<27
 python-dotenv
 pydantic
 httpx>=0.27,<1
-
-# Mutation testing
-mutmut

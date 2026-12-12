@@ -117,8 +117,9 @@ def main() -> int:
         started_at = datetime.now(UTC).isoformat()
     workflow_started = time.perf_counter()
     try:
-        from graph.generic_workflow import build_generic_workflow
         from langgraph.checkpoint.sqlite import SqliteSaver
+
+        from graph.generic_workflow import build_generic_workflow
         checkpoint_connection = str(run_dir / "workflow.sqlite")
         with SqliteSaver.from_conn_string(checkpoint_connection) as checkpointer:
             checkpointer.setup()

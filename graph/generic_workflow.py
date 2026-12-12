@@ -178,9 +178,6 @@ def _retry_or_finish(state):
     if has_generator_work:
         result = state.get("execution_result") or {}
         unrepairable = set(result.get("unrepairable_generated_tests", []))
-        actionable = (set(state.get("actionable_generator_targets", []))
-                      | set(state.get("critic_repair_targets", []))
-                      | set(result.get("repairable_generated_failures", [])))
         generated_failed = set(result.get("generated_failed_tests", []))
         if generated_failed and generated_failed.issubset(unrepairable) and not result.get("generation_errors") and result.get("execution_status") != "collection_error":
             has_generator_work = False
